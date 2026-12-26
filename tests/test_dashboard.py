@@ -203,6 +203,33 @@ class ResumedReports(unittest.TestCase):
                 report.unlink()
                 self.assertEqual(poll(), {'main/10@puct': 2})
 
+    def test_manifest_order_does_not_depend_on_the_folder_that_was_scanned_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoints = Path(directory)/'checkpoints'
+            def publish(step):
+                path = checkpoints/'main'/step/'manifest.json'
+                path.parent.mkdir(parents=True)
+                path.write_text('{}', encoding='utf-8')
+            def order(folder, pattern):
+                return [path.parent.name for path, _ in dashboard.dense_manifests(folder, pattern)]
+            publish('000001')
+            self.assertEqual(order(checkpoints, '*/*/manifest.json'), ['000001'])
+            publish('000002')  # First seen by a scan of its variant's own folder.
+            self.assertEqual(order(checkpoints/'main', '*/manifest.json'), ['000001', '000002'])
+            self.assertEqual(order(checkpoints, '*/*/manifest.json'), ['000001', '000002'])
+
+    def test_reports_whose_ids_do_not_match_their_folder_get_no_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            protocol = dict(sims=64)
+            league = dict(champion='main/20', checkpoints=[dict(id='main/20', elo=100.), dict(id='main/10', elo=0.)])
+            games = [dict(seed=1, challenger_color=c, winner=c) for c in (0, 1)]
+            for folder, candidate, opponent in (('main-30-vs-x-vs-main-20', 'main/30', 'x-vs-main/20'), ('main-40-vs-main-20', 'main/10', 'main/20')):
+                path = run/'evaluations'/folder/'report.json'
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(dict(candidate=candidate, opponent=opponent, games=games, settings=protocol)), encoding='utf-8')
+            self.assertEqual(dashboard.resumed(run, league, dict(stage='idle', settings=protocol)), [])
+
 
 class ExternalRatings(unittest.TestCase):
     def test_legacy_match_tracks_current_reference_rating(self):

@@ -402,16 +402,16 @@ def dense_manifests(folder, pattern='*/manifest.json'):
     found = []
     # Runs hold thousands of shards: list folders and stat by string, building a Path only for a new manifest.
     for name in glob.iglob(pattern.removesuffix('/manifest.json'), root_dir=folder):
-        variant, number = os.path.split(name)
-        if not number.isdigit(): continue
+        if not os.path.basename(name).isdigit(): continue
         path = os.path.join(folder, name, 'manifest.json')
         try: modified = os.stat(path).st_mtime_ns
         except OSError: continue
         cached = _dense_manifests.get(path)
         if cached is None or cached[0] != modified:
-            manifest = read_json(Path(path))
+            file = Path(path)
+            manifest = read_json(file)
             if not isinstance(manifest, dict): continue
-            cached = _dense_manifests[path] = (modified, (variant, int(number)), (Path(path), manifest))
+            cached = _dense_manifests[path] = (modified, (file.parent.parent.name, int(file.parent.name)), (file, manifest))
         found.append(cached)
     return [item for _, _, item in sorted(found, key=lambda cached: cached[1])]
 
@@ -534,11 +534,13 @@ def resumed(run, league, evaluator):
         try:
             stat = path.stat()
             scored = report_score(str(path), (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-        except (OSError, ValueError):  # Missing, locked by a Windows rename, or mid-write.
+        except (OSError, ValueError, KeyError):  # Missing, locked by a Windows rename, mid-write or malformed.
             continue
         if scored is None or not dense_stats.same_protocol(scored[2], settings):
             continue
         candidate, opponent, played, score = scored
+        if candidate == live or opponent != wanted.get(candidate, champion) or candidate not in wanted and slug(candidate) in settled:
+            continue  # The ids decide; the folder name only saves opening the file.
         base = (anchors[opponent] if opponent in anchors else entries.get(opponent) or {}).get('elo')
         known = finite(base) and finite(score['elo_delta'])
         interval = score['elo_interval']
