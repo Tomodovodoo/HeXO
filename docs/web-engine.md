@@ -165,7 +165,9 @@ holds both sessions and skips the timing batch.
 
 Every download keeps what it has received in the Cache API in parts of 4 MiB, so a load after a reload or a dropped
 connection asks for the rest with an HTTP range and joins the parts; a server that answers the range with the whole
-file starts over. The complete file then replaces its parts.
+file starts over. When the connection drops or stalls, the bytes since the last part are kept as a shorter part, and
+after a drop the same load goes on from there. A compressed file keeps only its 4 MiB parts, since a range of it is
+sent uncompressed. The complete file then replaces its parts.
 
 To test this without a phone, a page on localhost, 127.0.0.1 or [::1] takes `?stall=adapter,compile,session,timing,warmup`
 (any of them): that step never answers, in the page and in the workers, and the watchdogs take over. Chrome's device

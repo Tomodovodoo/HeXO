@@ -137,6 +137,9 @@ function key(file) {
 
 /** Bytes after which an unfinished download stores what it has as a part; a later load resumes after the parts. */
 const PART = 1 << 22;
+/** Bytes a failed stream must have delivered for the same load to go on after them; one that delivers less may be a
+ * browser whose body streams fail, which gets the whole body at once. */
+const RESUME = 1 << 20;
 class Stalled extends Error {}
 
 /** The Cache API key of part `n` of the download of the file at key `id`. */
@@ -150,28 +153,31 @@ async function heldParts(store, id) {
 }
 
 /**
- * The rest of `response` (a body that starts at byte `start` of the file) as chunks, read so `progress(fraction,
+ * Adds the rest of `response` (a body that starts at byte `start` of the file) to `chunks`, read so `progress(fraction,
  * received, total)` follows the file's bytes. `total` is the manifest's `bytes`, else the Content-Length, else 0
  * (unknown); a compressed response's Content-Length counts the compressed bytes, so a total the body outgrows becomes
- * 0. Every PART bytes `keep(blob)` stores the chunks since the last part. Throws Stalled when no chunk arrives for
- * LIMITS.idle ms.
+ * 0. Every PART bytes `keep(chunks)` stores the chunks since the last part, and with `tail` also when the body fails.
+ * Throws Stalled when no chunk arrives for LIMITS.idle ms.
  */
-async function download(response, {path, start, bytes, keep}, progress) {
+async function download(response, {path, start, bytes, keep, tail, chunks}, progress) {
   const length = Number(response.headers.get('Content-Length'));
   let total = bytes || (length ? start + length : 0);
-  const chunks = [], reader = response.body.getReader();
-  let received = start, pending = 0, from = 0;
+  const reader = response.body.getReader();
+  let received = start, pending = 0, from = chunks.length;
   for (;;) {
     let timer;
     const idle = new Promise((_, reject) => { timer = setTimeout(() => reject(new Stalled(`${path}: the download stalled`)), LIMITS.idle); });
-    const {done, value} = await Promise.race([reader.read(), idle]).catch(error => { reader.cancel().catch(() => {}); throw error; })
-      .finally(() => clearTimeout(timer));
-    if (done) return chunks;
+    const {done, value} = await Promise.race([reader.read(), idle]).catch(async error => {
+      reader.cancel().catch(() => {});
+      if (tail && pending) await keep(chunks.slice(from));
+      throw error;
+    }).finally(() => clearTimeout(timer));
+    if (done) return;
     chunks.push(value);
     received += value.length;
     pending += value.length;
     if (pending >= PART) {
-      await keep(new Blob(chunks.slice(from)));
+      await keep(chunks.slice(from));
       from = chunks.length;
       pending = 0;
     }
@@ -186,8 +192,10 @@ async function download(response, {path, start, bytes, keep}, progress) {
  * `lines`) and stored there, replacing other versions of the path and the parts of unfinished downloads. A file from
  * the site needs a `sha256`, and bytes that do not match it throw. A download stores its bytes in parts of PART bytes
  * as they arrive, so a load after an interrupted one asks for the rest only (an HTTP range; a server that answers
- * with the whole file starts over, keeping the held parts until that body completes). `progress(fraction, received, total)` follows the download's bytes (`total` 0
- * when unknown), from before the request is sent; a file from the Cache API reports progress(1) alone.
+ * with the whole file starts over, keeping the held parts until that body completes). When a stream fails, the bytes
+ * since its last part become a shorter part and the same load goes on after them; not for a compressed body, whose range
+ * would be sent uncompressed. `progress(fraction, received, total)` follows the download's bytes (`total` 0 when
+ * unknown), from before the request is sent; a file from the Cache API reports progress(1) alone.
  */
 export async function cached(file, progress = () => {}) {
   const store = await open(), id = key(file), hit = store && await store.match(id);
@@ -214,17 +222,36 @@ export async function cached(file, progress = () => {}) {
   }
   const {response, local} = found;
   if (!local && !file.sha256) throw new Error(`${file.path}: the site's manifest has no SHA-256 for it`);
-  let stored = parts.length;
-  const keep = replacing ? () => {} : blob => store?.put(partKey(id, stored), new Response(blob)).then(() => { stored++; }, () => {});
-  const body = !response.body ? await new Blob([...parts, await response.arrayBuffer()]).arrayBuffer()
-    : await download(response, {path: file.path, start: offset, bytes: file.bytes, keep}, progress).then(chunks => new Blob([...parts, ...chunks]).arrayBuffer(),
-      async error => {   // a browser whose body stream fails still delivers the whole body at once
-        if (error instanceof Stalled) throw error;
-        progress(0, 0, 0);
-        const again = await request(response.url, {cache: 'reload', ...(local ? {} : {mode: 'cors'})});
-        if (!again.ok) throw new Error(`${file.path}: ${again.status}`);
-        return bounded(again.arrayBuffer(), file.path, LIMITS.whole);   // no chunks to watch: bound the whole read
-      });
+  let stored = parts.length, keeping = store && !replacing;
+  const keep = async chunks => {   // parts must join up: a failed one, or one another load wrote, ends the storing
+    if (!keeping) return;
+    keeping = false;
+    try {
+      if (await store.match(partKey(id, stored))) return;
+      await store.put(partKey(id, stored), new Response(new Blob(chunks)));
+      stored++;
+      keeping = true;
+    } catch {}
+  };
+  let body = response.body ? null : await new Blob([...parts, await response.arrayBuffer()]).arrayBuffer();
+  for (let rest = response, start = offset, chunks = parts; !body;) {
+    const tail = Boolean(file.sha256) && (start > 0 || Number(rest.headers.get('Content-Length')) === file.bytes);   // sent uncompressed
+    const error = await download(rest, {path: file.path, start, bytes: file.bytes, keep, tail, chunks}, progress).catch(error => error);
+    if (!error) {
+      body = await new Blob(chunks).arrayBuffer();
+      break;
+    }
+    if (error instanceof Stalled) throw error;
+    const held = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0), mode = local ? {} : {mode: 'cors'};
+    rest = tail && held - start >= RESUME
+      ? await request(response.url, {cache: 'no-cache', headers: {Range: `bytes=${held}-`}, ...mode}).catch(() => null) : null;
+    start = held;
+    if (rest?.status === 206) continue;
+    progress(0, 0, 0);   // a browser whose body stream fails still delivers the whole body at once
+    const again = await request(response.url, {cache: 'reload', ...mode});
+    if (!again.ok) throw new Error(`${file.path}: ${again.status}`);
+    body = await bounded(again.arrayBuffer(), file.path, LIMITS.whole);   // no chunks to watch: bound the whole read
+  }
   if (file.sha256 && await sha256(body) !== file.sha256) {
     await forget().catch(() => {});
     throw new Error(`${file.path} from ${local ? 'this site' : site()} does not match its SHA-256`);

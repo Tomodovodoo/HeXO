@@ -110,6 +110,32 @@ class Resolver(unittest.TestCase):
         self.assertEqual(case['start'], [[4 * 2 ** 20, 0], [int(4.5 * 2 ** 20), 5 * 2 ** 20]])
         self.assertEqual(case['keys'], 1)
 
+    def test_a_dropped_download_goes_on_after_the_bytes_it_has(self):
+        case = self.out['lossy']
+        self.assertEqual((case['clean']['loads'], case['clean']['sent'], case['clean']['requests']), (1, 5, ['no-cache']))
+        self.assertEqual((case['often']['loads'], case['often']['keys']), (1, 1))
+        self.assertLess(case['often']['sent'], 5.5)
+        self.assertLess(case['tiny']['loads'], 15)   # each load keeps what its stream brought, then tries the whole body
+        self.assertLess(case['tiny']['sent'], 11)
+
+    def test_a_dropped_compressed_download_starts_over(self):
+        case = self.out['lossy']['packed']
+        self.assertEqual((case['loads'], case['requests'], round(case['sent'], 3)), (1, ['no-cache', 'reload'], 3))
+
+    def test_a_stream_that_brings_little_falls_back_to_a_whole_download(self):
+        for name in ('no_streams', 'few_bytes'):
+            with self.subTest(case=name):
+                self.assertEqual((self.out['lossy'][name]['loads'], self.out['lossy'][name]['requests']), (1, ['no-cache', 'reload']))
+
+    def test_a_damaged_tail_is_dropped_and_the_next_load_starts_over(self):
+        case = self.out['lossy']['damaged']
+        self.assertIn('does not match its SHA-256', case['error'])
+        self.assertEqual((case['loads'], case['requests'][-1], case['keys']), (3, 'no-cache', 1))
+
+    def test_a_full_quota_leaves_no_gap_and_does_not_stop_the_load(self):
+        self.assertEqual(self.out['lossy']['full']['parts'], 0)
+        self.assertEqual(self.out['lossy']['full_resumed']['loads'], 1)
+
     def test_a_download_that_goes_quiet_stops_with_an_error(self):
         self.assertEqual(self.out['idle'], {'error': 'quiet.onnx: the download stalled', 'requests': 2, 'reported': [[0, 0, 10]]})
 

@@ -255,6 +255,58 @@ const body = await assets.cached(big, (fraction, received, total) => seen.push([
 out.resume = {first: first.error ?? 'loaded', parts: parts.length, offline: [Boolean(offlineTry.error), kept], ignored: [Boolean(ignored.error), stillKept], ranges: ranged.filter(Boolean), same: Buffer.from(body).equals(whole),
   start: seen.slice(0, 2), keys: [...store.keys()].length};
 
+// A link that delivers `cuts`[i] bytes of the i-th answer and then drops: {loads, sent, requests, error} of loading the
+// file until it is whole, `sent` in bytes on the wire. `packed` is the whole file's compressed size.
+const lossy = async (cuts, {loads = 20, packed = 0, between = () => {}} = {}) => {
+  const file = {path: 'lossy.onnx', sha256: big.sha256, bytes: whole.length}, result = {loads: 0, sent: 0, requests: []};
+  let answers = 0;
+  globalThis.fetch = async (input, init = {}) => {
+    if (String(input).startsWith(BASE)) return new Response('missing', {status: 404});
+    const range = init.headers?.Range, start = Number(/bytes=(\d+)-/.exec(range ?? '')?.[1] ?? 0), body = whole.subarray(start);
+    const wire = range || !packed ? 1 : packed / whole.length, limit = cuts(answers++);
+    result.requests.push(range ?? init.cache);
+    let at = 0;
+    const stream = new ReadableStream({pull(controller) {
+      if (at * wire >= limit) { controller.error(new TypeError('network changed')); return; }
+      if (at >= body.length) { controller.close(); return; }
+      const chunk = body.slice(at, at + MB / 16);
+      controller.enqueue(chunk);
+      at += chunk.length;
+      result.sent += chunk.length * wire;
+    }});
+    return Object.defineProperty(new Response(stream, {status: range ? 206 : 200, headers: {'Content-Length': String(body.length * wire)}}), 'url', {value: String(input)});
+  };
+  for (let loaded; !loaded && result.loads < loads; result.loads++) {
+    loaded = await assets.cached(file).then(bytes => Buffer.from(bytes).equals(whole), error => { result.error = error.message; });
+    if (!loaded) await between(result.loads);
+  }
+  return {...result, sent: result.sent / MB, keys: store.size};
+};
+const held = () => [...store.keys()].filter(k => k.includes('&part='));
+out.lossy = {};
+for (const [name, cuts, options] of [
+  ['clean', () => Infinity], ['often', () => 1.5 * MB], ['tiny', () => 7 / 16 * MB],
+  ['packed', i => i ? Infinity : MB, {packed: 2 * MB}],
+  ['no_streams', i => i ? Infinity : 0],
+  ['few_bytes', i => i ? Infinity : MB / 2],
+  // one load stores a 2 MB tail and ends; its bytes are then damaged
+  ['damaged', i => i ? i < 3 ? 0 : Infinity : 2 * MB, {between: load => { if (!load) new Uint8Array(store.get(held()[0]))[9] ^= 1; }}],
+]) {
+  reset();
+  out.lossy[name] = await lossy(cuts, options);
+}
+reset();
+const cacheApi = caches.open;   // a full quota: the 4 MiB part does not fit, the shorter tail after it would
+caches.open = async () => ({...await cacheApi(), put: async (key, response) => {
+  const bytes = await response.arrayBuffer();
+  if (bytes.byteLength >= 4 * MB) throw new DOMException('full', 'QuotaExceededError');
+  store.set(String(key), bytes);
+}});
+out.lossy.full = {...await lossy(i => i ? 0 : 4.5 * MB, {loads: 1}), parts: held().length};
+reset();
+out.lossy.full_resumed = await lossy(i => i ? Infinity : 4.5 * MB);
+caches.open = cacheApi;
+
 // A download that receives nothing for LIMITS.idle ms stops with an error instead of waiting.
 reset();
 LIMITS.idle = 30;
