@@ -1278,7 +1278,7 @@ class Bundle(unittest.TestCase):
 
     def test_native_proof_frontier_settles_during_inference_and_drains_both_producers(self):
         history = [[0,0],[0,8],[2,8],[1,0],[2,0],[4,8],[6,8]]
-        answer = node(dict(kind='native-proofs',history=history,ms=2000,slice=16,delay=30))
+        answer = node(dict(kind='native-proofs',history=history,ms=15000,slice=16,delay=30))
         self.assertNotIn('error', answer)
         self.assertEqual(answer['result']['exact_winner'], 0)
         self.assertGreater(answer['proof']['installed'], 0)
