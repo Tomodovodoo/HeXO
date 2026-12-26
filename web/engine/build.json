@@ -13,7 +13,7 @@
   "tools/tactical/Cargo.lock": "56319088ab2d82c5dd7becbd5420e692b77fb581b0991d7159ce94df08236ade",
   "tools/tactical/Cargo.toml": "e66ea325f4f19ff20aa23a313982dea56fc6da9cbb1bccc0024862ea8d1dec2a",
   "tools/tactical/src/check.rs": "b1ce169002d8dc32a53fbbabf1b29d3be6a3608b34dc2df47175f69d7fff83f8",
-  "tools/tactical/src/lib.rs": "1e24789c3cfcb14b02dfc604cd3639c44c199fcad42bef345f11f7c6923b812c",
+  "tools/tactical/src/lib.rs": "59f19c939fd21330f39dfc0e0e4e00a1f5f0082087963f10a9545310fcb587ef",
   "tools/tactical/src/native_answer.rs": "8fe59e81eedeada4bfcde112e17ecc30e9545dc1f2938aae6661af1a740646cb",
   "tools/tactical/src/stamps.rs": "ee0942a9230c365b433c595477eaf4a4dea35dbcf21acd2a847169baa193e248",
   "tools/tactical/vendor/hexo-strix/hexo-rs/hexo-engine/Cargo.toml": "c0ab6fd2fef9e17ed86e6aa73e805aa670742e7294b5d3dacb43542838cf8daa",
@@ -92,7 +92,7 @@
  "artefacts": {
   "gumbel.mjs": "7b9cba48f8ce1fbd4a62d069684a5aeddfd05b313542713e1d7152c39275a48f",
   "gumbel.wasm": "f5fd0406dfd0a3977120092e4b37ab3aec6d6e45dd127e8ab90e19bd30bbad5b",
-  "tactical.wasm": "8701ab6f52ce7b9ca8c07e29ea030facbf532849b163a0e747a09aa4aff336b2",
+  "tactical.wasm": "ad758d4823a0459e2ceb47b9296d9a497cf6062efd2482b22eec3d3502342d8c",
   "native/native.mjs": "4459d105e370c980e92e60d7f6588534d2187ecedd61e7ff5c63d5ef633195f7",
   "native/native.wasm": "371a7e1214b7ad14eaa4f3127e910555799b67d67b68f6fecf2c1d8cc57b2ea4",
   "shrimp/shrimp.wasm": "cb2faff81b3d598c2c001544480e5389b605244bf10b8344d2bf45bbe4b75cc3",

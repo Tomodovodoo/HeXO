@@ -18,8 +18,12 @@ use serde::Deserialize;
 use serde_json::{json,Value};
 
 const REVISION:&str="5a771e572553a8bd8e010112b2ce65f16e5afa1b";
-/// PDS-PN table size: one MiB per this many budgeted nodes, clamped to 1..=16 MiB.
-const NODES_PER_TT_MB:u64=2048;
+/// Size of a query's own PDS-PN table: one MiB per 2048 nodes it can search, clamped to 1..=16 MiB.
+/// Allocating the table costs milliseconds, so a short time slice with a huge node budget gets a small one:
+/// 256 nodes per millisecond is far above the solver's speed. From 128 ms on only the node budget counts;
+/// below that `ms` can also steer the search once a table fills, never the soundness of its proofs.
+/// Resident tables (`table_mb`) have their own size.
+fn query_tt_mb(nodes:u64,ms:u32)->usize {(nodes.min(u64::from(ms)*256)/2048).clamp(1,16) as usize}
 /// Certificate size and checker visits scale with search work, up to 200,000.
 fn check_nodes(nodes:u64)->usize {(nodes.saturating_mul(8)).clamp(50_000,200_000) as usize}
 // Exact state keys, never Zobrist hashes. Rules/scope are fixed by this library version.
@@ -121,7 +125,7 @@ fn defend_zone(board:&check::Board,ply:usize,attacker:u8,req:&Request,ctl:&Ctl,m
     let oracle=stamps::Oracle::new(ctl,board);
     let _scope=StampScope::new(oracle);
     let cfg=ProverConfig{driver:DriverKind::Pdspn,wide:true,node_budget:req.nodes,
-        tt_mb:(req.nodes/NODES_PER_TT_MB).clamp(1,16) as usize,pn2_nodes:1000,..Default::default()};
+        tt_mb:query_tt_mb(req.nodes,req.ms),pn2_nodes:1000,..Default::default()};
     let proof={let _time=stamps::measure("forcing");
         prover::pdspn::solve(&position(board,attacker,2),&cfg,ctl).certificate.ok_or("no fallback strategy")?};
     let source=if let ProofNode::Stamp{source}=&proof.nodes[proof.root as usize] {(**source).clone()} else {
@@ -261,7 +265,7 @@ fn shorten(pos:&Position,cert:&ProofCertificate,req:&Request,ctl:&Ctl,meter:&Met
     let deadline=ctl.deadline.map(|d|{let now=Instant::now();now+d.saturating_duration_since(now)/2});
     let ctl=Ctl{deadline,..ctl.clone()};
     let cfg=ProverConfig{driver:DriverKind::PdspnShortest,wide:true,node_budget:left,
-        tt_mb:(left/NODES_PER_TT_MB).clamp(1,16) as usize,pn2_nodes:1000,..Default::default()};
+        tt_mb:query_tt_mb(left,req.ms),pn2_nodes:1000,..Default::default()};
     let found=prover::guided_pdspn_shortest(pos,cert,&cfg,&ctl).ok()?;
     Some((found.certificate?,found.stats.cert_tightened))
 }
@@ -361,7 +365,7 @@ fn run_cached(req:Request,start:Instant,cancel:Arc<AtomicBool>,cache:&Mutex<BTre
         } else {
             let pos=position(&board,side,remaining);
             let cfg=ProverConfig{driver:DriverKind::Pdspn,wide:true,depth_cap:req.depth,
-                node_budget:req.nodes,tt_mb:(req.nodes/NODES_PER_TT_MB).clamp(1,16) as usize,pn2_nodes:1000,
+                node_budget:req.nodes,tt_mb:query_tt_mb(req.nodes,req.ms),pn2_nodes:1000,
                 neural_frontier:req.neural_frontier,..Default::default()};
             if req.idtt_nodes>0 {
                 // A dedicated meter bounds the whole probe, PV reconstruction included.
@@ -799,6 +803,16 @@ mod tests {
         assert_eq!(result["native_verified"],false);
         assert_eq!(result["nodes_fresh"],0);
         assert!(result["reason"].as_str().unwrap().contains("deadline"));
+    }
+    #[test]
+    fn query_table_follows_node_budget_and_time_slice() {
+        // Actor slices: 8 ms, doubled on retries. The largest table returns at 128 ms.
+        assert_eq!([8,16,32,64,128,512].map(|ms|query_tt_mb(10_000_000,ms)),[1,2,4,8,16,16]);
+        // At the wrappers' default limit (1000 ms) the node budget alone sets the size.
+        assert_eq!([2500,8192,20_000,10_000_000].map(|nodes|query_tt_mb(nodes,1000)),[1,4,9,16]);
+        // A small node budget is never raised by the time limit; neither limit can leave 1..=16.
+        assert_eq!([(1000,8),(1000,60_000),(0,1000),(10_000_000,0),(u64::MAX,u32::MAX)]
+            .map(|(nodes,ms)|query_tt_mb(nodes,ms)),[1,1,1,1,16]);
     }
     #[test]
     fn certificate_limit_follows_node_budget() {
