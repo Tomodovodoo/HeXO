@@ -1,12 +1,13 @@
 {
  "sources": {
-  "src/gumbel.cpp": "f81d25028129a0590bd6fccdec0c71a835338969334e8db9b0b57155df38e1df",
-  "src/gumbel_owner.cpp": "d79046ecf2c983bd7efba2dc3963b5d51152ed7fa939e3ff31d3d8dd2eccc16c",
+  "src/gumbel.cpp": "50e60a270146a7388d59a44b9df5f7d3b5b942e92e858030dc4b7e01e14533af",
+  "src/gumbel_owner.cpp": "cd6b9914413fe89f815d57e7b3afa02026ff1931c45d9d2618a7c9ab59d6ce4f",
   "src/gumbel_proof.cpp": "e2466f487f2439b89cb5506eaaa456a3cd4bd313e3c336140592a679ace29c9f",
-  "src/gumbel_feed.cpp": "5f96d1f920fa5503210179a9d2ff49a8efad024fe7f6a8ed28fb1fb7832e45fd",
+  "src/gumbel_feed.cpp": "b06288acdfa795eeab9c68b42a3656449f4d1e60ee1220bb01c0eced6b048084",
   "src/gumbel_batch.cpp": "a5defcd282fd94191c9db41ba069ecff5b11ee058f5b91dcb6523ef551bebf28",
   "src/gumbel_parallel.hpp": "123bee0c1cecbd53fc4bed49e3f9d574f40530dcd34579afc34578378e975e4a",
-  "src/gumbel_broker.hpp": "3465006f4e66ad78efe6dd375a6a051ec001ccac6e65560f9c55959078fe4ef1",
+  "src/gumbel_broker.hpp": "e5d174ef7847500fd7b972d6e4f6849779a68c3f07ccc372f1b8e260160b43fa",
+  "src/fastmath.hpp": "745eac8d19c7f4def1a81489dd228b06fa3a2425fbf1e5f3b85f50c9b6fe3d04",
   "src/hexo.cpp": "9c55ee1a4575df4caa738d0bfff566a0a5c7ad43ff1e3ad7898ead6eb0876853",
   "src/hexo.hpp": "aa4459c649f17ecc209a892f1522952e4a259385a82d15a48c689f5a975cb520",
   "src/nnue.hpp": "38e657c7fe31028565ff971e34742be42e4c82031ac51f70d558828cfc6e4a54",
@@ -91,7 +92,7 @@
  },
  "artefacts": {
   "gumbel.mjs": "7b9cba48f8ce1fbd4a62d069684a5aeddfd05b313542713e1d7152c39275a48f",
-  "gumbel.wasm": "f5fd0406dfd0a3977120092e4b37ab3aec6d6e45dd127e8ab90e19bd30bbad5b",
+  "gumbel.wasm": "bef31c4051f50fb98ce3b8539ae301ebb14c0e1f22c0f08290a21461f14734a9",
   "tactical.wasm": "8701ab6f52ce7b9ca8c07e29ea030facbf532849b163a0e747a09aa4aff336b2",
   "native/native.mjs": "4459d105e370c980e92e60d7f6588534d2187ecedd61e7ff5c63d5ef633195f7",
   "native/native.wasm": "371a7e1214b7ad14eaa4f3127e910555799b67d67b68f6fecf2c1d8cc57b2ea4",
