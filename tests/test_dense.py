@@ -7824,10 +7824,14 @@ class LearnerPipelineTests(unittest.TestCase):
                 differences=[dict(a='main/003999', b='side/003999', elo_delta=500., interval=[400., 600.])]))
             before = {name: hexnet.load_model(mine/f'{name}.pt') for name in ('model', 'ema')}
             state = torch.load(mine/'optimizer.pt', weights_only=True)
-            done = subprocess.run([sys.executable, str(ROOT/'python/dense_learn.py'), '--run', str(run), '--variant', 'side',
+            # The child has its own dense_learn module. Carry @few_rows across both exports.
+            script = ('import sys; sys.path.insert(0, "python"); import dense_learn; '
+                      f'dense_learn.RECALIBRATION_ROWS = {dense_learn.RECALIBRATION_ROWS}; dense_learn.main()')
+            done = subprocess.run([sys.executable, '-c', script, '--run', str(run), '--variant', 'side',
                                    '--steps', '4001', '--workers', '1'],
                                   capture_output=True, text=True, cwd=ROOT, timeout=300)
             self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue((run/'checkpoints'/'side'/'004000'/'ema.pt').is_file())
             after = run/'checkpoints'/'side'/'004001'
             saved = json.loads((after/'manifest.json').read_text())
             self.assertNotIn('copied_from', saved)
