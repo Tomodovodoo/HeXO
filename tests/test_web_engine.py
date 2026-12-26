@@ -383,6 +383,10 @@ class BoardPerspective(unittest.TestCase):
             self.assertEqual(undone, self.cells)
         self.assertEqual(answer['reached'], list(range(12)))
 
+    def test_a_redraw_paints_every_cell_in_view_as_a_plain_scan_does(self):
+        done = subprocess.run([NODE, str(ROOT/'tests'/'web'/'board.mjs')], capture_output=True, text=True, encoding='utf-8')
+        self.assertEqual((done.returncode, done.stdout), (0, 'ok'), done.stderr)
+
 
 @unittest.skipUnless(BUILT, 'needs node and a built web/engine (python tools/build_web.py wasm)')
 @unittest.skipUnless(NODE, 'needs node')

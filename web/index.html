@@ -597,7 +597,8 @@ function fit(){
   cam={size,x:-size*(Math.max(...xs)+Math.min(...xs))/2,y:-size*(Math.max(...ys)+Math.min(...ys))/2};
 }
 const CELL=()=>cam.size-1;
-function hexPath(x,y,s,c=ctx){c.beginPath();for(let k=0;k<6;k++){const a=(60*k-30)*Math.PI/180;const px=x+s*Math.cos(a),py=y+s*Math.sin(a);k?c.lineTo(px,py):c.moveTo(px,py)}c.closePath()}
+const CORNERS=[0,1,2,3,4,5].map(k=>(60*k-30)*Math.PI/180),COS=CORNERS.map(Math.cos),SIN=CORNERS.map(Math.sin);
+function hexPath(x,y,s,c=ctx){c.beginPath();c.moveTo(x+s*COS[0],y+s*SIN[0]);for(let k=1;k<6;k++)c.lineTo(x+s*COS[k],y+s*SIN[k]);c.closePath()}
 /* the cells within 8 of a stone, built on the previous set when the stones only grew */
 let legalCache={id:null,set:null};
 function legalSet(stones){
@@ -631,7 +632,7 @@ function shownStones(){return view===S.history.length?[...S.history,...placing]:
 const layer=document.createElement('canvas'),lctx=layer.getContext('2d');let drawn={sig:null};
 function emptyCell(x,y,near){
   hexPath(x,y,CELL(),lctx);if(near){lctx.fillStyle='#14203a';lctx.fill()}
-  lctx.strokeStyle='rgba(148,163,184,'+(near?.13:.05)+')';lctx.stroke();
+  lctx.strokeStyle=near?'rgba(148,163,184,.13)':'rgba(148,163,184,.05)';lctx.stroke();
 }
 function clearCell(x,y){lctx.save();hexPath(x,y,CELL()+.6,lctx);lctx.clip();lctx.clearRect(x-cam.size,y-cam.size,2*cam.size,2*cam.size);lctx.restore()}
 function paintLayer(w,h,ratio,stones,occupied,legal,settled){
@@ -641,9 +642,19 @@ function paintLayer(w,h,ratio,stones,occupied,legal,settled){
   if(!grows){
     if(layer.width!==canvas.width||layer.height!==canvas.height){layer.width=canvas.width;layer.height=canvas.height}
     lctx.setTransform(ratio,0,0,ratio,0,0);lctx.lineWidth=1;lctx.clearRect(0,0,w,h);
-    const corners=[[0,0],[w,0],[0,h],[w,h]].map(([x,y])=>axial(x,y)),qs=corners.map(c=>c[0]),rs=corners.map(c=>c[1]);
-    for(let q=Math.min(...qs)-3;q<=Math.max(...qs)+3;q++)for(let r=Math.min(...rs)-3;r<=Math.max(...rs)+3;r++){
-      const[x,y]=screen(q,r),k=key(q,r);if(seen(x,y)&&!occupied.has(k))emptyCell(x,y,legal.has(k))}
+    /* screen() for every cell in view, q by q: the turn is linear, so a q's cells lie on a line and only its stretch inside the
+       board is walked (a cell further each way for rounding; seen() decides). Outside q0..q1, r0..r1 no cell is occupied or legal */
+    const[[q0,q1],[r0,r1]]=[0,1].map(i=>{const v=[0,...stones.map(s=>s[i])];return[Math.min(...v)-8,Math.max(...v)+8]});
+    const qs=[[0,0],[w,0],[0,h],[w,h]].map(([x,y])=>axial(x,y)[0]),[a,c]=symmetry.turn([1,0],perspective),[b,d]=symmetry.turn([0,1],perspective);
+    const ox=w/2+cam.x,oy=h/2+cam.y,dx=size*SQ3*(b+d/2),dy=-1.5*size*d;
+    for(let q=Math.min(...qs)-3,end=Math.max(...qs)+3;q<=end;q++){
+      let from=-Infinity,to=Infinity;
+      for(const[at,step,edge]of[[ox+size*SQ3*(a+c/2)*q,dx,w],[oy-1.5*size*c*q,dy,h]])if(step){
+        const u=(-size-at)/step,v=(edge+size-at)/step;from=Math.max(from,Math.floor(Math.min(u,v)));to=Math.min(to,Math.ceil(Math.max(u,v)))}
+      for(let r=from;r<=to;r++){
+        const tr=c*q+d*r,x=ox+size*(SQ3*(a*q+b*r+tr/2)),y=oy+size*(-1.5*tr);if(!seen(x,y))continue;
+        const k=q<q0||q>q1||r<r0||r>r1?'':key(q,r);if(!occupied.has(k))emptyCell(x,y,legal.has(k))}
+    }
     drawn={sig,stones:[],settled:new Set(),legal};
   }else{
     for(const[q,r]of stones.slice(drawn.stones.length)){
