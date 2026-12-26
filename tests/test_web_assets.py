@@ -127,10 +127,20 @@ class Resolver(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertEqual((self.out['lossy'][name]['loads'], self.out['lossy'][name]['requests']), (1, ['no-cache', 'reload']))
 
-    def test_a_damaged_tail_is_dropped_and_the_next_load_starts_over(self):
-        case = self.out['lossy']['damaged']
-        self.assertIn('does not match its SHA-256', case['error'])
-        self.assertEqual((case['loads'], case['requests'][-1], case['keys']), (3, 'no-cache', 1))
+    def test_pieces_that_do_not_fit_are_dropped_and_the_file_is_downloaded_whole(self):
+        for name, loads in (('damaged', 2), ('wrong_range', 1)):
+            with self.subTest(case=name):
+                case = self.out['lossy'][name]
+                self.assertNotIn('SHA-256', case.get('error', ''))
+                self.assertEqual((case['loads'], case['requests'][-1], case['keys']), (loads, 'reload', 1))
+        self.assertEqual((self.out['lossy']['after_two']['loads'], self.out['lossy']['after_two']['keys']), (1, 1))
+
+    def test_a_server_that_ignores_the_range_sends_the_file_once(self):
+        case = self.out['lossy']['ignored_range']
+        self.assertEqual((case['loads'], case['requests']), (1, ['no-cache', 'bytes=2097152-']))
+
+    def test_a_part_write_that_never_ends_does_not_hold_up_the_load(self):
+        self.assertNotIn('hung', self.out['lossy']['hung'])
 
     def test_a_full_quota_leaves_no_gap_and_does_not_stop_the_load(self):
         self.assertEqual(self.out['lossy']['full']['parts'], 0)

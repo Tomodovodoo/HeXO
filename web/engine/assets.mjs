@@ -227,11 +227,19 @@ export async function cached(file, progress = () => {}) {
     if (!keeping) return;
     keeping = false;
     try {
-      if (await store.match(partKey(id, stored))) return;
-      await store.put(partKey(id, stored), new Response(new Blob(chunks)));
+      const at = partKey(id, stored), write = async () => await store.match(at) || store.put(at, new Response(new Blob(chunks)));
+      if (await bounded(write(), file.path, LIMITS.store)) return;
       stored++;
       keeping = true;
     } catch {}
+  };
+  let joined = offset > 0;
+  const mode = local ? {} : {mode: 'cors'}, refetch = async given => {
+    parts.length = 0;   // the received chunks, freed before the whole body arrives
+    progress(0, 0, 0);
+    const again = given ?? await request(response.url, {cache: 'reload', ...mode});
+    if (!again.ok) throw new Error(`${file.path}: ${again.status}`);
+    return bounded(again.arrayBuffer(), file.path, LIMITS.whole);   // no chunks to watch: bound the whole read
   };
   let body = response.body ? null : await new Blob([...parts, await response.arrayBuffer()]).arrayBuffer();
   for (let rest = response, start = offset, chunks = parts; !body;) {
@@ -242,17 +250,26 @@ export async function cached(file, progress = () => {}) {
       break;
     }
     if (error instanceof Stalled) throw error;
-    const held = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0), mode = local ? {} : {mode: 'cors'};
+    const held = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+    progress(file.bytes ? held / file.bytes : 0, held, file.bytes || 0);   // re-arms the watchdog for the next request
     rest = tail && held - start >= RESUME
       ? await request(response.url, {cache: 'no-cache', headers: {Range: `bytes=${held}-`}, ...mode}).catch(() => null) : null;
     start = held;
-    if (rest?.status === 206) continue;
-    progress(0, 0, 0);   // a browser whose body stream fails still delivers the whole body at once
-    const again = await request(response.url, {cache: 'reload', ...mode});
-    if (!again.ok) throw new Error(`${file.path}: ${again.status}`);
-    body = await bounded(again.arrayBuffer(), file.path, LIMITS.whole);   // no chunks to watch: bound the whole read
+    joined = rest?.status === 206;
+    if (joined) continue;
+    if (rest?.status !== 200) {
+      rest?.body?.cancel().catch(() => {});
+      rest = null;
+    }
+    body = await refetch(rest);   // a browser whose body stream fails still delivers the whole body at once
   }
-  if (file.sha256 && await sha256(body) !== file.sha256) {
+  let intact = !file.sha256 || await sha256(body) === file.sha256;
+  if (!intact && joined) {   // pieces that do not fit (a wrong range, a changed file, two loads' parts): the file at once
+    await forget().catch(() => {});   // first, so a failed refetch does not leave them to the next load
+    body = await refetch();
+    intact = await sha256(body) === file.sha256;
+  }
+  if (!intact) {
     await forget().catch(() => {});
     throw new Error(`${file.path} from ${local ? 'this site' : site()} does not match its SHA-256`);
   }

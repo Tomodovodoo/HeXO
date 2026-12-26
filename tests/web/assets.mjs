@@ -257,12 +257,14 @@ out.resume = {first: first.error ?? 'loaded', parts: parts.length, offline: [Boo
 
 // A link that delivers `cuts`[i] bytes of the i-th answer and then drops: {loads, sent, requests, error} of loading the
 // file until it is whole, `sent` in bytes on the wire. `packed` is the whole file's compressed size.
-const lossy = async (cuts, {loads = 20, packed = 0, between = () => {}} = {}) => {
+// `answer`(range start, answers so far) can change a range's answer: {status, from}, `from` the byte it starts at.
+const lossy = async (cuts, {loads = 20, packed = 0, between = () => {}, answer = () => ({})} = {}) => {
   const file = {path: 'lossy.onnx', sha256: big.sha256, bytes: whole.length}, result = {loads: 0, sent: 0, requests: []};
   let answers = 0;
   globalThis.fetch = async (input, init = {}) => {
     if (String(input).startsWith(BASE)) return new Response('missing', {status: 404});
-    const range = init.headers?.Range, start = Number(/bytes=(\d+)-/.exec(range ?? '')?.[1] ?? 0), body = whole.subarray(start);
+    const range = init.headers?.Range, start = Number(/bytes=(\d+)-/.exec(range ?? '')?.[1] ?? 0);
+    const {status = 206, from = start} = range ? answer(start, answers) : {status: 200}, body = whole.subarray(from);
     const wire = range || !packed ? 1 : packed / whole.length, limit = cuts(answers++);
     result.requests.push(range ?? init.cache);
     let at = 0;
@@ -274,7 +276,7 @@ const lossy = async (cuts, {loads = 20, packed = 0, between = () => {}} = {}) =>
       at += chunk.length;
       result.sent += chunk.length * wire;
     }});
-    return Object.defineProperty(new Response(stream, {status: range ? 206 : 200, headers: {'Content-Length': String(body.length * wire)}}), 'url', {value: String(input)});
+    return Object.defineProperty(new Response(stream, {status, headers: {'Content-Length': String(body.length * wire)}}), 'url', {value: String(input)});
   };
   for (let loaded; !loaded && result.loads < loads; result.loads++) {
     loaded = await assets.cached(file).then(bytes => Buffer.from(bytes).equals(whole), error => { result.error = error.message; });
@@ -289,6 +291,8 @@ for (const [name, cuts, options] of [
   ['packed', i => i ? Infinity : MB, {packed: 2 * MB}],
   ['no_streams', i => i ? Infinity : 0],
   ['few_bytes', i => i ? Infinity : MB / 2],
+  ['wrong_range', i => i ? Infinity : 2 * MB, {answer: () => ({from: 0})}],
+  ['ignored_range', i => i ? Infinity : 2 * MB, {answer: () => ({status: 200, from: 0})}],
   // one load stores a 2 MB tail and ends; its bytes are then damaged
   ['damaged', i => i ? i < 3 ? 0 : Infinity : 2 * MB, {between: load => { if (!load) new Uint8Array(store.get(held()[0]))[9] ^= 1; }}],
 ]) {
@@ -305,7 +309,15 @@ caches.open = async () => ({...await cacheApi(), put: async (key, response) => {
 out.lossy.full = {...await lossy(i => i ? 0 : 4.5 * MB, {loads: 1}), parts: held().length};
 reset();
 out.lossy.full_resumed = await lossy(i => i ? Infinity : 4.5 * MB);
+caches.open = async () => ({...await cacheApi(), put: () => new Promise(() => {})});   // a write that never ends
+LIMITS.store = 30;
+reset();
+out.lossy.hung = await Promise.race([lossy(() => 2 * MB, {loads: 1, answer: () => ({status: 503})}), new Promise(r => setTimeout(r, 2000, {hung: true}))]);
+LIMITS.store = 10000;
 caches.open = cacheApi;
+reset();   // two loads that drop at once keep tails of different lengths, which must not cost the next load
+await Promise.all([lossy(i => [2 * MB, 3 * MB][i] ?? 0, {loads: 1}), assets.cached({path: 'lossy.onnx', sha256: big.sha256, bytes: whole.length}).catch(() => {})]);
+out.lossy.after_two = await lossy(() => Infinity, {loads: 1});
 
 // A download that receives nothing for LIMITS.idle ms stops with an error instead of waiting.
 reset();
