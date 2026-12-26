@@ -3,6 +3,7 @@ multi-run comparison page at / and per-run detail at /?run=<name>. Read-only exc
 server appends to for dense runs with a live process (dense_config layout)."""
 import argparse
 from datetime import datetime, timezone
+import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import hashlib
@@ -399,17 +400,20 @@ _dense_manifests = {}
 def dense_manifests(folder, pattern='*/manifest.json'):
     """(path, manifest) pairs under numbered folders, re-read only when their mtime changes."""
     found = []
-    for path in folder.glob(pattern):
-        if not path.parent.name.isdigit(): continue
-        try: modified = path.stat().st_mtime_ns
+    # Runs hold thousands of shards: list folders and stat by string, building a Path only for a new manifest.
+    for name in glob.iglob(pattern.removesuffix('/manifest.json'), root_dir=folder):
+        variant, number = os.path.split(name)
+        if not number.isdigit(): continue
+        path = os.path.join(folder, name, 'manifest.json')
+        try: modified = os.stat(path).st_mtime_ns
         except OSError: continue
         cached = _dense_manifests.get(path)
         if cached is None or cached[0] != modified:
-            manifest = read_json(path)
+            manifest = read_json(Path(path))
             if not isinstance(manifest, dict): continue
-            cached = _dense_manifests[path] = (modified, manifest)
-        found.append((path, cached[1]))
-    return sorted(found, key=lambda item: (item[0].parent.parent.name, int(item[0].parent.name)))
+            cached = _dense_manifests[path] = (modified, (variant, int(number)), (Path(path), manifest))
+        found.append(cached)
+    return [item for _, _, item in sorted(found, key=lambda cached: cached[1])]
 
 
 @lru_cache(maxsize=None)
@@ -486,6 +490,19 @@ def provisional(league, evaluator):
                 elo_interval=[base+v for v in interval] if known and isinstance(interval, list) and all(map(finite, interval)) else None)
 
 
+@lru_cache(maxsize=1024)
+def report_score(path, stamp):
+    """(candidate, opponent, settings, tally) of one report version, None without games; never retain its games.
+    A failed read raises, so it is not cached."""
+    report = json.loads(Path(path).read_text(encoding='utf-8'))
+    if not isinstance(report, dict): return None
+    candidate, opponent, games, settings = (report.get(k) for k in ('candidate', 'opponent', 'games', 'settings'))
+    if not isinstance(candidate, str) or not isinstance(opponent, str) or not isinstance(games, list) or not games \
+            or not isinstance(settings, dict):
+        return None
+    return candidate, opponent, settings, dense_stats.tally(games)
+
+
 def resumed(run, league, evaluator):
     """League-shaped rows, like `provisional`, of every checkpoint without a league entry whose report against the
     champion already holds games (an evaluation waiting to resume, or one un-rated for more games), of every skipped
@@ -494,7 +511,8 @@ def resumed(run, league, evaluator):
     the evaluator is playing now is left to `provisional`. The score is dense_stats.tally of the report's games
     (capped games count half a point) and games_planned the report's sprt_max_games setting. Reports without games
     or played under another protocol than the evaluator's published settings (which the evaluator would archive
-    rather than resume) are ignored, as are all reports while the evaluator publishes no settings."""
+    rather than resume) are ignored, as are all reports while the evaluator publishes no settings. Reports are
+    picked by folder name (dense_eval.report_path), so those of rated checkpoints are never opened."""
     champion, settings = league.get('champion'), evaluator.get('settings')
     if not isinstance(champion, str) or not isinstance(settings, dict):
         return []
@@ -503,26 +521,29 @@ def resumed(run, league, evaluator):
     live = (evaluator.get('comparison') or {}).get('candidate') if evaluator.get('stage') in ('playing', 'throttled') else None
     anchors = league.get('anchors') or {}
     wanted = {v['id']: v['checkpoint'] for v in variants if not v.get('verdict') and isinstance(v.get('checkpoint'), str)}
+    slug = lambda cid: cid.replace('/', '-')
+    trials = {f'{slug(cid)}-vs-{slug(checkpoint)}' for cid, checkpoint in wanted.items() if cid != live}
+    settled = {slug(cid) for cid in (live, *(cid for cid, c in entries.items() if not c.get('skipped')), *(v['id'] for v in variants))
+               if isinstance(cid, str)}
+    against = f'-vs-{slug(champion)}'
     rows = []
-    for path in (run/'evaluations').glob('*-vs-*/report.json'):
-        report = read_json(path, {})
-        candidate, opponent, games = report.get('candidate'), report.get('opponent'), report.get('games')
-        if not isinstance(candidate, str) or not isinstance(opponent, str) or candidate == live \
-                or not isinstance(games, list) or not games or not isinstance(report.get('settings'), dict) \
-                or not dense_stats.same_protocol(report['settings'], settings):
+    for folder in (run/'evaluations').glob('*-vs-*'):
+        if folder.name not in trials and (not folder.name.endswith(against) or folder.name.removesuffix(against) in settled):
             continue
-        if candidate in wanted:
-            if opponent != wanted[candidate]:
-                continue
-        elif (candidate in entries and not entries[candidate].get('skipped')) or any(v['id'] == candidate for v in variants) \
-                or opponent != champion:
+        path = folder/'report.json'
+        try:
+            stat = path.stat()
+            scored = report_score(str(path), (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        except (OSError, ValueError):  # Missing, locked by a Windows rename, or mid-write.
             continue
+        if scored is None or not dense_stats.same_protocol(scored[2], settings):
+            continue
+        candidate, opponent, played, score = scored
         base = (anchors[opponent] if opponent in anchors else entries.get(opponent) or {}).get('elo')
-        score = dense_stats.tally(games)
         known = finite(base) and finite(score['elo_delta'])
         interval = score['elo_interval']
         rows.append(dict(id=candidate, opponent=opponent, **{k: score[k] for k in ('wins', 'losses', 'capped', 'games')},
-                         games_planned=report['settings'].get('sprt_max_games'),
+                         games_planned=played.get('sprt_max_games'),
                          elo=base+score['elo_delta'] if known else None,
                          elo_interval=[base+v for v in interval] if known and isinstance(interval, list) and all(map(finite, interval)) else None))
     step = lambda cid: int(cid.split('/')[1].split('@')[0]) if cid.split('/')[1].split('@')[0].isdigit() else 0

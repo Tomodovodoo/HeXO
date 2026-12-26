@@ -147,6 +147,62 @@ class ResumedReports(unittest.TestCase):
             (run/'evaluator-status.json').write_text(json.dumps(idle), encoding='utf-8')
             self.assertEqual([r['id'] for r in dashboard.dense_run(run, {})['evaluator']['resumed']], ['new-schedule/202500', 'new-schedule/207500'])
 
+    def test_polls_open_only_changed_reports_that_can_have_a_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            protocol = dict(sims=64, sprt_max_games=64)
+            league = dict(champion='main/20', checkpoints=[dict(id='main/10', elo=0.), dict(id='main/20', elo=100.)],
+                          variants=[dict(id='main/10@puct', checkpoint='main/10')])
+            evaluator = dict(stage='idle', settings=protocol)
+            def pairs(count):
+                return [dict(seed=s, challenger_color=c, winner=c if s % 2 else 0) for s in range(count) for c in (0, 1)]
+            def write(candidate, games, opponent='main/20'):
+                path = run/'evaluations'/f'{candidate.replace("/", "-")}-vs-{opponent.replace("/", "-")}'/'report.json'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                staged = path.with_suffix('.tmp')
+                staged.write_text(json.dumps(dict(candidate=candidate, opponent=opponent, games=games, settings=protocol)),
+                                  encoding='utf-8')
+                os.utime(staged, ns=(1, 1))  # A coarse clock: the replaced file, not its mtime, marks the change.
+                os.replace(staged, path)
+                return path
+            opened, read_text = [], Path.read_text
+            def read(path, *args, **kwargs):
+                opened.append(path)
+                return read_text(path, *args, **kwargs)
+            def poll():
+                opened.clear()
+                return {row['id']: row['games'] for row in dashboard.resumed(run, league, evaluator)}
+            write('main/20', pairs(2), 'main/10')  # Settled in the league.
+            write('main/30', pairs(2), 'main/10')  # Not against the champion.
+            trial = write('main/10@puct', pairs(1), 'main/10')
+            report = write('main/30', pairs(2))
+            with patch.object(Path, 'read_text', read):
+                self.assertEqual(poll(), {'main/10@puct': 2, 'main/30': 4})
+                self.assertCountEqual(opened, [trial, report])
+                self.assertEqual(poll(), {'main/10@puct': 2, 'main/30': 4})
+                self.assertEqual(opened, [])
+                write('main/30', pairs(3))
+                self.assertEqual(poll(), {'main/10@puct': 2, 'main/30': 6})
+                self.assertEqual(opened, [report])
+                league['checkpoints'][0]['elo'] = 50.  # Ratings are applied to the cached tally at every poll.
+                self.assertEqual(dashboard.resumed(run, league, evaluator)[0]['elo'], 50.)
+                whole = report.read_bytes()
+                report.write_bytes(whole[:-9])
+                self.assertEqual(poll(), {'main/10@puct': 2})
+                report.write_bytes(whole)
+                self.assertEqual(poll(), {'main/10@puct': 2, 'main/30': 6})
+                write('main/30', pairs(4))
+                with patch.object(Path, 'read_text', side_effect=PermissionError):  # Locked by a Windows rename.
+                    self.assertEqual(poll(), {'main/10@puct': 2})
+                self.assertEqual(poll(), {'main/10@puct': 2, 'main/30': 8})
+                evaluator.update(stage='playing', comparison=dict(candidate='main/30', opponent='main/20'))
+                write('main/30', pairs(5))
+                self.assertEqual(poll(), {'main/10@puct': 2})
+                self.assertEqual(opened, [])
+                evaluator['stage'] = 'idle'
+                report.unlink()
+                self.assertEqual(poll(), {'main/10@puct': 2})
+
 
 class ExternalRatings(unittest.TestCase):
     def test_legacy_match_tracks_current_reference_rating(self):
