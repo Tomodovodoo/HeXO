@@ -16,7 +16,7 @@ import hexnet
 import play
 import tactical_proof
 from neural_search import EvaluationCache, GameGraph, NeuralSearch
-from tests import SLOW, slow
+from tests import QUERY_MS, SLOW, slow
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT/'web'/'engine'
@@ -1249,7 +1249,8 @@ class Bundle(unittest.TestCase):
     def test_explicit_deep_solve_proves_the_side_to_move_lost_before_and_after_its_last_stone(self):
         history = self.lost_history()
         for ply in (len(history), len(history) - 1):
-            answer = node(dict(kind='worker-turn', history=history[:ply], simulations=8, nodes=4096, proveMs=5000))
+            answer = node(dict(kind='worker-turn', history=history[:ply], simulations=8, nodes=4096, proveMs=QUERY_MS))
+            self.assertIsNotNone(answer['proof'], (ply, answer['solver']))
             self.assertEqual(answer['proof']['winner'], 0, ply)
 
     def test_solver_preset_proves_a_known_forced_win_in_the_page_session(self):
