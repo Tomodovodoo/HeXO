@@ -11546,9 +11546,9 @@ class DenseTimedWorker(unittest.TestCase):
             from time_control import allowance
             import threading
             player = DensePlayer(Path(folder), 'cpu', model=path, net_kernels='reference')
-            def turn(game):
+            def turn(game, **limits):
                 return dense_turn(player, [cell[:2] for cell in game.cells],
-                                  allowance(movetime=1000) | dict(simulations=16), threading.Event())
+                                  allowance(movetime=1000) | dict(simulations=16) | limits, threading.Event())
             game = Game([[0, 0]])
             try:
                 player.configure(dict(solver=False))
@@ -11576,7 +11576,7 @@ class DenseTimedWorker(unittest.TestCase):
                     self.assertEqual(result['stones'][0]['exact_winner'], -1)
                     self.assertEqual(result['stones'][1]['exact_winner'], winner)
                     self.assertEqual(result['moves'], [[1, 0], [2, 0]])
-                # Play follows the full improved policy, including a move outside
+                # Policy mode follows the full improved policy, including a move outside
                 # the owner's last halving finalists, and retargets that position.
                 with unittest.mock.patch('hybrid_scheduler.InferenceService') as service_type:
                     service = service_type.return_value
@@ -11589,7 +11589,7 @@ class DenseTimedWorker(unittest.TestCase):
                         dict(producer=0, game=0, model=0, token=2, history=[[0,0],[0,1]], context='second',
                              action=[0,2], exact_winner=-1, root_completed=3, completed=4,
                              edges=np.array([[0,2,0,0,.6,1,3,3,1]], float))]
-                    result = turn(game)
+                    result = turn(game, choice='policy')
                     self.assertEqual(service.retarget.call_args_list[1].args[2], [[0,0],[0,1]])
                 self.assertEqual(result['moves'], [[0,1],[0,2]])
                 self.assertEqual(result['stones'][1]['history'], [[0,0],[0,1]])
