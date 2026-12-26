@@ -698,7 +698,14 @@ def book_rows(run):
         book = dense_openings.FROZEN/f'{suite}.json'
     folder = run/'evaluations'
     paths = sorted(folder.glob('*/report*.json'))
-    stamp = lambda path: (path.stat().st_mtime_ns, path.stat().st_size) if path.exists() else None
+    def stamp(path):
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        # An atomic replacement can have the same size and timestamp as its predecessor.
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
     shards = []
     if suite == dense_openings.LIVE:
         for path, manifest in dense_manifests(run/'shards'):
