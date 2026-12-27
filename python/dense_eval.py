@@ -990,39 +990,55 @@ class Evaluator:
             self.point()
 
     def point(self):
-        """Rewrite actor.json {checkpoint, reason, updated_at, vetoed} and log an 'actor_model' event when its
-        checkpoint or vetoed list changes. The checkpoint is the newest complete checkpoint of config.learner.variant
-        (reason 'newest'); once that checkpoint is demoted or the Elo interval (`tally`) of its games against the
-        champion it met (`met`, else the current champion; its `direct` games, counted once their colour pair is complete) lies entirely below
-        veto_margin, it joins `vetoed` (the last 16 kept) for good and the checkpoint is the highest-rated one
-        neither demoted, skipped nor vetoed (else the champion) until a newer export. Without a checkpoint of the
-        variant nothing is written."""
-        own = [e[0] for e in checkpoints(self.run) if e[0].split('/')[0] == self.config.learner.variant]
+        """Keep actors on the newest complete export of the learner variant until it is demoted or its
+        direct games against the incumbent put its entire Elo interval below veto_margin. Retain the last
+        16 vetoes. A veto selects a complete champion until the next export. Publish only changes."""
+        exports = [cid for cid, _, _ in checkpoints(self.run)]
+        own = [cid for cid in exports if cid.split('/')[0] == self.config.learner.variant]
         if not own:
             return
         path, newest = self.run/'actor.json', own[-1]
         pointer = json.loads(path.read_text()) if path.exists() else dict(checkpoint=None, vetoed=[])
         vetoed, entry = list(pointer['vetoed']), self.entry(newest) or {}
-        rival = self.met(newest) or self.league['champion']
+        rival = self.incumbent(entry) or self.league['champion']
         why = None
-        if newest not in vetoed and rival not in (None, newest):
-            interval = tally(self.direct(newest, rival))['elo_interval']
+        if newest not in vetoed:
             if entry.get('demoted'):
                 why = 'demoted by its panel'
-            elif interval and interval[1] < self.settings.veto_margin:
-                why = f'Elo {interval[0]:+.0f} to {interval[1]:+.0f} vs {rival}, below {self.settings.veto_margin:+.0f}'
+            elif rival not in (None, newest):
+                interval = tally(self.direct(newest, rival))['elo_interval']
+                if interval and interval[1] < self.settings.veto_margin:
+                    why = f'Elo {interval[0]:+.0f} to {interval[1]:+.0f} vs {rival}, below {self.settings.veto_margin:+.0f}'
             if why:
                 vetoed = (vetoed+[newest])[-16:]
         checkpoint, reason = newest, 'newest'
         if newest in vetoed:
-            rated = [c for c in self.league['checkpoints'] if c.get('elo') is not None and not c.get('demoted')
-                     and not c.get('skipped') and c['id'] not in vetoed]
-            checkpoint = max(rated, key=lambda c: c['elo'])['id'] if rated else self.league['champion']
-            reason = f'{newest} vetoed' + (f': {why}' if why else '') + f'; best-rated {checkpoint}'
+            checkpoint = self.fallback(vetoed, set(exports), newest)
+            reason = f'{newest} vetoed' + (f': {why}' if why else '') + f'; fallback {checkpoint}'
         if checkpoint != pointer['checkpoint'] or vetoed != pointer['vetoed']:
             write_json(path, dict(checkpoint=checkpoint, reason=reason, updated_at=time.time(), vetoed=vetoed))
             log_event(self.run, 'evaluator', 'actor_model', f'actors play {checkpoint}: {reason}', checkpoint=checkpoint,
                       previous=pointer['checkpoint'], reason=reason, vetoed=vetoed)
+
+    @staticmethod
+    def incumbent(entry):
+        """For older leagues, a review verdict can supersede the original panel incumbent.
+        Match order is mutable and can start with a search variant or an anchor."""
+        if 'previous_champion' in entry:
+            return entry['previous_champion']
+        return (entry.get('verdict') or {}).get('opponent') or (entry.get('panel') or {}).get('incumbent')
+
+    def fallback(self, vetoed, complete, newest):
+        """Walk champion history, ignoring the mixed ladder. Without an eligible predecessor
+        keep the champion, or the newest complete export if the champion is unavailable."""
+        entries = {c['id']: c for c in self.league['checkpoints']}
+        champion = cid = self.league['champion']
+        while cid in entries:
+            entry = entries.pop(cid)
+            if cid in complete and cid not in vetoed and not entry.get('demoted') and not entry.get('skipped'):
+                return cid
+            cid = self.incumbent(entry)
+        return champion if champion in complete else newest
 
     def use(self, *names):
         """Keep exactly the named checkpoints and variants loaded (Seal once, lazily), a variant as its own model
@@ -1387,6 +1403,7 @@ class Evaluator:
         write_league(self.run, self.league, self.config, self.settings.fill_top)
 
     def promote(self, cid, previous, panel=None):
+        self.entry(cid)['previous_champion'] = previous
         self.crown(cid)
         write_json(self.run/'champion.json', dict(checkpoint=cid, ema_sha256=digest(self.run/'checkpoints'/cid/'ema.pt'),
                                                   updated_at=time.time()))

@@ -11101,6 +11101,91 @@ class EvaluatorLoopTests(unittest.TestCase):
         self.assertFalse(dense_eval.report_path(self.run, 'main/000050', 'main/000040').exists())
         self.assertEqual([m['opponent'] for m in evaluator.entry('main/000050')['matches']], ['main/000010'])
 
+    def test_a_veto_sends_actors_to_the_champion_not_the_top_elo(self):
+        """Games at another search budget put main/000010 above champion main/000020 in the pooled league. Once
+        main/000030 loses its direct games, the actors still resolve to the champion."""
+        top, champion, newest = 'main/000010', 'main/000020', 'main/000030'
+        self.export(10, 20, 30)
+        self.start(decision='posterior')                                     # writes config.json
+        self.report(top, champion, [1, 1]*28+[0, 0]*4)
+        path = dense_eval.report_path(self.run, top, champion)
+        report = json.loads(path.read_text())
+        path.write_text(json.dumps(dict(report, settings=dict(report['settings'], sims=16))))
+        self.report(newest, champion, [0]*64)
+        entry = lambda step: dict(id=f'main/{step:06d}', variant='main', step=step, elo=0., elo_interval=None, matches=[])
+        (self.run/'league.json').write_text(json.dumps(dict(champion=champion, checkpoints=[entry(10), entry(20)])))
+        evaluator = self.start(decision='posterior', sprt_max_games=64)
+        self.assertTrue(evaluator.step())
+        league = self.league()
+        elo = {c['id']: c['elo'] for c in league['checkpoints']}
+        self.assertEqual((league['champion'], max(elo, key=elo.get)), (champion, top))
+        pointer = json.loads((self.run/'actor.json').read_text())
+        self.assertEqual((pointer['checkpoint'], pointer['vetoed']), (champion, [newest]))
+        self.assertEqual(dense_selfplay.resolve(self.run, source='newest_veto')[0], champion)
+
+    def test_a_veto_walks_back_from_an_unsound_champion(self):
+        """Actors skip a demoted or vetoed champion for the champion it met, never for the top of the league. With no
+        sound predecessor on record they keep the champion."""
+        first, top, later, newest = (f'main/{step:06d}' for step in (10, 20, 30, 40))
+        self.export(10, 20, 30, 40)
+        evaluator = self.start()
+        entry = lambda cid, elo=0., **extra: dict(id=cid, variant='main', step=int(cid[-6:]), elo=elo, matches=[], **extra)
+        for champion, demoted, known, vetoed, expected in (
+                (later, False, True, [], later), (later, False, True, [later], first), (later, True, True, [], first),
+                (later, True, False, [], later), (newest, False, True, [], later)):
+            with self.subTest(champion=champion, demoted=demoted, known=known, vetoed=vetoed):
+                evaluator.league = dict(champion=champion, checkpoints=[
+                    entry(first), entry(top, 500.),
+                    entry(later, demoted=demoted, panel=dict(incumbent=first) if known else {}),
+                    entry(newest, demoted=True, panel=dict(incumbent=later))])
+                (self.run/'actor.json').write_text(json.dumps(dict(checkpoint=newest, vetoed=vetoed)))
+                evaluator.publish(True)
+                pointer = json.loads((self.run/'actor.json').read_text())
+                self.assertEqual((pointer['checkpoint'], pointer['vetoed']), (expected, vetoed+[newest]))
+
+    def test_actor_fallback_ignores_fill_order_and_missing_exports(self):
+        first, lucky, removed, champion, newest = (f'main/{step:06d}' for step in (10, 20, 25, 30, 40))
+        self.export(10, 20, 30, 40)
+        evaluator = self.start()
+        search = first+'@policy'
+        for history, expected in (
+                (dict(matches=[dict(opponent=search)]), champion),
+                (dict(matches=[dict(opponent=lucky)]), champion),
+                (dict(verdict=None, panel=None), champion),
+                (dict(panel=dict(incumbent=removed)), first),
+                (dict(panel=dict(incumbent=first), verdict=dict(decision='promote', review=True, opponent=lucky)), lucky),
+                (dict(previous_champion=first, panel=dict(incumbent=lucky)), first),
+                (dict(previous_champion=champion), champion)):
+            with self.subTest(history=history):
+                evaluator.league = dict(champion=champion, variants=[dict(id=search)], checkpoints=[
+                    dict(id=first), dict(id=lucky), dict(id=removed, panel=dict(incumbent=first)),
+                    dict(id=champion, **history), dict(id=newest)])
+                (self.run/'actor.json').write_text(json.dumps(dict(checkpoint=newest, vetoed=[newest, champion])))
+                evaluator.point()
+                restored, path = dense_selfplay.resolve(self.run, source='newest_veto')
+                self.assertEqual(restored, expected)
+                self.assertTrue(path.is_file())
+
+    def test_a_champion_remembers_its_predecessor_without_a_panel(self):
+        first, second = 'main/000010', 'main/000020'
+        self.export(10, 20)
+        evaluator = self.start()
+        evaluator.league = dict(champion=first, checkpoints=[dict(id=first), dict(id=second)])
+        evaluator.promote(second, first)
+        (self.run/'actor.json').write_text(json.dumps(dict(checkpoint=second, vetoed=[second])))
+        evaluator.point()
+        self.assertEqual(dense_selfplay.resolve(self.run, source='newest_veto')[0], first)
+
+    def test_an_anchor_or_fill_match_cannot_veto_the_first_champion(self):
+        cid = 'main/000010'
+        self.export(10)
+        evaluator = self.start()
+        evaluator.league = dict(champion=cid, checkpoints=[
+            dict(id=cid, matches=[dict(opponent=evaluator.anchor_id)])])
+        with unittest.mock.patch.object(evaluator, 'direct', side_effect=AssertionError('unexpected veto opponent')):
+            evaluator.point()
+        self.assertEqual(json.loads((self.run/'actor.json').read_text())['vetoed'], [])
+
     def test_demoted_checkpoints_are_not_variant_heads(self):
         league = dict(champion='main/000010', checkpoints=[
             dict(id='main/000010', variant='main', step=10, elo=0., matches=[]),
