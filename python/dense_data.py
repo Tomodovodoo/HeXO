@@ -86,6 +86,7 @@ import types
 import numpy as np
 
 import dense_config
+import formats
 import hexcrop
 from legacy.train import digest, write_json
 
@@ -134,6 +135,17 @@ def legal_digest(actions):
 def player_at(ply):
     """Side to move before placement `ply`: ply 0 is player 0's single stone, then two-stone turns."""
     return ((ply+1)//2) % 2
+
+
+def played_out(episode):
+    """Whether the last placement completes six in a row for the episode's winner. A game ended at a proof names its
+    winner before the winning stones are played, and a proof line may still reach its six, so `reason` cannot tell."""
+    moves, winner = episode['moves'], episode['winner']
+    last = len(moves)-1
+    if winner < 0 or last < 10 or player_at(last) != winner:
+        return False
+    own = {tuple(moves[t]): winner for t in range(last+1) if player_at(t) == winner}
+    return formats.wins(moves[last], winner, own)
 
 
 def holdout_key(episode):
@@ -1518,7 +1530,8 @@ def examples(window, refs, rng, lam=.9, bootstrap_weight=1., horizon=16, cheap_v
       future uint8 [2, S, S]: crop-plane cells occupied after the next 6 / 20 placements (stones already on
         the board included; truncated at the game end). With future_target='masked', uint8 [S,S] classes
         0 empty, 1 own, 2 opponent after 20 placements, relative to this row's mover. Only future placements
-        are rendered; the loss excludes cells occupied now. A capped game needs the full horizon;
+        are rendered; the loss excludes cells occupied now. A game not played out to six (capped, or ended at
+        a proof) needs the full horizon;
       next_cells int64 [M], next_policy float32 [M], next_weight: the next ply's policy (the ply+1 row's
         improved policy over the ply+1 native legal list: the opponent's reply after the second stone of a
         turn, the same player's second stone after the first), each cell mapped into this crop (-1 off the
@@ -1590,10 +1603,11 @@ def examples(window, refs, rng, lam=.9, bootstrap_weight=1., horizon=16, cheap_v
         future = np.zeros((2, s.size, s.size), np.uint8)
         occupied = crop_index(s, moves[:min(T, t+max(FUTURE))])
         known = np.zeros(2, np.float32)
+        finished = t+max(FUTURE) > T and played_out(e)    # only asked where a horizon passes the last stone
         for k, h in enumerate(FUTURE):
             cells = occupied[:min(T, t+h)]
             future[k].reshape(-1)[cells[cells >= 0]] = 1
-            known[k] = e['winner'] >= 0 or t+h <= T
+            known[k] = finished or t+h <= T
         if future_target == 'masked':
             future = np.zeros((s.size, s.size), np.uint8)
             for u in range(t, min(T, t+20)):
@@ -1634,7 +1648,7 @@ def collate_arrays(samples, targets):
         next_counts int64 [B], next_policy float32 [B,M] (zero beyond counts);
       policy_weight, value, value_weight, outcome, outcome_weight, exact, short_value, short_weight, next_weight;
       future_weight [B,2] per horizon (legacy) or [B,1] (masked)
-      (0 where a capped game ends before the horizon)
+      (0 where a game not played out to six ends before the horizon)
         float32 [B]; player, remaining int64 [B].
     """
     groups = {}

@@ -2143,6 +2143,70 @@ class DenseDataTests(unittest.TestCase):
                     self.assertEqual(b['future'].shape, (len(b['counts']), size, size))
                     self.assertEqual(b['future_weight'].shape, (len(b['counts']), 1))
 
+    def proven_future_weights(self, games, complete):
+        """Future weights {mode: per game, per ply} of `games` [(moves, winner)] recorded as ended at a proof, equal
+        through both readers. `complete` says whether the native board holds the win; value targets never change."""
+        episodes, rows = [], []
+        for g, (moves, winner) in enumerate(games):
+            board = Game(moves)
+            self.assertEqual(board.winner, winner if complete else -1)
+            board.close()
+            episode, played = episode_rows(moves, winner, None, np.random.default_rng(g))
+            episodes.append(dict(episode, reason='proven', adjudicated=dict(ply=len(moves), winner=winner, line_plies=0)))
+            rows += [dict(row, game=g) for row in played]
+        out = []
+        with tempfile.TemporaryDirectory() as run:
+            dense_data.write_shard(Path(run)/'shards'/'000001', dict(actor_sha256='a'*64), episodes, rows)
+            window = dense_data.ReplayWindow(run, capacity_rows=10000)
+            sets = dense_data.ValidationSets(run, 1., 0, len(rows), len(rows))
+            sets.refresh()
+            for reader, refs in ((window, [window.ref('000001', i) for i in range(len(rows))]),
+                                 (sets, sets.subsets['fresh', 'held'])):
+                self.assertEqual(len(refs), len(rows))
+                weights = {}
+                for mode in ('legacy', 'masked'):
+                    _, targets = dense_data.examples(reader, refs, np.random.default_rng(0), future_target=mode)
+                    found = {(ref.row['game'], ref.row['ply']): target for ref, target in zip(refs, targets)}
+                    for (g, t), target in found.items():
+                        self.assertEqual((target['value'], target['value_weight'], target['outcome_weight']),
+                                         (float(dense_data.player_at(t) == games[g][1]), 1., 1.))
+                    weights[mode] = [[found[g, t]['future_weight'].tolist() for t in range(len(moves))]
+                                     for g, (moves, _) in enumerate(games)]
+                out.append(weights)
+        self.assertEqual(out[0], out[1])
+        return out[0]
+
+    def test_future_past_an_unplayed_proven_win_is_unknown(self):
+        """A game ended at a proof has a winner but no six: only horizons inside the game are known. The last 5 rows
+        lose the 6-ply target and the last 19 the 20-ply one; every earlier row keeps both."""
+        moves, _ = random_game(np.random.default_rng(41), 32)
+        moves, five = moves[:30], winning_game()
+        # five[:9] ends on the winner's fifth stone in line, five[:11] on the opponent's reply.
+        games = [(moves, 0), (moves, 1), (five[:9], 0), (five[:11], 0), (five[:10]+[(5, 0)], 0)]
+        weights = self.proven_future_weights(games, complete=False)
+        for g in (0, 1):
+            legacy, masked = np.array(weights['legacy'][g]), np.array(weights['masked'][g])
+            np.testing.assert_array_equal(legacy[:, 0], [1.]*25+[0.]*5)
+            np.testing.assert_array_equal(legacy[:, 1], [1.]*11+[0.]*19)
+            np.testing.assert_array_equal(masked[:, 0], legacy[:, 1])
+        for g in (2, 3, 4):
+            T = len(games[g][0])
+            self.assertEqual(weights['legacy'][g], [[float(t+6 <= T), 0.] for t in range(T)])
+            self.assertEqual(weights['masked'][g], [[0.]]*T)
+
+    def test_future_of_a_proven_win_played_to_six_is_known(self):
+        """Reason 'proven' does not mean the win is missing: once the last stone completes six, every row keeps both
+        horizons, on each axis, for either player and when that stone fills a gap."""
+        gap = winning_game()
+        gap[7], gap[11] = gap[11], gap[7]    # (3, 0) comes last, between (2, 0) and (4, 0)
+        second = [(0, 0), (0, 1), (1, 1), (0, 5), (1, 5), (2, 1), (3, 1), (3, 5), (4, 5), (4, 1), (5, 1)]
+        games = [(winning_game(), 0)]+[((np.array(moves) @ symmetry).tolist(), winner)
+                                       for moves, winner in ((gap, 0), (second, 1)) for symmetry in hexcrop.SYMMETRIES]
+        weights = self.proven_future_weights(games, complete=True)
+        for g, (moves, _) in enumerate(games):
+            self.assertEqual(weights['legacy'][g], [[1., 1.]]*len(moves))
+            self.assertEqual(weights['masked'][g], [[1.]]*len(moves))
+
     def test_value_targets(self):
         players = [dense_data.player_at(t) for t in range(7)]
         self.assertEqual(players, [0, 1, 1, 0, 0, 1, 1])
@@ -3526,14 +3590,16 @@ class DenseBootstrapTests(unittest.TestCase):
                 dense_bootstrap.read_corpus(source)
 
 
-def source_shard(path, seed, actor, origin='actor', checkpoint=None, games=6, policy_every=2, publisher=None, winner=-1):
+def source_shard(path, seed, actor, origin='actor', checkpoint=None, games=6, policy_every=2, publisher=None, winner=-1,
+                 histories=None):
     """A shard of `games` random games recorded with `winner` (default capped); game g is played by actor[g % len(actor)] for a list, else by `actor`.
+    `histories`, when given, are the games' moves instead.
     The identity's actor_sha256 is `publisher`, default the last actor. Actor shards get a dense_selfplay-like identity."""
     rng = np.random.default_rng(seed)
     actors = actor if isinstance(actor, list) else [actor]
     episodes, rows = [], []
-    for g in range(games):
-        moves, _ = random_game(rng, 8)
+    for g in range(games if histories is None else len(histories)):
+        moves = random_game(rng, 8)[0] if histories is None else histories[g]
         e, r = episode_rows(moves, winner, [float(v) for v in rng.uniform(-1, 1, len(moves))], rng, policy_every)
         episodes.append(dict(e, actor=actors[g % len(actors)]))
         rows += [dict(x, game=g) for x in r]
@@ -3556,12 +3622,14 @@ class MaskedFutureLearnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(dense_learn, 'VALIDATION_ROWS', 16), \
                 unittest.mock.patch.object(dense_learn, 'RECALIBRATION_ROWS', 16):
             run = Path(tmp)
-            source_shard(run/'shards'/'1000000000001', 2, 'x', checkpoint='main/000010', winner=0)
+            # Games played to six, so that short games still have a 20-ply target.
+            finished = [(np.array(winning_game()) @ symmetry).tolist() for symmetry in hexcrop.SYMMETRIES]
+            source_shard(run/'shards'/'1000000000001', 2, 'x', checkpoint='main/000010', winner=0, histories=finished)
             config = dense_config.RunConfig(device='cpu', model=dense_config.ModelSettings(**asdict(TINY)),
                                             learner=dense_config.LearnerSettings(batch=8, validation_fraction=.5,
                                                                                  lr=.01, warmup_steps=0, weight_decay=.1,
                                                                                  optimizer=optimizer))
-            window = dense_data.ReplayWindow(run, 1000, 10, validation_fraction=.5)
+            window = dense_data.ReplayWindow(run, 1000, 1000, validation_fraction=.5)
             sets = dense_data.ValidationSets(run, .5, config.seed, limit=12, quota=6)
             learner = dense_learn.Learner(run, config.learner, config)
             for mode in ('legacy', 'masked', 'legacy'):
