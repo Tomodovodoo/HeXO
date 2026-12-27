@@ -32,6 +32,9 @@ const FIELD_NAMES = {simulations: 'Nodes', solver_nodes: 'Solver', nodes: 'Posit
 /** The custom budgets whose two amounts exclude each other: work (Bubble's Nodes, Six's Positions) or Time in ms
  * (python/play.py EXCLUSIVE). */
 const EXCLUSIVE = {bubble: ['simulations', 'ms'], six: ['nodes', 'ms']};
+// Older Bubble builds could overwrite a raw prediction with an empty graph's default 50% result.
+const blankRoot = record => record?.actual_completed === 0 && record.moves?.length > 1 && record.value === .5 &&
+  record.top?.length === 0 && !record.proof && record.engine_key?.includes('~hybrid-frontier-v1');
 /** The EXCLUSIVE kind of `entry`, or null: Bubble, and Six itself but not another bot behind Six's protocol (python/play.py form_kind). */
 const formKind = entry => entry?.kind === 'bubble' || entry?.kind === 'six' && (entry.badge ?? 'six') === 'six' ? entry.kind : null;
 
@@ -230,7 +233,10 @@ export class BrowserSession extends OfflineSession {
    * else the deepest by its engine; the solver preset only ever shows its own evaluations (python/play.py keys them apart). */
   lookupAt(at, spec = this.analysis, exact = false) {
     if (!spec) return null;
-    if (exact || spec.budget?.solver_ms) return this.cache.get(`${this.engineKey(spec)}|${JSON.stringify(spec.budget)}|${at}`) || null;
+    if (exact || spec.budget?.solver_ms) {
+      const row = this.cache.get(`${this.engineKey(spec)}|${JSON.stringify(spec.budget)}|${at}`);
+      return blankRoot(row) ? null : row || null;
+    }
     return (this.index.get(`${this.engineKey(spec)}|${at}`) || [])
       .sort((a, b) => Boolean(b.proof) - Boolean(a.proof) || b.simulations - a.simulations || b.solver_nodes - a.solver_nodes || (b.budget?.ms || 0) - (a.budget?.ms || 0) || (b.budget?.nodes || 0) - (a.budget?.nodes || 0))[0] || null;
   }
@@ -259,7 +265,7 @@ export class BrowserSession extends OfflineSession {
     for (const [q, r] of this.history) positions.push(positions.length > 1 ? `${positions.at(-1)};${q},${r}` : `${q},${r}`);
     this.extendProofs();
     positions.forEach((at, ply) => {
-      const found = this.lookupAt(at) || this.records.findLast(r => r.position === at && (!engine || r.engine_key === engine));
+      const found = this.lookupAt(at) || this.records.findLast(r => r.position === at && (!engine || r.engine_key === engine) && !blankRoot(r));
       const record = this.withProofs(this.history.slice(0, ply), found || null, this.history[ply] ?? null);
       if (record) evaluations[ply] = record;
     });
@@ -584,7 +590,8 @@ export class BrowserSession extends OfflineSession {
       this.provenRecords.get(record.position).add(record.id);
     }
     const key = `${record.engine_key}|${record.position}`, values = (this.index.get(key) || []).filter(r => r.id !== record.id);
-    values.push(record); this.index.set(key, values);
+    if (!blankRoot(record)) values.push(record);
+    this.index.set(key, values);
   }
   /** Puts the stones of `job`'s turn decided so far (`placed`, a worker's progress) on the board before the turn ends,
    * while the board is still where the move left it and the turn's stones are legal and do not end it; the next
@@ -813,8 +820,14 @@ export class BrowserSession extends OfflineSession {
       // The move came back at `at`; saving it must not run its clock out.
       if (job.kind === 'move') clearTimeout(this.flag);
       if (job.refresh) result = {...result, threat: job.refresh.threat ?? [], ...(job.refresh.solver ? {solver: job.refresh.solver} : {})};
-      const {graph_id: graph, ...answer} = result;
+      const {graph_id: graph, unsearched: empty, ...answer} = result;
+      const unsearched = empty && !answer.proof;
       result = answer;
+      if (unsearched && job.kind === 'analyse' && !job.refresh) {
+        const message = budget.ms ? 'The time ran out before this position was searched. Give the analysis more time.'
+          : 'No simulations finished at this position. Try analysing it again.';
+        throw Object.assign(new Error(message), {graph});
+      }
       if (job.kind === 'analyse' && job.line != null) {
         // A search that left the graph's statistics alone (it names no graph) read the graph as it stands now, so its result
         // is as current as that: it takes the current stamp. Unstamped, it would read as older than every search and the
@@ -822,9 +835,11 @@ export class BrowserSession extends OfflineSession {
         const stamp = graph ? this.graphSearched(graph, history.length, !job.refresh) : this.graph.generation != null ? [this.graph.generation, this.graph.plies.length] : undefined;
         result = {...result, ...(stamp ? {graph: stamp} : {})}; job.counted = Boolean(graph);
       }
-      // A refresh that finds the same stones and value adds no evidence to show: the saved candidates stay, with the new stamp.
-      if (job.refresh && !moved(result, job.refresh)) result = {...job.refresh, ...(result.graph ? {graph: result.graph} : {})};
-      await this.record(history, job.spec, result, job.kind === 'move' && (ms != null || this.entries.get(job.spec.engine)?.kind === 'bubble'));
+      // A refresh that searched nothing, or finds the same stones and value, adds no evidence to show: the saved
+      // candidates stay, with the new stamp.
+      if (job.refresh && (unsearched || !moved(result, job.refresh))) result = {...job.refresh, ...(result.graph ? {graph: result.graph} : {})};
+      // Without a search a move is still played and a review goes on to its other positions, but neither is saved.
+      if (!unsearched || job.refresh) await this.record(history, job.spec, result, job.kind === 'move' && (ms != null || this.entries.get(job.spec.engine)?.kind === 'bubble'));
       if (job.kind === 'analyse' && job.line != null && this.entries.get(job.spec.engine)?.kind === 'bubble') {
         if (!job.refresh) this.refresh(history, job.spec, job.line);
         else if (graph && moved(result, job.refresh)) {

@@ -307,7 +307,8 @@ async function proveRoot(id, history, player, {ms, workers, facts, stamps, batch
  * turn's time, as the timed engine spends it: the solver gets at most a quarter, the first stone 60% of the rest and the
  * simulations are a ceiling; a stone whose search has not finished by its time plays the search's choice so far, or the
  * network's policy before any. Each searched stone before the turn's last is posted as soon as it is decided, as a
- * progress message whose `placed` holds the turn's stones so far. */
+ * progress message whose `placed` holds the turn's stones so far. `unsearched` is set when simulations were asked for
+ * but none finished at the first root this turn, even if an earlier turn expanded it. */
 async function turn(request) {
   const previous = gameTurn;
   let release = null;
@@ -399,7 +400,7 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
       pv = outcome.pv;
     }
     const given = moves.length > 0, current = history.map(p => [...p]), searchStart = performance.now();
-    let firstRootCredits = null;
+    let firstRootCredits = null, firstCompleted = 0;
     for (let local = native.game(current); !given && local.player === player && local.winner < 0; local = native.game(current)) {
       let action, policy, actions, stoneValue, values = null;
       const stone = moves.length, stoneEnd = !timed || local.remaining === 1 || stone ? end : searchStart + .6 * (end - searchStart);
@@ -447,7 +448,10 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
           }
         } finally { owner.close(); }
         const result = settled(searchedResult, unmarked, local.player);
-        if (!moves.length) firstRootCredits = searchedResult.root_credits;
+        if (!moves.length) {
+          firstRootCredits = searchedResult.root_credits;
+          firstCompleted = searchedResult.all_view_completed;
+        }
         if (line != null && searchedResult.all_view_completed) touched = tree.id;
         check();
         completed += searchedResult.all_view_completed;
@@ -473,8 +477,10 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
       if (native.game(current).player === player) postMessage({type: 'progress', id, placed: moves.map(m => [...m]),
         fraction: timed ? Math.min(1, (performance.now() - start) / ms) : moves.length / state.remaining});
     }
-    if (line != null && tree && moves.length > 1 && !given) {
-      // The later stones' searches changed the graph under the first root: read that root again.
+    const unsearched = simulations > 0 && !given && moves.length > 0 && firstCompleted === 0;
+    if (line != null && tree && moves.length > 1 && firstCompleted && firstRootCredits?.length) {
+      // The later stones' searches changed the graph under the first root: read that root again. Without a search of
+      // that root (Nodes 0, or a clock that ended first) the network's evaluation above stays.
       tree.at(history.map(p => [...p]));
       const root = tree.result(choice, firstRootCredits);
       top = topRows(root.actions, root.policy, root.completed_q, moves[0]);
@@ -494,6 +500,7 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
     return proven(table, history, {moves, value: Math.round(value * 1e4) / 1e4, node_value: nodeValue, top, proof, pv, threat, solved, ms: Math.round(performance.now() - start),
       actual_completed: completed, actual_solver_nodes: solverUsed, graph_id: touched,
       scheduler, ...(frontier.size ? {proofs: [...frontier.values()]} : {}),
+      ...(unsearched && !proof ? {unsearched} : {}),
       ...(solverStats ? {solver: {...solverStats, proof}} : {}),
       ...(failure ? {solver_error: failure} : {})}, state.remaining);
   } catch (error) {

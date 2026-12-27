@@ -13,6 +13,10 @@
 // {kind: 'pv', history, certificate} -> {pv, plies} of the principal variation
 // {kind: 'rows', actions, policy, values, lead} -> top rows
 // {kind: 'glimpse', history, simulations, nodes: 0} -> live snapshots and results of two worker turns on one graph
+//   (`turnSimulations` gives each turn its own simulations, `ms` a clock; `forwardDelay` is the ms a search's forward takes),
+//   with `rereads`, how often the two turns read a root of the graph outside a search
+// {kind: 'unsearched'} -> what a BrowserSession asks, saves and keeps queued when an analysis, a review, a move and a
+//   refresh get a turn whose clock ended before its search began
 // {kind: 'analysis-bar', cases: [{history, value, live}]} -> the page's X/O labels and bar transform
 // {kind: 'overlay', cases: [{ev, stones}]} -> [boardOverlay(ev, stones)] from web/engine/overlay.js
 // {kind: 'offline', requests: [[path, body]]} -> [[status, history or error, paused]] from an OfflineSession
@@ -539,10 +543,15 @@ if (job.kind === 'encode') {
   const solver = await loadTactical(new URL('../../web/engine/tactical.wasm', import.meta.url).href);
   const messages = [], queries = [], evaluations = [], workerUrl = new URL('../../web/engine/worker.mjs', import.meta.url);
   const glimpsing = job.kind === 'glimpse', mover = native.game(job.history).player;
-  let prepares = 0, constructed = 0;
+  const ranked = glimpsing || job.ranked;   // the network prefers earlier actions and the side to move at the root
+  let prepares = 0, constructed = 0, rereads = 0;
   let graph = null;
   const context = {Native, EvaluationCache, GameGraph, NativeOwner, createModule, principalVariation, topRows,
-    GameGraphs: class extends GameGraphs { graph(...args) { return graph = super.graph(...args); } },
+    GameGraphs: class extends GameGraphs { graph(...args) {
+      const kept = graph = super.graph(...args);
+      kept.result = (...asked) => { rereads++; return GameGraph.prototype.result.apply(kept, asked); };
+      return kept;
+    } },
     Proofs, answered, settled, proofTurns, proofKey, proofEvidence, winningLine, proven,
     URL, performance, setTimeout, clearTimeout, onmessage: null,
     postMessage: message => messages.push({...message, root: graph?.history.map(p => [...p]), at: performance.now()}),
@@ -553,14 +562,15 @@ if (job.kind === 'encode') {
       // `peaked`: logits fall by 16 per cell away from the crop's centre, so searches keep meeting the same few
       // stones, as a trained network's do; otherwise uniform.
       forward: async (input, count, size) => {
+        if (job.forwardDelay) await new Promise(r => setTimeout(r, job.forwardDelay));
         const [height, width] = Array.isArray(size) ? size : [size, size], policy = new Float32Array(count*height*width);
         if (job.peaked) policy.forEach((_, i) => { const c = i % (height*width); policy[i] = -16 * Math.hypot(Math.floor(c / width) - height / 2, c % width - width / 2); });
         return {policy, far: new Float32Array(count), value: new Float32Array(count)};
       },
       evaluate: async leaves => leaves.map(({history, actions}) => {
         if (messages.some(m => m.type === 'ready')) evaluations.push(history);
-        const value = glimpsing ? (native.game(history).player === mover ? .86 : -.86) : 0;
-        return {logits: actions.map((_, i) => glimpsing ? -2 * i : 0), q: actions.map(() => value)};
+        const value = ranked ? (native.game(history).player === mover ? .86 : -.86) : 0;
+        return {logits: actions.map((_, i) => ranked ? -2 * i : 0), q: actions.map(() => value)};
       })})},
     Worker: class {
       constructor() { constructed++; if (job.noWorkers) throw new Error('nested workers are not allowed'); }
@@ -626,9 +636,19 @@ if (job.kind === 'encode') {
     const requested = await session.request('/analyse', {ply: job.history.length}, 'POST');
     if (requested[0] !== 200) throw Error(JSON.stringify(requested));
     while (session.running || session.jobs.some(j => j.status === 'queued')) await new Promise(r => setTimeout(r, 1));
+    let first = null;
+    if (job.forwardDelay) {
+      // The clock ended before the network answered. The same budget is then asked again with an instant network.
+      first = {saved: await session.storage.all('evaluations'), records: session.records.slice(), jobs: session.state().jobs};
+      job.forwardDelay = 0;
+      const again = await session.request('/analyse', {ply: job.history.length, force: true}, 'POST');
+      if (again[0] !== 200) throw Error(JSON.stringify(again));
+      while (session.running || session.jobs.some(j => j.status === 'queued')) await new Promise(r => setTimeout(r, 1));
+    }
     answer = session.lookup(job.history);
     if (job.preset && answer) answer = {...answer, analysis: session.state().analysis, solver_frames: messages.filter(m => m.live?.solver).map(m => m.live.solver)};
     if (!answer) throw Error(JSON.stringify(session.state().jobs));
+    if (first) answer.first = first;
   } else if (job.warm) {
     // The page's prepare call starts the proof workers before any clock runs; the turn then reuses them.
     await context.onmessage({data: {type: 'use', id: 1, model: 'test', proofWorkers: 2}});
@@ -654,14 +674,15 @@ if (job.kind === 'encode') {
     answer = {replies: mine.filter(m => m.type !== 'progress').map(m => m.type), ms: mine.at(-1).at - started,
       gap: Math.max(...times.slice(1).map((t, i) => t - times[i])), live: mine.filter(m => m.live).map(m => ({...m.live, fraction: m.fraction}))};
   } else for (let id = 1; id <= (glimpsing ? 2 : 1); id++) {
+    if (job.turnForwardDelay) job.forwardDelay = job.turnForwardDelay[id - 1];
     await context.onmessage({data: {type: 'turn', id, history: job.history, line: glimpsing ? 'live' : null,
-      simulations: job.simulations, solverNodes: job.nodes, solverSlice: job.solverSlice ?? 8, ms: job.ms ?? null, proveMs: job.proveMs ?? 0,
+      simulations: job.turnSimulations?.[id - 1] ?? job.simulations, solverNodes: job.nodes, solverSlice: job.solverSlice ?? 8, ms: job.turnMs?.[id - 1] ?? job.ms ?? null, proveMs: job.proveMs ?? 0,
       kind: job.turnKind ?? null, known: job.known || null, replay: job.replay || [], proofStamps: job.proofStamps}});
   }
   const error = messages.find(m => m.type === 'error');
   if (error) throw new Error(error.message);
   answer ??= glimpsing ? [1, 2].map(id => ({result: messages.find(m => m.id === id && m.type === 'result').result,
-    progress: messages.filter(m => m.id === id && m.type === 'progress').map(m => ({fraction: m.fraction, stage: m.stage})), queries, evaluations,
+    progress: messages.filter(m => m.id === id && m.type === 'progress').map(m => ({fraction: m.fraction, stage: m.stage})), queries, evaluations, rereads,
     live: messages.filter(m => m.id === id && m.live).map(m => ({...m.live, root: m.root}))}))
     : {...messages.find(m => m.type === 'result').result, root_queries: queries,
       progress_stages: messages.filter(m => m.stage).map(m => m.stage.name), solver_frames: messages.filter(m => m.live?.solver).length,
@@ -744,6 +765,47 @@ if (job.kind === 'encode') {
     progress:elements.get('analysis-progress').style.visibility,label:elements.get('again')['aria-label']};
   page.accept({...session.state(),revision:session.revision+1,jobs:[{id:1,kind:'analyse',status:'failed',ply:1,error:'Temporary inference failure'}]});
   answer = {failure,retry,recovered,queued,afterRetry:elements.get('analysis-stage').textContent};
+} else if (job.kind === 'unsearched') {
+  const moves = [[0, 1], [1, 0]], base = {moves, solved: true, graph_id: 'graph'};
+  const raw = {...base, value: .93, top: [[0, 1, 1]], unsearched: true}, searched = {...base, value: .4, top: [[0, 1, 1, .4, 0]]};
+  const drained = async session => {
+    while (session.running || session.jobs.some(j => j.status === 'queued')) await new Promise(r => setTimeout(r, 1));
+  };
+  // The session after `act`, whose turns get `results` in order, the last one again after that.
+  const serve = async (results, act) => {
+    const session = new BrowserSession(native), asked = [];
+    session.registerEngine({id: 'test', kind: 'bubble', presets: {standard: {simulations: 4, solver_nodes: 0}}},
+      {turn: async history => { asked.push(history.length); return structuredClone(results[Math.min(asked.length, results.length) - 1]); }});
+    session.history = [[0, 0]];
+    session.analysis = session.spec({engine: 'test', preset: 'custom', custom: {ms: 10, active: 'ms'}});
+    await act(session); await drained(session); await session.saving;
+    return {asked, history: session.history, searched: session.graph.plies ?? [],
+      saved: (await session.storage.all('evaluations')).map(({position, value}) => ({position, value})),
+      jobs: session.jobs.map(({kind, status}) => ({kind, status}))};
+  };
+  const ask = async (session, path, body = {}) => {
+    const [status, data] = await session.request(path, body, 'POST');
+    if (status !== 200) throw Error(JSON.stringify(data));
+  };
+  answer = {
+    analyse: await serve([raw], session => ask(session, '/analyse', {ply: 1})),
+    proved: await serve([{...raw, value: 1, proof: {winner: 1, turns: 1, plies: 2}}], session => ask(session, '/analyse', {ply: 1})),
+    legacy: await serve([searched], async session => {
+      await session.record(session.history, session.reviewSpec(), {...base, value: .5, top: [], actual_completed: 0});
+      await ask(session, '/review');
+    }),
+    genuine: await serve([searched], async session => {
+      await session.record(session.history, session.reviewSpec(), {...base, value: .5, top: [[0, 1, 1]], actual_completed: 0});
+      await ask(session, '/review');
+    }),
+    review: await serve([raw, searched], session => ask(session, '/review')),
+    move: await serve([raw], session => { session.seats = [{engine: 'human'}, session.analysis]; session.pump(); }),
+    refresh: await serve([searched, raw], async session => {
+      await ask(session, '/analyse', {ply: 1}); await drained(session);
+      session.enqueue('analyse', session.history, session.analysis, {force: true, refresh: session.lookup(session.history), line: session.analysisLine, cap: 4});
+      session.pump();
+    }),
+  };
 } else if (job.kind === 'analysis-bar') {
   const source = readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
   answer = job.cases.map(({history, value, live, top = [], node_value, jobPly = history.length, livePly}) => {

@@ -1700,6 +1700,89 @@ class Bundle(unittest.TestCase):
                 self.assertEqual(fractions, sorted(fractions))
                 self.assertLessEqual(turn['evaluations'].count(root), 1)
 
+    # The probabilities of logits 0, -2, -4, ..., the harness network's prediction for any position.
+    RAW_POLICY = [.8647, .117, .0158, .0021, .0003]
+
+    def assert_network_evaluation(self, result):
+        self.assertEqual(result['value'], .93)   # the harness network's value .86, as a probability
+        self.assertEqual([row[2] for row in result['top']], self.RAW_POLICY)
+        self.assertEqual(result['top'][0][:2], result['moves'][0])
+
+    def test_zero_nodes_on_a_game_graph_give_the_network_evaluation(self):
+        history = [[0, 0], [1, 0], [1, 1]]
+        for length in (1, 2, 3):   # length 2 has one stone to play, so no root to read again
+            for repeat, turn in enumerate(node(dict(kind='glimpse', history=history[:length], simulations=0, nodes=0))):
+                with self.subTest(length=length, repeat=repeat):
+                    self.assert_network_evaluation(turn['result'])
+                    self.assertNotIn('unsearched', turn['result'])
+                    self.assertEqual(turn['result']['actual_completed'], 0)
+
+    def test_zero_nodes_do_not_show_an_earlier_search_of_the_same_graph(self):
+        searched, zero = node(dict(kind='glimpse', history=[[0, 0]], turnSimulations=[32, 0], nodes=0))
+        self.assertGreater(searched['result']['actual_completed'], 0)
+        self.assert_network_evaluation(zero['result'])
+
+    def test_a_searched_first_root_is_still_read_again(self):
+        for clock in ({}, dict(ms=20000)):
+            for turn in node(dict(kind='glimpse', history=[[0, 0]], simulations=32, nodes=0, **clock)):
+                with self.subTest(clock=clock):
+                    self.assertEqual(turn['rereads'], 2)   # once in each of the two turns
+                    self.assertNotIn('unsearched', turn['result'])
+                    self.assertGreaterEqual(turn['result']['actual_completed'], 64)
+                    self.assertTrue(turn['result']['top'])
+                    self.assertTrue(all(len(row) == 5 for row in turn['result']['top']))   # a search's rows have values
+
+    def test_a_clock_that_ends_before_the_first_forward_reports_an_unsearched_root(self):
+        for turn in node(dict(kind='glimpse', history=[[0, 0]], simulations=65536, nodes=0, ms=100, forwardDelay=300)):
+            self.assertEqual(len(turn['result']['moves']), 2)
+            self.assert_network_evaluation(turn['result'])
+            self.assertTrue(turn['result']['unsearched'])
+
+    def test_a_clock_that_searches_nothing_on_an_expanded_root_is_unsearched(self):
+        searched, timed = node(dict(kind='glimpse', history=[[0, 0]], turnSimulations=[32, 65536], nodes=0,
+                                    turnMs=[None, 100], turnForwardDelay=[0, 300]))
+        self.assertGreater(searched['result']['actual_completed'], 0)
+        self.assertEqual(timed['result']['actual_completed'], 0)
+        self.assertTrue(timed['result'].get('unsearched'))
+
+    def test_analyse_with_zero_nodes_saves_the_network_evaluation(self):
+        saved = node(dict(kind='worker-turn', adapter=True, ranked=True, history=[[0, 0]], preset='custom', custom=dict(simulations=0)))
+        self.assertEqual(saved['budget'], dict(simulations=0, solver_nodes=0))
+        self.assertEqual((saved['simulations'], saved['actual_completed']), (0, 0))
+        self.assert_network_evaluation(saved)
+
+    def test_analyse_does_not_save_a_time_budget_that_searched_nothing(self):
+        answer = node(dict(kind='worker-turn', adapter=True, ranked=True, history=[[0, 0]], preset='custom',
+                           custom=dict(ms=1000, active='ms'), forwardDelay=1500))
+        first = answer['first']
+        self.assertEqual((first['saved'], first['records']), ([], []))
+        self.assertEqual([(job['kind'], job['status']) for job in first['jobs']], [('analyse', 'failed')])
+        self.assertIn('time ran out', first['jobs'][0]['error'])
+        # The same budget asked again searches, and that search is saved.
+        self.assertEqual(answer['budget']['ms'], 1000)
+        self.assertGreater(answer['actual_completed'], 0)
+        self.assertTrue(answer['top'])
+        self.assertNotIn('unsearched', answer)
+
+    def test_callers_keep_no_evaluation_of_an_unsearched_position(self):
+        answer = node(dict(kind='unsearched'))
+        analyse, review, move, refresh = (answer[name] for name in ('analyse', 'review', 'move', 'refresh'))
+        self.assertEqual((analyse['asked'], analyse['saved']), ([1], []))
+        self.assertEqual([job['status'] for job in analyse['jobs']], ['failed'])
+        self.assertEqual((answer['proved']['jobs'], answer['proved']['saved']), ([], [dict(position='0,0', value=1)]))
+        self.assertEqual(answer['legacy']['asked'], [1, 0])   # retry an old empty result
+        self.assertEqual(answer['genuine']['asked'], [0])    # keep a real network result at 50%
+        self.assertEqual(analyse['searched'], [1])   # its second stone still changed the game graph
+        # A review goes on: ply 1 is left out and ply 0 is saved.
+        self.assertEqual((review['asked'], review['jobs']), ([1, 0], []))
+        self.assertEqual(review['saved'], [dict(position='', value=.4)])
+        # A move is played all the same.
+        self.assertEqual((move['history'], move['jobs']), ([[0, 0], [0, 1], [1, 0]], []))
+        self.assertEqual(move['saved'], [])
+        # A refresh keeps the search it was to replace.
+        self.assertEqual((refresh['asked'], refresh['jobs']), ([1, 1], []))
+        self.assertEqual(refresh['saved'], [dict(position='0,0', value=.4)])
+
     def test_analysis_failure_stays_visible_and_can_be_retried(self):
         result = node(dict(kind='analysis-failure'))
         message = 'Analysis failed: Temporary inference failure'
