@@ -218,6 +218,46 @@ class HexcropTests(unittest.TestCase):
             np.testing.assert_array_equal(planes[row, :, :height, :width], sample.planes)
             np.testing.assert_array_equal(logits[offsets[row]:offsets[row+1]], sample.cells//width*100+sample.cells%width)
 
+    def test_repeated_canvas_groups_keep_separate_staging_until_decode(self):
+        import ctypes as C
+        import native_dense
+        from neural_search import GameGraph, native, checked
+        histories = [[(0, 0)], line_history(3, 4), [(0, 0), (0, 4), (0, 8)],
+                     [(0, 0), (0, -4), (0, -8)], [(0, 0), (8, 0), (0, 8)]]
+        trees, requests = [], []
+        for history in histories:
+            tree = GameGraph(None, 'rectangles', history, tactics=False)
+            self.addCleanup(tree.close)
+            trees.append(tree.ptr)
+            checked(native.hxg_begin(tree.ptr, 1, 1))
+            requests.append(native.hxg_next(tree.ptr))
+        rows = native_dense.PackedRows(trees, requests, rectangular=True)
+        self.addCleanup(rows.close)
+        costs = native_dense.PackingCosts()
+        self.addCleanup(costs._free)
+        observed = np.array([[576, 1], [768, 1], [1024, 1], [2048, 2]], np.float64)
+        costs.learn(np.c_[observed, (observed[:, 0]+2048*observed[:, 1])*.000001])
+        # Launching four rows and one row costs less than padding five to eight.
+        rows.plan(costs, [((24, 32), 32), (32, 32)], 128, 48*48*48)
+        self.assertEqual(rows.groups, [(32, 4), (32, 1)])
+
+        def copy_predictions(x, target):
+            target.copy_(x[:, :2].sum((1, 2, 3))[:, None]*.25)
+
+        evaluator = SimpleNamespace(free=[], cuda=False, device='cpu', graph=None, max_batch=128,
+                                    memory_format=torch.contiguous_format, copy_predictions=copy_predictions)
+        with unittest.mock.patch.object(rows, 'pack', wraps=rows.pack) as pack:
+            outputs = native_dense.submit(evaluator, rows).collect().outputs()
+        offsets = np.ctypeslib.as_array(C.cast(outputs[0], C.POINTER(C.c_int64)), shape=(len(histories)+1,))
+        logits = np.ctypeslib.as_array(C.cast(outputs[2], C.POINTER(C.c_double)), shape=(int(offsets[-1]),))
+        values = np.ctypeslib.as_array(C.cast(outputs[3], C.POINTER(C.c_double)), shape=(int(offsets[-1]),))
+        for history, lo, hi in zip(histories, offsets, offsets[1:]):
+            np.testing.assert_array_equal(logits[lo:hi], len(history)*.25)
+            np.testing.assert_allclose(values[lo:hi], np.tanh(len(history)*.125))
+        # Asynchronous uploads can still be reading either group's input.
+        first, second = [call.args[1] for call in pack.call_args_list]
+        self.assertFalse(np.shares_memory(first, second))
+
     def test_move_geometry_preserves_distant_legal_replies_as_measurements(self):
         sample = hexcrop.encode([[0, 0]], rectangular=True)
         measured = hexcrop.move_geometry([[0, 0]], [8, 0], sample)

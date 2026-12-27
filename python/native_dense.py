@@ -212,12 +212,19 @@ def submit(evaluator, rows, max_cells=48*48*48):
                 rows.plan(costs, limits, evaluator.max_batch, max_cells)
             handle.costs = costs
         observe = handle.costs is not None and handle.costs.sample()
+        # The planner can split a canvas into several groups to avoid graph padding.
+        # Reserve them together. Uploads and deferred decodes both need disjoint rows.
+        remaining = {}
+        for side, count in rows.groups:
+            remaining[side] = remaining.get(side, 0) + count
         for index, (side, count) in enumerate(rows.groups):
             height, width = (side, side) if isinstance(side, int) else side
-            host = hexnet.staging_buffer(handle.staging, ('planes', side), count, (8, height, width),
-                                         torch.uint8, evaluator.cuda)
-            result = hexnet.staging_buffer(handle.staging, ('out', side), count, (height*width+2,),
-                                           torch.float32, evaluator.cuda)
+            needed = remaining[side]
+            remaining[side] -= count
+            host = hexnet.staging_buffer(handle.staging, ('planes', side), needed, (8, height, width),
+                                         torch.uint8, evaluator.cuda)[-count:]
+            result = hexnet.staging_buffer(handle.staging, ('out', side), needed, (height*width+2,),
+                                           torch.float32, evaluator.cuda)[-count:]
             began = time.perf_counter() if observe else 0.
             rows.pack(index, host.numpy())
             pack_ms = (time.perf_counter()-began)*1000 if observe else 0.
