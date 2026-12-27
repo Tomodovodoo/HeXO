@@ -9,9 +9,10 @@ changed; everything is written under `--out` (default: the run): the sidecar sha
 restarts.json, solver-status.json, events and .solve/ (worker results and logs). A shard is done once its sidecar
 exists, so a restarted pass resumes where it stopped. Pending shards are taken newest first: the pass starts at the
 newest shards, keeps up with new ones and back-fills older ones while it has nothing newer. A worker that exits with
-REJECTED stops the pass; one that fails in any other way logs an error event and its shard is retried once, when no
-shard on its first attempt is pending or running (status shards_failed: {name: failed attempts}); after a second
-failure the coordinator skips it.
+REJECTED stops the pass. If the solver cannot start, the worker exits with UNAVAILABLE and keeps its shard pending.
+After UNAVAILABLE_SECONDS the coordinator starts one worker to check for recovery. With --once the coordinator
+drains the running workers and exits nonzero instead. Other worker errors count as failed attempts. A shard gets
+one retry after all first attempts have finished (status shards_failed).
 
 Workers (Pass.workers). While the configured learner's fresh heartbeat (learner-status.json for main,
 learner-status-<variant>.json otherwise, at most STALE_SECONDS old)
@@ -113,10 +114,18 @@ SWITCHES = 20
 STATUS_SECONDS = 5.
 REJECTED = 17  # exit code of a shard worker whose proof the independent check rejected
 ATTEMPTS = 2   # worker runs per shard before the coordinator skips it
+UNAVAILABLE = 18  # exit code of a shard worker whose solver could not start
+UNAVAILABLE_SECONDS = 60.  # pause before workers are started again after UNAVAILABLE
+# IsolatedTactics reasons of a query that no started solver received
+STARTUP = tuple(f'tactical worker {state}' for state in ('failed to start', 'not ready', 'starting', 'restarting'))
 
 
 class Rejected(RuntimeError):
     """The independent check rejected a native-verified proof."""
+
+
+class Unavailable(RuntimeError):
+    """The solver could not start, so the shard has no result."""
 
 
 @dataclass(frozen=True)
@@ -332,8 +341,13 @@ class Solver:
 
     def query(self, where, history, attacker, nodes, kind):
         """(moves, proof_turns, certificate hash, certificate JSON) of a native-verified proof, None for a search verdict UNKNOWN, else
-        FAILED (module contract)."""
-        result = self.tactics.history([list(p) for p in history], nodes=nodes, ms=SAFETY_MS, attacker=attacker)
+        FAILED (module contract). A query lost to solver startup is asked once more, then raises Unavailable."""
+        for _ in range(2):  # a loaded machine can miss one startup deadline
+            result = self.tactics.history([list(p) for p in history], nodes=nodes, ms=SAFETY_MS, attacker=attacker)
+            if not (result.get('reason') or '').startswith(STARTUP):
+                break
+        else:
+            raise Unavailable(result['reason'])
         stats = self.stats['queries'][kind]
         stats['queries'] += 1
         stats['ms'] += float(result.get('elapsed_ms') or 0.)
@@ -512,6 +526,7 @@ class Pass:
                                     settings.min_regret)
         self.started = self.refreshed = self.reported = clock()
         self.busy, self.running, self.target, self.switches, self.failed = 0., {}, None, [], Counter()
+        self.retry_at, self.probe = 0., None  # earliest solver retry and the one worker testing recovery
         self.stats = dict(new_stats(), shards_done=0)
         self.origins = {}
 
@@ -598,11 +613,13 @@ class Pass:
             busy_cores=self.busy/seconds, **self.buffer.summary(), settings=asdict(self.s)))
         self.reported = self.clock()
 
-    def step(self, limit=None, spawn=None):
+    def step(self, limit=None, spawn=None, *, once=False):
         """One coordinator round: collect finished workers, adjust the worker count, start workers on pending shards
         newest first and report; returns True while work is pending or running. Raises RuntimeError when a worker
-        exited with REJECTED; any other failure of a worker is logged and counted in `failed`."""
+        exited with REJECTED; UNAVAILABLE pauses new workers; any other failure of a worker is logged and counted in
+        `failed`."""
         spawn = spawn or self.spawn
+        previous_retry = self.retry_at
         for name, (process, began) in list(self.running.items()):
             code = process.poll()
             if code is None:
@@ -612,6 +629,13 @@ class Pass:
             log = self.out/'.solve'/f'{name}.log'
             if code == REJECTED:
                 raise RuntimeError(f'independent check rejected a proof in shard {name}; see {log}')
+            if code == UNAVAILABLE:
+                if not self.retry_at:
+                    action = 'stopping after running workers' if once else f'next try in {UNAVAILABLE_SECONDS:.0f} s'
+                    dense_config.log_event(self.out, 'solve', 'error', f'solver unavailable for shard {name}. Shards stay '
+                                           f'pending, {action}. See {log}', shard=name)
+                self.retry_at = self.clock()+UNAVAILABLE_SECONDS
+                continue
             path = self.out/'.solve'/f'{name}.json'
             try:
                 if code:
@@ -625,6 +649,8 @@ class Pass:
                 continue
             self.record(name, result)
             path.unlink()
+            if name == self.probe:
+                self.retry_at, self.probe = 0., None
         target = self.workers()
         switched = self.target is None or target[0] != self.target[0]
         if switched:
@@ -640,11 +666,16 @@ class Pass:
         first = any(not self.failed[n] for n in [*pending, *self.running])
         startable = [n for n in pending if not (first and self.failed[n])]
         while startable and len(self.running) < target[0]:
+            if self.retry_at and (once or self.clock() < self.retry_at or self.probe in self.running):
+                break
             name = startable.pop(0)
+            if self.retry_at:
+                self.probe = name
             pending.remove(name)
             self.running[name] = (spawn(name), self.clock())
-        if switched or self.clock()-self.reported >= STATUS_SECONDS or not self.running:
-            self.status('solving' if self.running else 'idle', len(pending))
+        if (switched or previous_retry != self.retry_at or self.clock()-self.reported >= STATUS_SECONDS
+                or not self.running and not self.retry_at):
+            self.status('solver unavailable' if self.retry_at else 'solving' if self.running else 'idle', len(pending))
         return bool(self.running or pending)
 
     def loop(self, limit=None, once=False, sleep=time.sleep):
@@ -656,7 +687,10 @@ class Pass:
             while True:
                 if self.clock()-self.refreshed >= self.s.refresh_minutes*60:
                     self.refresh()
-                if self.step(limit):
+                working = self.step(limit, once=once)
+                if once and self.retry_at and not self.running:
+                    raise Unavailable("solver unavailable, shards stay pending. See events.jsonl")
+                if working:
                     sleep(1.)
                 elif once:
                     self.refresh()
@@ -674,7 +708,7 @@ def main():
     parser.add_argument('--run', required=True)
     parser.add_argument('--out', help='directory for sidecars, buffer, status and events (default: the run)')
     parser.add_argument('--limit', type=int, help='consider only the newest N shards')
-    parser.add_argument('--once', action='store_true', help='exit when no shard is pending')
+    parser.add_argument('--once', action='store_true', help='exit when caught up, or fail with shards pending if the solver cannot start')
     parser.add_argument('--shard', help=argparse.SUPPRESS)
     dense_config.add_arguments(parser, PassSettings)
     args = parser.parse_args()
@@ -682,12 +716,16 @@ def main():
     below_normal()
     out = Path(args.out or args.run)
     if args.shard:
-        tactics = IsolatedTactics()
+        try:
+            tactics = IsolatedTactics()
+        except OSError:
+            traceback.print_exc()
+            sys.exit(UNAVAILABLE)
         try:
             result = Solver(args.run, out, settings, tactics).solve(args.shard)
-        except Rejected:
+        except (Rejected, Unavailable) as error:
             traceback.print_exc()
-            sys.exit(REJECTED)
+            sys.exit(REJECTED if isinstance(error, Rejected) else UNAVAILABLE)
         finally:
             tactics.close()
         write_json(out/'.solve'/f'{args.shard}.json', result)
@@ -696,6 +734,8 @@ def main():
         solver = Pass(args.run, out, settings)
         dense_config.log_event(out, 'solve', 'info', 'proof pass started', settings=asdict(settings))
         solver.loop(args.limit, args.once)
+    except Unavailable as error:
+        sys.exit(str(error))  # step already logged the outage
     except Exception as error:
         dense_config.log_event(out, 'solve', 'error', f'proof pass stopped: {error!r}')
         raise
