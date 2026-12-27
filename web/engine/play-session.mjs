@@ -29,6 +29,10 @@ const MAX_TIMER = 2 ** 31 - 1;
 /** The engines take budgets as 32-bit signed integers. */
 const MAX_BUDGET = 2 ** 31 - 1;
 const FIELD_NAMES = {simulations: 'Nodes', solver_nodes: 'Solver', nodes: 'Positions', ms: 'Time'};
+/** The search effort of the saved evaluation `record`: the visits its budget gave the search (Shrimp), whose `simulations`
+ * can be another number in older saves, else its `simulations`. */
+const effort = record => record.budget?.visits ?? record.simulations;
+const mislabelled = r => r.budget?.visits != null && r.budget.simulations !== r.budget.visits;
 /** The custom budgets whose two amounts exclude each other: work (Bubble's Nodes, Six's Positions) or Time in ms
  * (python/play.py EXCLUSIVE). */
 const EXCLUSIVE = {bubble: ['simulations', 'ms'], six: ['nodes', 'ms']};
@@ -193,6 +197,8 @@ export class BrowserSession extends OfflineSession {
     const budget = form ? customBudget(entry.kind, form) : preset === 'custom' ? Object.fromEntries(Object.keys(standard).map(name => [name, asked[name] ?? standard[name]]))
       : preset === 'solver' && entry.kind === 'bubble' ? SOLVER : entry.presets[preset];
     if (!budget) throw Error('Unknown strength preset');
+    // Shrimp searches `visits`; `simulations` only repeats it, so a custom budget cannot state another effort.
+    if (preset === 'custom' && 'visits' in budget && 'simulations' in budget) budget.simulations = budget.visits;
     for (const [name, value] of Object.entries(budget)) {
       const least = {ms: 10, nodes: 1, visits: 1}[name] ?? (entry.kind === 'strix' ? 1 : 0);
       if (typeof value === 'number' && (!Number.isInteger(value) || value < least || value > MAX_BUDGET)) throw Error(`${FIELD_NAMES[name] || name} must be a whole number from ${least} to ${MAX_BUDGET}`);
@@ -232,7 +238,7 @@ export class BrowserSession extends OfflineSession {
     if (!spec) return null;
     if (exact || spec.budget?.solver_ms) return this.cache.get(`${this.engineKey(spec)}|${JSON.stringify(spec.budget)}|${at}`) || null;
     return (this.index.get(`${this.engineKey(spec)}|${at}`) || [])
-      .sort((a, b) => Boolean(b.proof) - Boolean(a.proof) || b.simulations - a.simulations || b.solver_nodes - a.solver_nodes || (b.budget?.ms || 0) - (a.budget?.ms || 0) || (b.budget?.nodes || 0) - (a.budget?.nodes || 0))[0] || null;
+      .sort((a, b) => Boolean(b.proof) - Boolean(a.proof) || effort(b) - effort(a) || mislabelled(a) - mislabelled(b) || b.solver_nodes - a.solver_nodes || (b.budget?.ms || 0) - (a.budget?.ms || 0) || (b.budget?.nodes || 0) - (a.budget?.nodes || 0))[0] || null;
   }
   /** The evaluations shown per ply and the review of the game, recomputed only after the game or the saved
    * evaluations change. */
@@ -530,7 +536,7 @@ export class BrowserSession extends OfflineSession {
     const record = source === saved && !result.proofs?.length ? saved : {...source,
       ...(strategy && source.proof?.winner === saved.proof?.winner && !source.proof?.certificate?.nodes.some(n => n.kind !== 'exact') ? {strategy} : {}),
       ...(facts.size ? {proofs: [...facts.values()]} : {}), id, position: position(history), engine: spec.engine, engine_key: this.engineKey(spec),
-      simulations: spec.budget.simulations ?? result.simulations ?? spec.budget.visits ?? 0, solver_nodes: result.solved === false && !spec.budget.ms ? 0 : spec.budget.solver_nodes ?? result.solver_nodes ?? 0, budget: copy(spec.budget), saved_at: new Date().toISOString()};
+      simulations: spec.budget.visits ?? spec.budget.simulations ?? result.simulations ?? 0, solver_nodes: result.solved === false && !spec.budget.ms ? 0 : spec.budget.solver_nodes ?? result.solver_nodes ?? 0, budget: copy(spec.budget), saved_at: new Date().toISOString()};
     if (record !== saved) {
       this.indexRecord(record); this.proofs.add(history, record, `${record.id}|${record.saved_at}`);
       if (result.solver_error) this.notice = `The solver could not run in this browser (${result.solver_error}), so evaluations have no proofs`;
