@@ -1854,6 +1854,116 @@ class Matches(unittest.TestCase):
                          [('drip:Drip', 'Drip', 'drip'), ('drip:Other', 'Other', 'drip')])
         self.assertEqual(self.session.entries['drip:Drip']['badge'], 'drip')
 
+    def failing_engines(self):
+        """Fake engines whose every turn fails, which leaves the batch's first game unfinished."""
+        engines = FakeEngines()
+        engines.evaluate = engines.turn = unittest.mock.Mock(side_effect=ValueError('stopped here'))
+        return engines
+
+    def stop_batch(self, session):
+        wait(lambda: session.match['completed'] or session.match['error'])
+        session.stop_match()
+        wait(lambda: not session.match_worker.is_alive())
+
+    def stopped_batch(self, registry, players, output):
+        """Start a batch and stop it during game 1; returns the entry its first turn was asked of."""
+        engines = self.failing_engines()
+        session = Session(dict(registry), engines, Evaluations())
+        self.addCleanup(session.close)
+        session.start_match(players, output=output, max_placements=5)
+        self.stop_batch(session)
+        return engines.turn.call_args_list[0].args[0]
+
+    def resumed_batch(self, registry, engines, output):
+        """The batch resumed in a new player through POST /match, as `bubble.py match --resume` does, then stopped."""
+        session = Session(dict(registry), engines, Evaluations())
+        self.addCleanup(session.close)
+        server = ThreadingHTTPServer(('127.0.0.1', 0), type('H', (Handler,), dict(session=session)))
+        threading.Thread(target=server.serve_forever, args=(.01,), daemon=True).start()
+        try:
+            request = Request(f'http://127.0.0.1:{server.server_port}/match',
+                              json.dumps(dict(action='resume', batch=str(output))).encode(),
+                              {'Content-Type': 'application/json'})
+            with urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.stop_batch(session)
+        return session
+
+    def test_a_resumed_batch_keeps_the_saved_q_range_floor(self):
+        flat = entries()['bubble:fake'] | dict(id='bubble:flat', name='flat')
+        for number, saved in enumerate((.5, .1 + .2, 2., 0, 0., None)):
+            with self.subTest(saved=saved):
+                output = self.output / str(number)
+                floor = {} if saved is None else dict(q_range_floor=saved)
+                before = self.stopped_batch(entries() | {'bubble:flat': flat | floor}, ['Drip', 'bubble:flat'], output)
+                summary = json.loads((output / 'summary.json').read_text(encoding='utf-8'))
+                self.assertEqual(summary['players'][1]['source'].get('q_range_floor'), saved)
+                # The catalogue now offers another floor under the same id; the batch keeps its own.
+                engines = self.failing_engines()
+                session = self.resumed_batch(entries() | {'bubble:flat': flat | dict(q_range_floor=1.)}, engines, output)
+                after = engines.turn.call_args_list[0].args[0]
+                self.assertEqual(after.get('q_range_floor', 0.), saved or 0.)
+                self.assertEqual(search_key('ab', after), search_key('ab', before))
+                config = session.timed_config(session.match['players'][1])
+                self.assertEqual(config['search']['q_range_floor'], saved or 0.)
+
+    def test_a_resumed_batch_keeps_floored_and_plain_seats_apart(self):
+        plain = entries()['bubble:fake']
+        registry = entries() | {'bubble:flat': plain | dict(id='bubble:flat', name='flat', q_range_floor=.5)}
+        self.stopped_batch(registry, ['bubble:fake', 'bubble:flat'], self.output)
+        session = self.resumed_batch(registry, self.failing_engines(), self.output)
+        floors = [session.timed_config(p)['search']['q_range_floor'] for p in session.match['players']]
+        self.assertEqual(floors, [0., .5])
+
+    def test_a_resumed_batch_keeps_two_bubble_checkpoints(self):
+        self.stopped_batch(entries(), ['bubble:fake@1', 'bubble:fake@2'], self.output)
+        session = self.resumed_batch(entries(), FakeEngines(), self.output)
+        models = [Path(session.timed_config(p)['model']).parent.name for p in session.match['players']]
+        self.assertEqual(models, ['000001', '000002'])
+
+    def test_resume_answers_when_analysis_uses_another_checkpoint(self):
+        self.stopped_batch(entries(), ['Drip', 'bubble:fake@1'], self.output)
+        session = self.resumed_batch(entries(), self.failing_engines(), self.output)   # today: HTTPError 400
+        self.assertEqual(session.state()['analysis']['checkpoint'], 'main/000002')
+
+    def test_a_resumed_batch_keeps_each_seats_network(self):
+        folder = Path(self.directory.name)
+        binary = folder / 'sixengine.exe'
+        networks = {name: folder / f'{name}.onnx' for name in ('gen-0002', 'gen-0001')}
+        for path in (binary, *networks.values()):
+            path.write_bytes(path.name.encode())
+        shared = dict(checkpoints=list(networks), networks=networks)
+        registry = {'drip:Drip': entries()['drip:Drip'],
+                    'six:Six': dict(shared, id='six:Six', name='Six', kind='six', presets=PRESETS['six'], cwd=folder,
+                                    mirrored=True, libraries=[], command=[str(binary), '--cpu']),
+                    'strix:Strix': dict(shared, id='strix:Strix', name='Strix', kind='strix', presets=PRESETS['strix'])}
+        first, second = 'gen-0001', 'gen-0002'   # after game 1's opening stone the second player moves
+        with self.subTest(kind='six'), unittest.mock.patch('six_engine.SixEngine') as engine:
+            self.stopped_batch(registry, [f'six@{first}', f'six@{second}'], self.output / 'six')
+            engine.return_value.info = {}
+            engine.return_value.side_effect = lambda game, *a, **kw: legal_turn([c[:2] for c in game.cells])
+            saved = json.loads((self.output / 'six/summary.json').read_text(encoding='utf-8'))['players']
+            moved = registry | {'six:Six': registry['six:Six'] | dict(networks={n: folder / 'other.onnx' for n in networks})}
+            session = self.resumed_batch(moved, Engines('cpu'), self.output / 'six')
+            self.assertIsNone(session.match['error'])
+            commands = [[str(binary), '--net', str(networks[name]), '--cpu'] for name in (first, second)]
+            self.assertEqual([call.args[0] for call in engine.call_args_list], commands[::-1])
+            self.assertEqual([session.timed_config(p)['command'] for p in session.match['players']], commands)
+            after = json.loads((self.output / 'six/summary.json').read_text(encoding='utf-8'))['players']
+            self.assertEqual(after, saved)
+        with self.subTest(kind='strix'), unittest.mock.patch('play.SearchChild') as child:
+            self.stopped_batch(registry, [f'strix@{first}', f'strix@{second}'], self.output / 'strix')
+            process, lines = child.return_value.process, child.return_value.lines
+            process.poll.return_value = None
+            requests = lambda: [json.loads(call.args[0]) for call in process.stdin.write.call_args_list]
+            lines.get.side_effect = lambda **kw: json.dumps(dict(moves=legal_turn(list(map(tuple, requests()[-1]['history'])))))
+            session = self.resumed_batch(registry, Engines('cpu'), self.output / 'strix')
+            self.assertIsNone(session.match['error'])
+            self.assertEqual([r['model'] for r in requests()[:2]], [str(networks[second]), str(networks[first])])
+
     def test_resume_rejects_a_changed_tactical_solver(self):
         self.session.start_match(['bubble:2@quick', 'Other'], output=self.output, max_placements=3)
         wait(lambda: self.session.match['completed'] == 1)
