@@ -311,6 +311,15 @@ class Data(unittest.TestCase):
         self.assertLessEqual(len(np.unique(rows.take(0, n))), n)
         np.testing.assert_array_equal(rows.take(0, 3*n)[n-4:n+9], strip_learn.Epochs(self.store, part, .0, (3, 0)).take(n-4, 13))
 
+    def test_newest_positions_of_a_part(self):
+        everything, newest = strip_learn.Part('*', 1., None), strip_learn.Part('*', 1., None, newest=50)
+        for validation in (False, True):
+            rows = everything.rows(self.store, .4, validation)
+            got = newest.rows(self.store, .4, validation)
+            np.testing.assert_array_equal(got, rows[rows >= everything.rows(self.store, .4)[-50]])
+        self.assertEqual(len(newest.rows(self.store, .4)), 50)
+        self.assertFalse(set(everything.rows(self.store, .4)) & set(rows))
+
     def test_objective_matches_a_loop_over_positions(self):
         rows = self.store.rows()[::9]
         weights = np.random.default_rng(4).random((len(rows), 3)).astype(np.float32)

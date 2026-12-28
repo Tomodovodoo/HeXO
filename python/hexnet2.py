@@ -255,14 +255,20 @@ class HexNet2(nn.Module):
         return layout
 
 
+def convertible(model):
+    """Whether `convert` takes a model: a pre-activation HexNet with a line convolution of length 11 in every block."""
+    c = model.config
+    return not isinstance(model, HexNet2) and c.block == 'pre' and not c.line_blocks and c.line_length == 2*REACH+1
+
+
 @torch.no_grad()
 def convert(source):
-    """The HexNet2 with margin 8 that computes the policy, far and value logits of a pre-activation HexNet. The other heads
-    start from its nearest ones."""
+    """The HexNet2 with margin 8 that computes the policy, far and value logits of a HexNet. The other heads start from its
+    nearest ones."""
     from hexnet import FEATURES
+    if not convertible(source):
+        raise ValueError(f'No conversion for {source.config}')
     c, state = source.config, {k: v.detach().cpu().float() for k, v in source.state_dict().items()}
-    if c.block != 'pre' or c.line_blocks or c.line_length != 2*REACH+1:
-        raise ValueError('Only pre-activation networks with a line convolution of length 11 in every block convert')
     taps = tuple(torch.tensor(TAPS).T+1)
     model = HexNet2(Config(c.channels, c.blocks, ','.join(str(i) for i in range(c.blocks) if (i+1) % c.pool_every == 0),
                            policy_hidden=c.head_channels, value_hidden=c.value_hidden, margin=HALO))

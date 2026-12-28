@@ -45,7 +45,7 @@ class Part:
     """A share of every batch: trainable positions of the sources matching `source`, with (True), without (False) or with
     and without (None) a search policy. `policy`, `teacher` and `value` scale the losses against the search policy, the
     teacher's policy and the values for its rows; `surprise` is the part of the sampling weight that follows the search's
-    surprise instead of being uniform."""
+    surprise instead of being uniform. `newest` limits the part to the positions stored last; 0 takes all."""
     source: str
     share: float
     searched: bool | None = True
@@ -53,6 +53,20 @@ class Part:
     value: float = 1.
     teacher: float = 0.
     surprise: float = 0.
+    newest: int = 0
+
+    def rows(self, store, held_out, validation=False):
+        """Its training positions, ascending, or the held-out ones of the same period."""
+        def pick(validation):
+            return np.sort(np.concatenate([np.zeros(0, np.int64)]+[
+                store.rows(s, policy=self.searched, validation=validation, fraction=held_out)
+                for s in store.meta['sources'] if fnmatch.fnmatchcase(s, self.source)]))
+        rows = pick(False)
+        if not len(rows):
+            raise ValueError(f'No positions for {self}; the store has {store.meta["sources"]}')
+        first = rows[-self.newest] if 0 < self.newest < len(rows) else 0
+        rows = pick(True) if validation else rows
+        return rows[np.searchsorted(rows, first):]
 
 
 @dataclass
@@ -89,11 +103,7 @@ class Epochs:
     """Endless rows of one part: every epoch visits each row floor(w) or ceil(w) times, w its weight over the mean."""
 
     def __init__(self, store, part, held_out, seed):
-        sources = [s for s in store.meta['sources'] if fnmatch.fnmatchcase(s, part.source)]
-        self.rows = np.sort(np.concatenate([store.rows(s, policy=part.searched, validation=False, fraction=held_out) for s in sources]
-                                           or [np.zeros(0, np.int64)]))
-        if not len(self.rows):
-            raise ValueError(f'No positions for {part}; the store has {store.meta["sources"]}')
+        self.rows = part.rows(store, held_out)
         weight = np.ones(len(self.rows))
         surprise = np.asarray(store.surprise[self.rows], np.float64)
         known = np.isfinite(surprise)
@@ -110,7 +120,7 @@ class Epochs:
         return self.current[1]
 
     def take(self, start, n):
-        out = []
+        out = [self.rows[:0]]
         while n:
             k, at = divmod(start, len(self.rows))
             out.append(self.epoch(k)[at:at+n])
@@ -487,14 +497,13 @@ class Learner:
         out, s = {}, self.s
         model = (model or self.average).eval()    # drops weights packed before the last update
         for i, part in enumerate(Part(**p) for p in s.parts):
-            sources = [x for x in store.meta['sources'] if fnmatch.fnmatchcase(x, part.source)]
-            rows = np.concatenate([store.rows(x, policy=part.searched, validation=True, fraction=s.held_out) for x in sources])
+            rows = part.rows(store, s.held_out, validation=True)
             rng = np.random.default_rng((s.seed, 1 << 21, i))
             rows = np.sort(rng.permutation(rows)[:s.validation])
             sums = {}
             for k in range(0, len(rows), s.batch):
                 part_rows = rows[k:k+s.batch]
-                weights = np.repeat(np.array([[1, 1, part.teacher > 0]], np.float32), len(part_rows), 0)
+                weights = np.repeat(np.array([[1, 1, self.teacher is not None]], np.float32), len(part_rows), 0)
                 symmetry = store.tighten(part_rows, rng.integers(0, 12, len(part_rows)))
                 for b in self.batches(render(store, part_rows, symmetry, weights, *self.margins, s.max_cells)):
                     heads = model.heads(b.strip)
@@ -506,7 +515,8 @@ class Learner:
 
 
 def quality(out, b):
-    """Validation only: policy divergence from the search, agreement on the best move, squared value errors."""
+    """Validation only: the entropy of the search policies, which their cross entropy cannot go below, the teacher's cross
+    entropy with them, agreement on the best move, squared value errors."""
     heads, sample = len(replay.HEADS), b.strip.layout.sample
     entropy = torch.zeros(b.samples*heads, device=b.far.device).index_add(0, b.entry_head, torch.special.entr(b.entry_prob))
     entropy = entropy.view(-1, heads)[:, 0]+torch.special.entr(b.far[:, 0])
@@ -520,7 +530,12 @@ def quality(out, b):
     hit = first & (prob == most[owner]) & (prob > 0) & (logits[b.entry_cell] >= best[owner])
     agree = torch.zeros(b.samples, device=logits.device).index_add(0, owner, hit.float()).clamp_max(1)
     p = out['value'].float().sigmoid()
-    return dict(target_entropy=((entropy*has).sum(), has.sum()), best_move=((agree*has).sum(), has.sum()),
+    lesson = {}
+    if b.lesson is not None:
+        inside, rest = (v.clamp_min(1e-9).log() for v in b.lesson)
+        cross = -torch.zeros(b.samples, device=logits.device).index_add(0, owner, prob*inside[b.entry_cell])-b.far[:, 0]*rest
+        lesson = dict(teacher_policy=((cross*has).sum(), has.sum()))
+    return lesson | dict(target_entropy=((entropy*has).sum(), has.sum()), best_move=((agree*has).sum(), has.sum()),
                 value_error=(((p[:, 0]-b.value[:, 0])**2*b.value_weight[:, 0]).sum(), b.value_weight[:, 0].sum()),
                 middle_error=(((p[:, 2]-b.value[:, 2])**2*b.value_weight[:, 2]).sum(), b.value_weight[:, 2].sum()))
 
@@ -558,6 +573,7 @@ def main():
     q.add_argument('--set', action='append', default=[], metavar='NAME=JSON', help='override a setting')
     q = sub.add_parser('train')
     q.add_argument('run'), q.add_argument('--cycles', type=int, default=1), q.add_argument('--steps', type=int)
+    q.add_argument('--device', default='cuda')
     args = p.parse_args()
     if args.command == 'init':
         overrides = {k: json.loads(v) for k, v in (x.split('=', 1) for x in args.set)}
@@ -567,7 +583,7 @@ def main():
         print(json.dumps(dict(asdict(model.config), parameters=sum(p.numel() for p in model.parameters()))))
         return
     for _ in range(args.cycles):
-        Learner(args.run).train(args.steps, stop=lambda: (Path(args.run)/'stop').exists())
+        Learner(args.run, args.device).train(args.steps, stop=lambda: (Path(args.run)/'stop').exists())
 
 
 if __name__ == '__main__':
