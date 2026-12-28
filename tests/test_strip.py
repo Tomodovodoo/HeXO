@@ -33,7 +33,7 @@ def random_game(rng, plies):
 
 
 def full_strip(planes):
-    """A Strip of the whole crop plane instead of hexnet2's tight board."""
+    """A Strip of the whole crop plane instead of the network's margin."""
     planes = F.pad(torch.as_tensor(planes), (0, 1, 0, 1)).long()
     b, _, h, w = planes.shape
     codes = (planes*BITS[:, None, None]).sum(1)*planes[:, 3]
@@ -86,7 +86,7 @@ class Network(unittest.TestCase):
         torch.testing.assert_close(logits[crop], want['policy'].view_as(crop)[crop], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(got['value'][:, 0], want['value_logit'], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(got['far'][:, 0], want['far'], atol=1e-4, rtol=1e-4)
-        grown = hexnet2.grow(converted, strip, 64, 5, pools=(4,), policy_hidden=16, value_hidden=32)
+        grown = hexnet2.grow(converted, strip, 64, 5, pools=(4,), attention=(2,), policy_hidden=16, value_hidden=32)
         with torch.no_grad():
             larger, inside = grown.heads(strip), strip.mask.bool()
         torch.testing.assert_close(larger['spatial'][inside], got['spatial'][inside], atol=1e-4, rtol=1e-4)
@@ -100,42 +100,53 @@ class Network(unittest.TestCase):
         self.assertEqual(hexnet.model_digest(loaded), hexnet.model_digest(net))
         result = hexnet.DenseEvaluator(loaded, 'cpu').evaluate(self.samples)
         with torch.no_grad():
-            strip, tight, legal = net.strip(self.planes)
+            strip, board, legal = net.strip(self.planes)
             heads = net.heads(strip)
         for i, (sample, out) in enumerate(zip(self.samples, result)):
             cells = np.flatnonzero(legal[i])
             order = np.argsort(np.argsort(sample.cells))
             y, x = cells//24-3, cells % 24-3
             inside = (y >= 0) & (x >= 0) & (y < 19) & (x < 19)
-            inside[inside] = tight[i].numpy()[y[inside], x[inside]]
+            inside[inside] = board[i].numpy()[y[inside], x[inside]]
             want = np.full(len(cells), float(heads['far'][i, 0])-math.log(max(1, (~inside).sum())))
-            want[inside] = heads['spatial'][:, 0].view(tight.shape)[i].numpy()[y[inside], x[inside]]
+            want[inside] = heads['spatial'][:, 0].view(board.shape)[i].numpy()[y[inside], x[inside]]
             np.testing.assert_allclose(out['logits'], want[order], rtol=1e-4, atol=1e-4)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
     def test_kernels_match_the_reference(self):
-        def rounded(v):    # the kernels store bf16; its gradient passes straight through
-            return v+(v.to(torch.bfloat16).to(v.dtype)-v).detach()
+        """Outputs and gradients within 1%. The reference continues from the kernels' own stored activations: rounding
+        them itself would flip a few relus, and gradients then differ by several percent without any error."""
         torch.manual_seed(0)
         for channels, width, pooled in ((64, 20, True), (160, 28, False)):
             heights = [14, 9, 21]
             codes = torch.zeros(sum(heights), width, dtype=torch.uint8)
             for start, h in zip(np.cumsum([0]+heights), heights):
-                codes[start:start+h-1, :width-2] = 8
+                codes[start:start+h-1, :width-2] = 8+(torch.rand(h-1, width-2) < .1)
             strip = hexstrip.Strip(hexstrip.Layout(heights, width, 'cuda'), codes.flatten().cuda())
-            block = hexnet2.Block(channels, pooled).cuda()
-            for p in block.parameters():
+            block, layer = hexnet2.Block(channels, pooled).cuda(), hexnet2.Attention(channels).cuda()
+            for p in (*block.parameters(), *layer.parameters()):
                 p.data += torch.randn_like(p)*.05
             x = torch.randn(len(strip), channels, device='cuda').to(torch.bfloat16).requires_grad_()
             grad = (torch.randn(len(strip), channels, device='cuda')*strip.mask[:, None]).to(torch.bfloat16)
-            parameters = list(block.parameters())
-            out = block(strip, x)
-            got = [out*strip.mask[:, None], *torch.autograd.grad(out, [x, *parameters], grad)]
-            y = x.detach().float().requires_grad_()
-            out = hexstrip.block_reference(strip, y, *block.parameters_in_order(), store=rounded)
-            want = [out*strip.mask[:, None], *torch.autograd.grad(out, [y, *parameters], grad.float())]
-            for a, b in zip(got, want):
-                self.assertLess(float((a.float()-b.float()).norm()/b.float().norm()), .02)
+            with torch.no_grad():
+                scale, bias, weight, taps, pool, pool_bias, *_ = block.parameters_in_order()
+                y = hexstrip.conv(strip, x, hexstrip.pack(weight), channels, scale, bias)
+                shift = F.linear(hexstrip.pool(strip, y)[0], pool, pool_bias) if pooled else None
+                z = hexstrip.line(strip, y, hexstrip.pack_taps(taps), shift)
+            stored = iter([None, y, *[None]*pooled, z, None, None])
+
+            def store(v):
+                kept = next(stored)
+                return v if kept is None else v+(kept.to(v.dtype)-v).detach()
+            for module, reference in ((block, lambda *a: hexstrip.block_reference(*a, store=store)), (layer, hexstrip.attention_reference)):
+                parameters = list(module.parameters())
+                out = module(strip, x)
+                got = [out*strip.mask[:, None], *torch.autograd.grad(out, [x, *parameters], grad)]
+                exact = x.detach().float().requires_grad_()
+                out = reference(strip, exact, *module.parameters_in_order())
+                want = [out*strip.mask[:, None], *torch.autograd.grad(out, [exact, *parameters], grad.float())]
+                for a, b in zip(got, want):
+                    self.assertLess(float((a.float()-b.float()).norm()/b.float().norm()), .01)
 
 
 class Data(unittest.TestCase):
@@ -223,6 +234,40 @@ class Data(unittest.TestCase):
             for c, v in zip(self.legal[i][keep].tolist(), p[keep]/max(p[keep].sum(), 1e-9)):
                 self.assertAlmostEqual(got[tuple(c)], v, places=5)
 
+    def test_lessons_are_the_teachers_policy_on_smaller_boards(self):
+        teacher, rng = hexnet2.convert(random_hexnet()).eval(), np.random.default_rng(5)
+        rows = rng.choice(self.store.rows(), 24, replace=False)
+        symmetry, weights = rng.integers(0, 12, len(rows)), np.ones((len(rows), 3), np.float32)
+        weights[::4, 2] = 0
+        item = strip_learn.render(self.store, rows, symmetry, weights, 5, teacher.config.margin, 9000)
+        guide = strip_learn.teach(teacher, item, 3, 'cpu')
+        for boards in item.boards:
+            b = strip_learn.Batch(boards, weights, 'cpu', guide)
+            got, top = b.lesson[0].view(-1, boards.width), np.concatenate(([0], np.cumsum(boards.heights)))
+            for j, i in enumerate(boards.index):
+                game = self.store.games(rows[i:i+1])[0]
+                moves = self.store.moves[self.store.start[game]:rows[i]]
+                planes = torch.from_numpy(hexcrop.encode(moves.tolist(), symmetry=int(symmetry[i]), rectangular=True).planes).float()
+                with torch.no_grad():
+                    logits = teacher(planes[None])['policy'].masked_fill(planes[2].flatten() == 0, -math.inf)
+                y, x = np.nonzero(planes[3].numpy())
+                want = logits.softmax(1).view(planes.shape[1:])[y.min()+3:y.max()-2, x.min()+3:x.max()-2]*float(weights[i, 2])
+                h, w = want.shape
+                torch.testing.assert_close(got[top[j]:top[j]+h, :w], want, atol=1e-5, rtol=1e-3)
+                self.assertAlmostEqual(float(b.lesson[1][j]), 1-float(want.sum()), places=4)
+            out = {k: v.requires_grad_() for k, v in dict(spatial=torch.randn(len(b.strip), len(hexnet2.SPATIAL)), far=torch.randn(b.samples, 4),
+                                                          value=torch.randn(b.samples, 4)).items()}
+            _, stats = strip_learn.objective(out, b, strip_learn.Settings(''))
+            self.assertTrue(all(float(stats[k][0]) > 0 and float(stats[k][1]) == b.taught.sum() for k in ('teacher', 'teacher_soft')))
+            loss, first = 0., 0
+            for j, height in enumerate(boards.heights):    # the divergence, position by position
+                cells = slice(first, first := first+height*boards.width)
+                legal = (b.strip.codes[cells] & 4) > 0
+                p, q = (torch.cat((a[cells][legal], z[j:j+1])) for a, z in ((b.lesson[0], b.lesson[1]*(b.far_cells > 0)),
+                                                                          (out['spatial'][:, 0], out['far'][:, 0].masked_fill(b.far_cells == 0, -1e9))))
+                loss += float(b.taught[j]*(p*(p.clamp_min(1e-30).log()-q.log_softmax(0))).sum())
+            self.assertAlmostEqual(float(stats['teacher'][0]), loss, delta=1e-3*max(1, loss))
+
     def test_epochs_visit_every_row_and_resume(self):
         part = strip_learn.Part('first', 1., surprise=.5)
         rows = strip_learn.Epochs(self.store, part, .0, (3, 0))
@@ -232,12 +277,11 @@ class Data(unittest.TestCase):
 
     def test_objective_matches_a_loop_over_positions(self):
         rows = self.store.rows()[::9]
-        weights = np.random.default_rng(4).random((len(rows), 2)).astype(np.float32)
+        weights = np.random.default_rng(4).random((len(rows), 3)).astype(np.float32)
         settings = strip_learn.Settings('')
         torch.manual_seed(0)
-        for boards, policy, value in strip_learn.with_weights(self.store.render(rows, np.zeros(len(rows), int), min_cells=0), weights,
-                                                              np.ones(len(rows), np.float32)):
-            b = strip_learn.Batch(boards, policy, value, 'cpu')
+        for boards in self.store.render(rows, np.zeros(len(rows), int), min_cells=0):
+            b, (policy, value, _) = strip_learn.Batch(boards, weights, 'cpu'), weights[boards.index].T
             out = dict(spatial=torch.randn(len(b.strip), len(hexnet2.SPATIAL)), far=torch.randn(b.samples, 4), value=torch.randn(b.samples, 4))
             _, stats = strip_learn.objective(out, b, settings)
             want, first = dict.fromkeys(stats, 0.), 0

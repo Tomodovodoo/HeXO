@@ -144,8 +144,10 @@ class Module:
     """`source` compiled with -D constants and loaded on `device`."""
 
     def __init__(self, source, device=None, **constants):
-        self.device = torch.device('cuda', torch.cuda.current_device()) if device is None else torch.device(device)
         torch.cuda.init()
+        index = None if device is None else torch.device(device).index
+        self.device = torch.device('cuda', torch.cuda.current_device() if index is None else index)
+        self.constants = constants
         major, minor = torch.cuda.get_device_capability(self.device)
         options = (f'--gpu-architecture=sm_{major}{minor}', *OPTIONS,
                    *(f'-D{k}={int(v) if isinstance(v, bool) else v}' for k, v in sorted(constants.items())))

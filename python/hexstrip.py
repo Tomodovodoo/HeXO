@@ -9,7 +9,10 @@ block() is the pre-activation block of hexnet with its batch norms folded into c
     z = v + line(v), v = y*mask
     out = x + conv2(relu(z*scale2 + bias2)*mask)
 On CUDA with bf16 activations it runs as three to five kernels forward and seven to ten backward; every other device
-or dtype uses the reference, which defines the function and its gradient.
+or dtype uses the reference, which defines the function and its gradient. The kernels multiply in fp16. Its range is
+small, so every kernel that reads a gradient also takes its peak (`peak`, or recorded by the kernel that wrote it) and
+scales by a power of two: results do not depend on the size of the loss. Frozen networks (frozen_block) store fp16
+activations, which are more exact and need fewer conversions.
 """
 import functools
 from pathlib import Path
@@ -22,25 +25,41 @@ TAPS = ((-1, 0), (-1, 1), (0, -1), (0, 0), (0, 1), (1, -1), (1, 0))    # (dy, dx
 AXES = ((1, 0), (0, 1), (1, -1))    # (dx, dy)
 REACH = 5    # a line covers the cells at -REACH..REACH along each axis: every six-window through its centre
 OWN, OPPONENT, LEGAL, CROP, TURN, PREVIOUS, TWO = 1, 2, 4, 8, 16, 32, 64    # bits of a cell code
+HEAD = 32                         # channels of an attention head
+WAVES = (4., 8., 16., 32., 64.)    # wavelengths of its position code in cells
 INPUTS = 32    # channels of features()
 SLABS = 16     # independent partial sums of a weight gradient; more would only cost memory
+SHARED = 48*1024    # bytes of shared memory a CUDA block may use
 
 
 class Layout:
     """Where the samples of a strip lie: `heights` rows each (the last one padding) of `width` cells (the last one padding).
 
-    rows int32 [R, 4]: the row's sample, the lowest and highest row offset within REACH that stay inside the sample, 0;
-    first int32 [samples+1]: the first cell of every sample."""
+    rows int32 [R, 4]: the row's sample, the lowest and highest row offset within REACH that stay inside the sample, and
+    its place in the sample;
+    first int32 [samples+1]: the first cell of every sample;
+    tiles int32 [T, 4]: runs of at most `band` rows of one sample: the first row, the sample, its first row and its end."""
 
     def __init__(self, heights, width, device='cpu'):
         heights = np.asarray(heights, np.int64)
         start = np.concatenate(([0], heights.cumsum()))
         sample, row = np.repeat(np.arange(len(heights)), heights), np.arange(start[-1])
+        self.band = next((r for r in (16, 8, 4) if ((r+2*REACH)*(width+4)+8)*32 <= SHARED), 0)    # TILE of hexstrip.cu
+        counts = -(-heights//self.band) if self.band else np.zeros_like(heights)
+        owner = np.repeat(np.arange(len(heights)), counts)
+        tile = np.arange(len(owner))-np.repeat(counts.cumsum()-counts, counts)
+        tiles = np.stack((start[owner]+tile*self.band, owner, start[owner], start[owner+1]), 1)
         rows = np.stack((sample, np.maximum(-REACH, start[sample]-row), np.minimum(REACH, start[sample+1]-1-row),
-                         np.zeros_like(row)), 1)
+                         row-start[sample]), 1)
         self.samples, self.width, self.cells = len(heights), width, int(start[-1])*width
         self.rows = torch.from_numpy(rows.astype(np.int32)).to(device, non_blocking=True)
         self.first = torch.from_numpy((start*width).astype(np.int32)).to(device, non_blocking=True)
+        self.tiles = torch.from_numpy(tiles.astype(np.int32)).to(device, non_blocking=True)
+
+    @functools.cached_property
+    def squares(self):
+        """int32 [T, 4] runs of at most 64 cells of one sample: the first cell, their number, the sample, 0."""
+        return _runs(np.diff(self.first.cpu().numpy()), self.first.cpu().numpy(), self.first.device)
 
     @functools.cached_property
     def sample(self):
@@ -67,6 +86,15 @@ class Layout:
         return out
 
 
+def _runs(sizes, starts, device, step=64):
+    """Tiles[t] = (start + k*step, at most step, owner, 0) covering `sizes[owner]` places from `starts[owner]` on."""
+    counts = -(-sizes//step)
+    owner = np.repeat(np.arange(len(sizes)), counts)
+    offset = (np.arange(len(owner))-np.repeat(counts.cumsum()-counts, counts))*step
+    tiles = np.stack((starts[owner]+offset, np.minimum(step, sizes[owner]-offset), owner, np.zeros_like(owner)), 1)
+    return torch.from_numpy(tiles.astype(np.int32)).to(device)
+
+
 class Strip:
     """Boards on a Layout: codes uint8 [N] (the bits above). count [samples] divides pooled sums; by default it is the
     number of cells inside each crop, at least 1."""
@@ -80,6 +108,14 @@ class Strip:
 
     def __len__(self):
         return self.layout.cells
+
+    @functools.cached_property
+    def stones(self):
+        """(tokens int32 [N], count int32 [samples]): the cells with stones, sample s's from layout.first[s] on. CUDA only."""
+        layout = self.layout
+        cells, count = (torch.empty(n, dtype=torch.int32, device=self.codes.device) for n in (layout.cells, layout.samples))
+        kernel('tokens')((layout.samples,), (256,), self.codes, layout.first, cells, count, OWN | OPPONENT)
+        return cells, count
 
 
 # Reference operations: differentiable, any device and dtype.
@@ -120,6 +156,31 @@ def block_reference(strip, x, scale1, bias1, weight1, taps, pool_weight, pool_bi
     return z if middle else store(x+conv_reference(strip, store(F.relu(z*scale2+bias2)*mask), weight2))
 
 
+def rotary(strip, x, sign=1.):
+    """The position code of attention: channel pair j < 15 of every head turns by the cell's column, row or their sum (its
+    place along the three hex axes) for j % 3 = 0, 1, 2, at wavelength WAVES[j // 3]."""
+    p = torch.arange(len(strip), device=x.device)
+    column, row = p % strip.layout.width, strip.layout.rows[p//strip.layout.width, 3]
+    place = torch.stack((column, row, column+row), 1).to(x.dtype)
+    angle = sign*2*np.pi*place[:, None]/torch.tensor(WAVES, device=x.device, dtype=x.dtype)[:, None]
+    angle = F.pad(angle.flatten(1), (0, 1))[:, None]
+    a, b = x.view(len(x), -1, HEAD//2, 2).unbind(-1)
+    return torch.stack((a*angle.cos()-b*angle.sin(), a*angle.sin()+b*angle.cos()), -1).flatten(1)
+
+
+def attention_reference(strip, x, scale, bias, query, key, value, out):
+    """x + the attention of every cell to the stones of its board: heads of HEAD channels over (x*scale + bias)*mask,
+    matrices [C, C]."""
+    h = (x*scale+bias)*strip.mask[:, None]
+    q, k, v = (y.view(len(x), -1, HEAD) for y in (rotary(strip, h @ query.T), rotary(strip, h @ key.T), h @ value.T))
+    stone, first, parts = (strip.codes & (OWN | OPPONENT)).ne(0), strip.layout.first.tolist(), []
+    for a, b in zip(first, first[1:]):
+        at = a+stone[a:b].nonzero()[:, 0]
+        weight = torch.einsum('ihc,jhc->hij', q[a:b], k[at])/HEAD**.5
+        parts.append(torch.einsum('hij,jhc->ihc', weight.softmax(2), v[at]).flatten(1))
+    return x+torch.cat(parts) @ out.T
+
+
 def features_reference(strip):
     """[N, INPUTS] input channels; hexstrip.cu documents them."""
     codes, n, device = strip.codes.long(), len(strip), strip.codes.device
@@ -147,8 +208,8 @@ def features_reference(strip):
     return out*strip.mask[:, None]
 
 
-# Fused operations: CUDA, bf16 activations, fp32 parameters. Launches follow PyTorch's current stream, so temporaries
-# may be released as soon as the launch returns.
+# Fused operations: CUDA, bf16 activations, fp32 parameters; those of a forward pass also take fp16 activations. Launches
+# follow PyTorch's current stream, so temporaries may be released as soon as the launch returns.
 
 @functools.lru_cache(None)
 def kernel(name, **constants):
@@ -161,119 +222,106 @@ def fused(x):
     return x.is_cuda and x.dtype == torch.bfloat16
 
 
+def halved(x):
+    return x.is_cuda and x.dtype == torch.float16
+
+
 def _ceil(a, b):
     return -(-a//b)
 
 
-@functools.lru_cache(None)
-def _pack_index(outputs, inputs, device):
-    """Positions in a flat [CO, 7, CI] weight of the entries of its packed form [CO/16, CI/16, 7, 32 lanes, 4, 2]."""
-    o, c, t, lane, r, h = torch.meshgrid(*(torch.arange(n, device=device) for n in (outputs//16, inputs//16, 7, 32, 4, 2)),
-                                         indexing='ij')
-    # The b fragments of mma.m16n8k16 (hexstrip.cu): register r covers output columns (r//2)*8+lane//4 and the input
-    # rows (r%2)*8+2*(lane%4) (low half) and the next one (high half).
-    o = o*16+(r//2)*8+lane//4
-    c = c*16+(r % 2)*8+2*(lane % 4)+h
-    return ((o*7+t)*inputs+c).flatten()
-
-
-def pack(weight):
-    """A [CO, 7, CI] weight as the bf16 fragments `conv` reads."""
-    outputs, _, inputs = weight.shape
-    return weight.reshape(-1)[_pack_index(outputs, inputs, weight.device)].to(torch.bfloat16)
-
-
-def pack_transposed(weight):
-    """The weight of the transposed convolution (its input gradient), packed."""
-    return pack(weight.permute(2, 1, 0).flip(1))
+def pack(weight, transposed=False):
+    """A [CO, 7, CI] weight as `conv` reads it, or the weight of its transposed convolution, the input gradient."""
+    outputs, inputs = (weight.shape[2], weight.shape[0]) if transposed else (weight.shape[0], weight.shape[2])
+    out = torch.empty(weight.numel(), device=weight.device, dtype=torch.float16)
+    kernel('pack', CI=inputs, CO=outputs, TRANSPOSED=int(transposed))((_ceil(weight.numel()//2, 256),), (256,), weight, out)
+    return out
 
 
 def pack_taps(taps):
-    """Line taps [C, 3, 11] as the [3, 11, C] array `line` reads."""
-    return taps.permute(1, 2, 0).contiguous()
+    """Line taps [C, 3, 11] as the fp16 [3, 11, C] array `line` reads."""
+    return torch.empty((3, 11, len(taps)), device=taps.device, dtype=torch.float16).copy_(taps.permute(1, 2, 0))
 
 
-def _outputs_per_block(channels):
-    return next(n for n in (80, 64, 48, 32) if channels % n == 0)
+def peak(x):
+    """The largest magnitude in x [N, C], fp32 [1]: the fp16 kernels scale a gradient by it."""
+    n, c = x.shape
+    out = torch.zeros(1, device=x.device)
+    kernel('peak', C=c)((min(384, _ceil(n*(c//8), 256)),), (256,), x, out, n)
+    return out
 
 
-def _conv(strip, x, packed, outputs, *, scale=None, bias=None, add=None, forward_input=None):
-    """Y [N, outputs]; with forward_input also the per-channel partial sums [parts, 2, outputs] (hexstrip.cu)."""
+def _conv(strip, x, packed, outputs, *, scale=None, bias=None, add=None, forward_input=None, top=None):
+    """Y [N, outputs]; with forward_input (Y, the per-channel partial sums [blocks, 2, outputs], the peak of Y)."""
     n, inputs = x.shape
-    outs, back = _outputs_per_block(outputs), forward_input is not None
-    run = kernel('conv', CI=inputs, CO=outputs, CELLS=128, OUTS=outs, PASS=32, INPUT=int(scale is not None and not back),
-                 OUTPUT=2*back+(add is not None))
-    y = torch.empty((n, outputs), device=x.device, dtype=torch.bfloat16)
-    blocks = _ceil(n, 128)
-    partial = torch.empty((blocks*2, 2, outputs), device=x.device) if back else None
-    run((outputs//outs, blocks), (2*outs*2,), x, strip.mask, scale, bias, packed, add, forward_input, partial, y,
-        n, strip.layout.width)
-    return (y, partial) if back else y
+    back, blocks = forward_input is not None, _ceil(n, 64)
+    run = kernel('conv', CI=inputs, CO=outputs, SPAN=_ceil(64+2*strip.layout.width, 32)*32, HALF=int(halved(x)),
+                 INPUT=int(scale is not None and not back), OUTPUT=2*back+(add is not None), RESIDENT=max(1, 640//outputs))    # five warps per scheduler with 96 registers each
+    y = torch.empty((n, outputs), device=x.device, dtype=x.dtype)
+    partial = torch.empty((blocks, 2, outputs), device=x.device) if back else None
+    record = torch.zeros(1, device=x.device) if back else None
+    run((blocks,), (outputs,), x, strip.mask, scale, bias, top, packed, add, forward_input, partial, y, record, n,
+        strip.layout.width)
+    return (y, partial, record) if back else y
 
 
 def conv(strip, x, packed, outputs, scale=None, bias=None, add=None):
-    """Convolution of x, or of relu(x*scale + bias)*mask, plus `add`."""
+    """Convolution of x, or of relu(x*scale + bias)*mask, plus `add`; scale and bias in fp16 for fp16 activations."""
     return _conv(strip, x, packed, outputs, scale=scale, bias=bias, add=add)
 
 
-def conv_input_grad(strip, grad, packed, x, scale, bias, add=None):
-    """(input gradient plus `add`, scale gradient, bias gradient) of conv(strip, x, _, _, scale, bias) for the output
-    gradient `grad`; `packed` is pack_transposed(weight)."""
-    out, partial = _conv(strip, grad, packed, x.shape[1], scale=scale, bias=bias, add=add, forward_input=x)
+def conv_input_grad(strip, grad, packed, x, scale, bias, add=None, top=None):
+    """(input gradient plus `add`, its peak, scale gradient, bias gradient) of conv(strip, x, _, _, scale, bias) for the
+    output gradient `grad` with peak `top`; `packed` is pack(weight, transposed=True)."""
+    out, partial, record = _conv(strip, grad, packed, x.shape[1], scale=scale, bias=bias, add=add, forward_input=x,
+                                 top=peak(grad) if top is None else top)
     bias_grad, scale_grad = partial.sum(0)
-    return out, scale_grad, bias_grad
+    return out, record, scale_grad, bias_grad
 
 
-def conv_weight_grad(strip, x, grad, scale=None, bias=None):
-    """[CO, 7, CI] weight gradient of conv for the output gradient `grad`, zero on padding."""
+def conv_weight_grad(strip, x, grad, scale=None, bias=None, top=None):
+    """[CO, 7, CI] weight gradient of conv for the output gradient `grad`, zero on padding, with peak `top`."""
     (n, inputs), outputs = x.shape, grad.shape[1]
-    chunk = 32
-    ring = 1 << (chunk+2*strip.layout.width).bit_length()
-    groups = 2 if inputs % 64 == 0 and ring <= 256 else 1    # shared memory
+    chunk, wide = 32, 32 if outputs % 64 else 64
     slab = max(1, _ceil(n, SLABS*chunk))*chunk
     slabs = _ceil(n, slab)
-    run = kernel('wgrad', CI=inputs, CO=outputs, GROUPS=groups, CHUNK=chunk, RING=ring, INPUT=int(scale is not None))
+    run = kernel('wgrad', CI=inputs, CO=outputs, WIDE=wide, CHUNK=chunk, RING=1 << (chunk+2*strip.layout.width).bit_length(),
+                 INPUT=int(scale is not None), RESIDENT=2 if wide == 64 else 3)
     partial = torch.empty((slabs, outputs, 7, inputs), device=x.device)
-    run((inputs//(32*groups), outputs//32, slabs), (7*groups*32,), x, strip.mask, scale, bias, grad, partial, n,
-        strip.layout.width, slab)
+    run((inputs//32, outputs//wide, slabs), (224,), x, strip.mask, scale, bias, grad, peak(grad) if top is None else top,
+        partial, n, strip.layout.width, slab)
     return partial.sum(0)
 
 
-def _line_rows(width):
-    """Rows of a line tile: it and its halo must fit in 48 KB of shared memory."""
-    rows = next((r for r in (16, 8, 4, 2) if (r+2*REACH)*(width+4)*32 <= 48*1024), None)
-    if rows is None:
-        raise ValueError(f'Strips of width {width} are too wide for the fused line kernels')
-    return rows
-
-
-def _line(strip, y, taps, shift=None, reverse=False):
-    n, c = y.shape
-    rows, tile = n//strip.layout.width, _line_rows(strip.layout.width)
-    run = kernel('line', C=c, WIDTH=strip.layout.width, ROWS=tile, BIAS=int(shift is not None), REVERSE=int(reverse))
-    z = torch.empty_like(y)
-    run((c//16, _ceil(rows, tile)), (tile*32,), y, strip.mask, strip.layout.rows, shift, taps, z, rows)
-    return z
+def _line(strip, name, y, **constants):
+    """(the kernel, its grid and block) for a line kernel over y."""
+    layout, c = strip.layout, y.shape[1]
+    if not layout.band:
+        raise ValueError(f'Strips of width {layout.width} are too wide for the fused line kernels')
+    return kernel(name, C=c, WIDTH=layout.width, ROWS=layout.band, **constants), (c//16, len(layout.tiles)), (layout.band*8,)
 
 
 def line(strip, y, taps, shift=None):
     """v + line(v) for v = (y + shift[sample])*mask; taps from pack_taps, shift [samples, C]."""
-    return _line(strip, y, taps, shift)
+    run, *size = _line(strip, 'line', y, BIAS=int(shift is not None), REVERSE=0, HALF=int(halved(y)))
+    z = torch.empty_like(y)
+    run(*size, y, strip.mask, strip.layout.tiles, shift, None, taps, z, None)
+    return z
 
 
-def line_input_grad(strip, grad, taps):
-    """The gradient of line for v, masked; taps from pack_taps, `grad` zero on padding."""
-    return _line(strip, grad, taps, reverse=True)
+def line_input_grad(strip, grad, taps, top=None):
+    """(the gradient of line for v, masked, and its peak); taps from pack_taps, `grad` zero on padding, with peak `top`."""
+    run, *size = _line(strip, 'line', grad, BIAS=0, REVERSE=1)
+    out, record = torch.empty_like(grad), torch.zeros(1, device=grad.device)
+    run(*size, grad, strip.mask, strip.layout.tiles, None, peak(grad) if top is None else top, taps, out, record)
+    return out, record
 
 
-def line_taps_grad(strip, y, grad, shift=None):
-    n, c = y.shape
-    rows, tile = n//strip.layout.width, _line_rows(strip.layout.width)
-    tiles = max(1, _ceil(rows, tile*32))
-    slabs = _ceil(rows, tile*tiles)
-    run = kernel('line_grad', C=c, WIDTH=strip.layout.width, ROWS=tile, BIAS=int(shift is not None))
-    partial = torch.empty((slabs*4, 3, 11, c), device=y.device)
-    run((c//16, slabs), (384,), y, strip.mask, strip.layout.rows, shift, grad, partial, rows, tiles)
+def line_taps_grad(strip, y, grad, shift=None, top=None):
+    """[C, 3, 11] gradient of line for its taps, for the output gradient `grad`, zero on padding, with peak `top`."""
+    run, *size = _line(strip, 'line_grad', y, BIAS=int(shift is not None))
+    partial = torch.empty((len(strip.layout.tiles), 3, 11, y.shape[1]), device=y.device)
+    run(*size, y, strip.mask, strip.layout.tiles, shift, grad, peak(grad) if top is None else top, partial)
     return partial.sum(0).permute(2, 0, 1)
 
 
@@ -281,7 +329,7 @@ def pool(strip, y):
     """(mean and max of relu(y) over the crop [samples, 2C], the number of cells holding each max [samples, C])."""
     c = y.shape[1]
     out, ties = torch.empty((strip.layout.samples, 2*c), device=y.device), torch.empty((strip.layout.samples, c), device=y.device)
-    kernel('pool', C=c, MAX=1)((c//32, strip.layout.samples), (128,), y, strip.mask, strip.layout.first, strip.count, out, ties)
+    kernel('pool', C=c, MAX=1, HALF=int(halved(y)))((c//32, strip.layout.samples), (128,), y, strip.mask, strip.layout.first, strip.count, out, ties)
     return out, ties
 
 
@@ -294,10 +342,11 @@ def sample_sum(strip, x):
 
 
 def add_pool_grad(strip, y, stats, ties, grad, out):
-    """out += the gradient of pool for y, given `grad` [samples, 2C] of its statistics."""
-    n, c = y.shape
-    kernel('pool_grad', C=c)((_ceil(n*(c//8), 256),), (256,), y, strip.mask, strip.layout.rows, strip.count, stats, ties,
-                             grad, out, n, strip.layout.width)
+    """out += the gradient of pool for y, given `grad` [samples, 2C] of its statistics. Returns the peak of the sum."""
+    c, record = y.shape[1], torch.zeros(1, device=y.device)
+    kernel('pool_grad', C=c)((c//32, strip.layout.samples), (256,), y, strip.mask, strip.layout.first, strip.count, stats, ties,
+                             grad, out, record)
+    return record
 
 
 class _Block(torch.autograd.Function):
@@ -320,29 +369,33 @@ class _Block(torch.autograd.Function):
     def backward(ctx, grad):
         strip = ctx.strip
         x, y, z, stats, ties, shift, scale1, bias1, weight1, taps, pool_weight, scale2, bias2, weight2 = ctx.saved_tensors
-        d_weight2 = conv_weight_grad(strip, z, grad, scale2, bias2)
-        d_z, d_scale2, d_bias2 = conv_input_grad(strip, grad, pack_transposed(weight2), z, scale2, bias2)
-        d_taps = line_taps_grad(strip, y, d_z, shift)
-        d_y = line_input_grad(strip, d_z, pack_taps(taps))
+        top = getattr(grad, 'peak', None)    # set below by the next block: autograd passes the same tensor on
+        top = peak(grad) if top is None else top
+        d_weight2 = conv_weight_grad(strip, z, grad, scale2, bias2, top)
+        d_z, top, d_scale2, d_bias2 = conv_input_grad(strip, grad, pack(weight2, True), z, scale2, bias2, top=top)
+        d_taps = line_taps_grad(strip, y, d_z, shift, top)
+        d_y, top = line_input_grad(strip, d_z, pack_taps(taps), top)
         del d_z
         d_pool_weight = d_pool_bias = None
         if pool_weight is not None:
             d_pool_bias = sample_sum(strip, d_y)    # per sample here: the gradient of shift
             d_pool_weight = d_pool_bias.T @ stats
-            add_pool_grad(strip, y, stats, ties, d_pool_bias @ pool_weight, d_y)
+            top = add_pool_grad(strip, y, stats, ties, d_pool_bias @ pool_weight, d_y)
             d_pool_bias = d_pool_bias.sum(0)
-        d_weight1 = conv_weight_grad(strip, x, d_y, scale1, bias1)
-        d_x, d_scale1, d_bias1 = conv_input_grad(strip, d_y, pack_transposed(weight1), x, scale1, bias1, add=grad)
+        d_weight1 = conv_weight_grad(strip, x, d_y, scale1, bias1, top)
+        d_x, d_x_peak, d_scale1, d_bias1 = conv_input_grad(strip, d_y, pack(weight1, True), x, scale1, bias1, add=grad, top=top)
+        d_x.peak = d_x_peak
         return (None, d_x, d_scale1, d_bias1, d_weight1, d_taps, d_pool_weight, d_pool_bias, d_scale2, d_bias2, d_weight2)
 
 
 def pack_block(scale1, bias1, weight1, taps, pool_weight, pool_bias, scale2, bias2, weight2):
     """The parameters of a frozen block as frozen_block takes them."""
+    scale1, bias1, scale2, bias2 = (v.to(torch.float16) for v in (scale1, bias1, scale2, bias2))
     return scale1, bias1, pack(weight1), pack_taps(taps), pool_weight, pool_bias, scale2, bias2, pack(weight2)
 
 
 def frozen_block(strip, x, scale1, bias1, weight1, taps, pool_weight, pool_bias, scale2, bias2, weight2):
-    """The fused block for inference, with pack_block's parameters."""
+    """The fused block for inference on fp16 activations, with pack_block's parameters."""
     c = x.shape[1]
     y = conv(strip, x, weight1, c, scale1, bias1)
     shift = None if pool_weight is None else F.linear(pool(strip, y)[0], pool_weight, pool_bias)
@@ -380,36 +433,105 @@ class _Pool(torch.autograd.Function):
         return None, out
 
 
+def _activate(strip, x, scale, bias, linear=0):
+    """relu(x*scale + bias)*mask, without the relu when `linear`."""
+    n, c = x.shape
+    out = torch.empty_like(x)
+    kernel('activate', C=c, BACK=0, LINEAR=linear, HALF=int(halved(x)))((_ceil(n*(c//8), 256),), (256,), x, strip.mask, scale, bias, None, None, None,
+                                                   out, n)
+    return out
+
+
+def _activate_grad(strip, x, scale, bias, grad, add=None, linear=0):
+    """(input gradient plus `add`, scale gradient, bias gradient) of _activate."""
+    n, c = x.shape
+    blocks = _ceil(n, 2048)
+    out, partial = torch.empty_like(x), torch.empty((blocks*8, 2, c), device=x.device)
+    kernel('activate', C=c, BACK=1, LINEAR=linear)((c//8, blocks), (256,), x, strip.mask, scale, bias, grad, add, partial, out, n)
+    d_bias, d_scale = partial.sum(0)
+    return out, d_scale, d_bias
+
+
 class _Activate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, strip, x, scale, bias):
-        n, c = x.shape
-        out = torch.empty_like(x)
-        kernel('activate', C=c, BACK=0)((_ceil(n*(c//8), 256),), (256,), x, strip.mask, scale, bias, None, None, out, n)
         ctx.strip = strip
         ctx.save_for_backward(x, scale, bias)
-        return out
+        return _activate(strip, x, scale, bias)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
-        x, scale, bias = ctx.saved_tensors
+        return None, *_activate_grad(ctx.strip, *ctx.saved_tensors, grad)
+
+
+@functools.lru_cache(None)
+def _frequencies(device):
+    with torch.inference_mode(False):
+        return 2*np.pi/torch.tensor(WAVES, device=device)
+
+
+def _rotate(strip, x, sign=1.):
+    """rotary(strip, x, sign), in place."""
+    n, c = x.shape
+    kernel('rotate', C=c)((_ceil(n*(c//8), 256),), (256,), x, strip.layout.rows, _frequencies(x.device), n, strip.layout.width, sign)
+    return x
+
+
+def _attend(strip, x, scale, bias, query, key, value):
+    """The attention's intermediate values: h, q, k, v, its output o and each head's log normalisers."""
+    n, c = x.shape
+    h = _activate(strip, x, scale, bias, 1)
+    q, k, v = (F.linear(h, w.to(h.dtype)) for w in (query, key, value))
+    _rotate(strip, q), _rotate(strip, k)
+    o, total = torch.empty_like(x), torch.empty((n, c//HEAD), device=x.device)
+    cells, count = strip.stones
+    kernel('attend', C=c)((c//HEAD, len(strip.layout.squares)), (128,), q, k, v, cells, strip.layout.first, count, strip.layout.squares,
+                          o, total)
+    return h, q, k, v, o, total
+
+
+class _Attention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, strip, x, scale, bias, query, key, value, out):
+        h, q, k, v, o, total = _attend(strip, x, scale, bias, query, key, value)
+        ctx.strip = strip
+        ctx.save_for_backward(x, h, q, k, v, o, total, scale, bias, query, key, value, out)
+        return torch.addmm(x, o, out.to(x.dtype).T)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        strip, layout = ctx.strip, ctx.strip.layout
+        x, h, q, k, v, o, total, scale, bias, query, key, value, out = ctx.saved_tensors
         n, c = x.shape
-        blocks = _ceil(n, 2048)
-        out, partial = torch.empty_like(x), torch.empty((blocks*8, 2, c), device=x.device)
-        kernel('activate', C=c, BACK=1)((c//8, blocks), (256,), x, ctx.strip.mask, scale, bias, grad, partial, out, n)
-        d_bias, d_scale = partial.sum(0)
-        return None, out, d_scale, d_bias
+        cells, count = strip.stones
+        d_out, d_o = grad.T @ o, grad @ out.to(grad.dtype)
+        d_q, d_k, d_v = torch.empty_like(q), torch.zeros_like(k), torch.zeros_like(v)
+        dots, heads = torch.empty_like(total), c//HEAD
+        kernel('attend_q', C=c)((heads, len(layout.squares)), (128,), q, k, v, o, total, d_o, cells, layout.first, count,
+                                layout.squares, d_q, dots)
+        tiles = _runs(count.cpu().numpy(), np.zeros(layout.samples, np.int64), x.device)
+        kernel('attend_kv', C=c)((heads, len(tiles)), (128,), q, k, v, total, d_o, dots, cells, layout.first, tiles, d_k, d_v)
+        _rotate(strip, d_q, -1.), _rotate(strip, d_k, -1.)
+        d_h = sum(d @ w.to(d.dtype) for d, w in ((d_q, query), (d_k, key), (d_v, value)))
+        d_x, d_scale, d_bias = _activate_grad(strip, x, scale, bias, d_h, grad, 1)
+        return (None, d_x, d_scale, d_bias, *((d.T @ h).float() for d in (d_q, d_k, d_v)), d_out.float())
+
+
+def frozen_attention(strip, x, scale, bias, query, key, value, out):
+    """The attention layer for inference on fp16 activations; its own kernels compute in bf16."""
+    return torch.addmm(x, _attend(strip, x.to(torch.bfloat16), scale, bias, query, key, value)[4].to(x.dtype), out.to(x.dtype).T)
 
 
 # Dispatching operations used by hexnet2.
 
 def features(strip, dtype=torch.bfloat16):
-    if not strip.codes.is_cuda or dtype != torch.bfloat16:
+    if not strip.codes.is_cuda or dtype not in (torch.bfloat16, torch.float16):
         return features_reference(strip).to(dtype)
     n = len(strip)
     out = torch.empty((n, INPUTS), device=strip.codes.device, dtype=dtype)
-    kernel('features')((_ceil(n, 128),), (128,), strip.codes, out, n, strip.layout.width)
+    kernel('features', HALF=int(halved(out)))((_ceil(n, 128),), (128,), strip.codes, out, n, strip.layout.width)
     return out
 
 
@@ -423,11 +545,20 @@ def block(strip, x, *parameters):
     return _Block.apply(strip, x, *parameters) if fused(x) else block_reference(strip, x, *parameters)
 
 
+def attention(strip, x, *parameters):
+    """The attention layer; parameters as in attention_reference."""
+    return _Attention.apply(strip, x, *parameters) if fused(x) else attention_reference(strip, x, *parameters)
+
+
 def activate(strip, x, scale, bias):
     """relu(x*scale + bias)*mask."""
+    if halved(x):
+        return _activate(strip, x, scale, bias)
     return _Activate.apply(strip, x, scale, bias) if fused(x) else F.relu(x*scale+bias)*strip.mask[:, None]
 
 
 def pooled(strip, y):
     """[samples, 2C] fp32 mean and max of relu(y) over the crop."""
+    if halved(y):
+        return pool(strip, y)[0]
     return _Pool.apply(strip, y) if fused(y) else pool_reference(strip, y)

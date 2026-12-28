@@ -1,8 +1,8 @@
 """Strip policy/value network: hexnet's pre-activation line ResNet without batch norm, on tight boards, with more heads.
 
 What changes against hexnet.HexNet:
-  * The board is the box of the stones plus TIGHT = 5 cells instead of the box of all legal cells (8). Every six-cell
-    line through a stone fits in it, and it holds about 40% fewer cells. Legal cells outside share one far logit.
+  * The board is the box of the stones plus `margin` cells. With 5, every six-cell line through a stone fits in it, and
+    it holds about 40% fewer cells than hexnet's box of all legal cells (8). Legal cells outside share one far logit.
   * Batch norms are replaced by Affine, a batch norm frozen to given statistics, so training and inference compute the
     same function and the samples of a batch do not interact.
   * hexstrip runs trunk and gradients as fused bf16 kernels over a strip of boards of any height.
@@ -10,9 +10,10 @@ What changes against hexnet.HexNet:
     this stone), four values (the result, then temporal averages of later search values), where stones will stand
     after 6 and 20 placements, and the winning line.
 
-`grow` widens and deepens a HexNet or HexNet2 without changing its outputs: new channels and blocks start with zero
-outgoing weights. The module follows HexNet's evaluator interface (forward, set_kernels, config), so
-hexnet.DenseEvaluator, ActorGraph and hexnet.load_model accept it.
+`convert` turns a HexNet into the HexNet2 with margin 8 that computes the same function, and `grow` widens and deepens a
+HexNet2 without changing its outputs: new channels and blocks start with zero outgoing weights. The module follows
+HexNet's evaluator interface (forward, set_kernels, config), so hexnet.DenseEvaluator, ActorGraph and hexnet.load_model
+accept it.
 """
 from dataclasses import asdict, dataclass
 import math
@@ -30,7 +31,6 @@ VALUES = ('value', 'short', 'middle', 'long')
 MAPS = ('own_6', 'opponent_6', 'own_20', 'opponent_20', 'own_line', 'opponent_line')
 SPATIAL = POLICIES+MAPS
 HALO = 8        # hexcrop's legal radius: planes hold the box of all legal cells
-TIGHT = 5
 
 
 @dataclass(frozen=True)
@@ -38,16 +38,24 @@ class Config:
     channels: int = 160
     blocks: int = 16
     pools: str = '2,5,8,11,14'    # blocks whose first convolution gets a bias from the pooled board
+    attention: str = ''           # blocks followed by a layer in which every cell attends to the stones
     policy_hidden: int = 64
     value_hidden: int = 256
+    margin: int = 5               # cells drawn around the stones; hexnet's boards have 8
 
     def __post_init__(self):
-        if self.channels % 32 or not self.pooled <= set(range(self.blocks)):
-            raise ValueError(f'Channels must be a multiple of 32 and pools must name blocks: {self}')
+        if self.channels % 32 or not self.pooled | self.attended <= set(range(self.blocks)):
+            raise ValueError(f'Channels must be a multiple of 32, pools and attention must name blocks: {self}')
+        if not REACH <= self.margin <= HALO:
+            raise ValueError(f'The margin must lie between {REACH} and {HALO}: {self}')
 
     @property
     def pooled(self):
         return {int(i) for i in self.pools.split(',') if i}
+
+    @property
+    def attended(self):
+        return {int(i) for i in self.attention.split(',') if i}
 
     @property
     def line_length(self):
@@ -91,6 +99,22 @@ class Block(nn.Module):
         return hexstrip.block(strip, x, *self.parameters_in_order())
 
 
+class Attention(nn.Module):
+    """hexstrip.attention and its parameters; the identity until it is trained."""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.norm = Affine(channels)
+        self.query, self.key, self.value = (nn.Parameter(torch.randn(channels, channels)/math.sqrt(channels)) for _ in range(3))
+        self.out = nn.Parameter(torch.zeros(channels, channels))
+
+    def parameters_in_order(self):
+        return (*self.norm(), self.query, self.key, self.value, self.out)
+
+    def forward(self, strip, x):
+        return hexstrip.attention(strip, x, *self.parameters_in_order())
+
+
 class HexNet2(nn.Module):
     """heads(strip) for training, forward(planes) for evaluators."""
     future_target = 'legacy'    # hexnet.model_digest reads it
@@ -100,6 +124,7 @@ class HexNet2(nn.Module):
         self.config = c = config or Config()
         self.stem = nn.Parameter(torch.randn(c.channels, len(TAPS), INPUTS)*math.sqrt(1/len(TAPS)))
         self.blocks = nn.ModuleList(Block(c.channels, i in c.pooled) for i in range(c.blocks))
+        self.attention = nn.ModuleDict({str(i): Attention(c.channels) for i in sorted(c.attended)})
         self.norm = Affine(c.channels)
         self.policy_hidden = nn.Linear(c.channels, c.policy_hidden)
         self.policy_context = nn.Linear(2*c.channels, c.policy_hidden, bias=False)
@@ -109,8 +134,9 @@ class HexNet2(nn.Module):
         self.value = nn.Linear(c.value_hidden, len(VALUES))
         for layer in (self.policy_context, self.spatial, self.far, self.value):
             nn.init.zeros_(layer.weight)
+        self.register_buffer('bits', torch.tensor([1, 2, 4, 8, 0, 64, 16, 32], dtype=torch.uint8), persistent=False)    # of a code, by plane
         self.set_kernels(net_kernels)
-        self._packed = self._layouts = None
+        self._packed, self._layouts, self._captured = None, {}, set()
 
     def set_kernels(self, mode):
         """'fused' runs hexstrip's CUDA kernels on CUDA; 'reference' and every other device run the PyTorch reference."""
@@ -124,25 +150,28 @@ class HexNet2(nn.Module):
         return super().train(mode)
 
     def _apply(self, fn, recurse=True):
-        self._packed = self._layouts = None
+        self._packed, self._layouts, self._captured = None, {}, set()
         return super()._apply(fn, recurse)
 
-    def activation_dtype(self, strip):
-        return torch.bfloat16 if self.net_kernels == 'fused' and strip.codes.is_cuda else self.stem.dtype
-
     def trunk(self, strip):
-        """The last block's output [N, C], junk on padding cells."""
-        dtype = self.activation_dtype(strip)
-        x = hexstrip.features(strip, dtype)
-        if dtype == torch.bfloat16 and not torch.is_grad_enabled() and not self.stem.requires_grad:
+        """The last block's output [N, C], junk on padding cells: fp16 from the kernels of a frozen model, bf16 from those of
+        a trained one."""
+        kernels = self.net_kernels == 'fused' and strip.codes.is_cuda
+        frozen = kernels and not torch.is_grad_enabled() and not self.stem.requires_grad
+        x = hexstrip.features(strip, torch.float16 if frozen else torch.bfloat16 if kernels else self.stem.dtype)
+        if frozen:
             packed = self._pack()
             x = hexstrip.conv(strip, x, packed[0], self.config.channels)
-            for parameters in packed[1:]:
+            for i, parameters in enumerate(packed[1:]):
                 x = hexstrip.frozen_block(strip, x, *parameters)
+                if str(i) in self.attention:
+                    x = hexstrip.frozen_attention(strip, x, *self.attention[str(i)].parameters_in_order())
             return x
         x = hexstrip.stem(strip, x, self.stem)
-        for block in self.blocks:
+        for i, block in enumerate(self.blocks):
             x = block(strip, x)
+            if str(i) in self.attention:
+                x = self.attention[str(i)](strip, x)
         return x
 
     def _pack(self):
@@ -166,48 +195,62 @@ class HexNet2(nn.Module):
 
     def forward(self, planes, mask=None, aux=False):
         """HexNet's evaluator contract for planes [B, 8, H, W] (hexcrop.PLANES): policy [B, H*W] logits, where a legal cell
-        outside the tight board holds its share of the far logit, far [B] and value_logit [B]."""
+        outside the margin holds its share of the far logit, far [B] and value_logit [B]."""
         with torch.autocast(planes.device.type, enabled=False):
             b, _, h, w = planes.shape
-            strip, tight, legal = self.strip(planes)
+            strip, board, legal = self.strip(planes)
             out = self.heads(strip, policy_only=True)
-            far, inner = out['far'][:, 0], (slice(None), *(slice(HALO-TIGHT, n-(HALO-TIGHT)+1) for n in (h, w)))
-            outside = legal.sum((1, 2))-(legal[inner] & tight).sum((1, 2))
+            d, far = HALO-self.config.margin, out['far'][:, 0]
+            board, spatial = board[:, :-1, :-1], out['spatial'].view(board.shape)[:, :-1, :-1]    # without the padding
+            inner = slice(None), slice(d, h-d), slice(d, w-d)
+            outside = legal.sum((1, 2))-(legal[inner] & board).sum((1, 2))
             policy = (far-outside.clamp_min(1).log())[:, None, None].expand(b, h, w).clone()
-            policy[inner] = torch.where(tight, out['spatial'].view(tight.shape), policy[inner])
+            policy[inner] = torch.where(board, spatial, policy[inner])
             return dict(policy=policy.flatten(1), far=far, value_logit=out['value'][:, 0])
 
     def strip(self, planes):
-        """(Strip, tight mask [B, rows, columns], legal [B, H, W]) of evaluator planes. The tight board is the crop shrunk by
-        d = HALO-TIGHT cells on every side; the strip keeps one row and column of the canvas after it as padding."""
+        """(Strip, its board mask [B, rows, columns], legal [B, H, W]) of evaluator planes. The board is the crop shrunk by
+        d = HALO-margin cells on every side, with one row and column after it as padding."""
         b, _, h, w = planes.shape
-        d = HALO-TIGHT
+        d = HALO-self.config.margin
         rows, columns = h-2*d+1, w-2*d+1
-        planes = planes != 0
+        legal = planes[:, 2] != 0
+        planes = F.pad(planes != 0, (0, 1, 0, 1))
         crop = planes[:, 3]
-        tight = crop[:, :rows, :columns] & F.pad(crop[:, 2*d:, 2*d:], (0, 1, 0, 1))
-        bits = torch.tensor([1, 2, 4, 8, 0, 64, 16, 32], device=planes.device, dtype=torch.uint8)    # PLANES as code bits
-        codes = (planes[:, :, d:d+rows, d:d+columns]*bits[:, None, None]).sum(1, dtype=torch.uint8)*tight
-        if self._layouts is None:
-            self._layouts = {}
-        if (b, rows, columns) not in self._layouts:
+        board = crop[:, :rows, :columns] & F.pad(crop[:, 2*d:h, 2*d:w], (0, 1, 0, 1))
+        codes = (planes[:, :, d:d+rows, d:d+columns]*self.bits[:, None, None]).sum(1, dtype=torch.uint8)*board
+        layout = self._layout(b, rows, columns, planes.device)
+        return Strip(layout, codes.flatten(), board.sum((1, 2)).clamp_min(1).float()), board, legal
+
+    def _layout(self, *shape):
+        """The Layout of b boards of rows x columns, cached: the last 64, and for good those a CUDA graph recorded, which
+        reads them at their addresses. The caller runs a shape once before it captures it, so that nothing is made then."""
+        b, rows, columns, device = shape
+        layout = self._layouts.pop(shape, None)
+        if layout is None:
             with torch.inference_mode(False):
-                self._layouts[b, rows, columns] = layout = Layout([rows]*b, columns, planes.device)
-                layout.sample    # computed now: a CUDA graph must not own it
-        return Strip(self._layouts[b, rows, columns], codes.flatten(), tight.sum((1, 2)).clamp_min(1).float()), tight, planes[:, 2]
+                layout = Layout([rows]*b, columns, device)
+                layout.sample, layout.squares    # cached properties
+        self._layouts[shape] = layout
+        if device.type == 'cuda' and torch.cuda.is_current_stream_capturing():
+            self._captured.add(shape)
+        spare = [k for k in self._layouts if k not in self._captured]
+        if len(spare) > 64:
+            del self._layouts[spare[0]]
+        return layout
 
 
 @torch.no_grad()
 def convert(source):
-    """The HexNet2 with the trunk, policy, far and value functions of a pre-activation HexNet. The other heads start from
-    its nearest ones."""
+    """The HexNet2 with margin 8 that computes the policy, far and value logits of a pre-activation HexNet. The other heads
+    start from its nearest ones."""
     from hexnet import FEATURES
     c, state = source.config, {k: v.detach().cpu().float() for k, v in source.state_dict().items()}
     if c.block != 'pre' or c.line_blocks or c.line_length != 2*REACH+1:
         raise ValueError('Only pre-activation networks with a line convolution of length 11 in every block convert')
     taps = tuple(torch.tensor(TAPS).T+1)
     model = HexNet2(Config(c.channels, c.blocks, ','.join(str(i) for i in range(c.blocks) if (i+1) % c.pool_every == 0),
-                           c.head_channels, c.value_hidden))
+                           policy_hidden=c.head_channels, value_hidden=c.value_hidden, margin=HALO))
 
     def norm(target, prefix):
         inverse = (state[prefix+'running_var']+source.norm.eps).rsqrt()
@@ -250,18 +293,20 @@ def convert(source):
 
 
 @torch.no_grad()
-def grow(source, strip, channels, blocks, pools=(), policy_hidden=64, value_hidden=256, seed=0):
-    """A larger HexNet2 with the outputs of `source`. Its blocks spread evenly among the new ones; `pools` names blocks to
-    pool besides source's. New channels and blocks read random features and write nothing yet; their norms take the
-    statistics of `strip`, a batch of ordinary positions."""
+def grow(source, strip, channels, blocks, pools=(), attention=(), policy_hidden=64, value_hidden=256, margin=5, seed=0):
+    """A larger HexNet2 with the outputs of `source` on the same boards; evaluators and learners will draw `margin` cells
+    around the stones. Its blocks spread evenly among the new ones; `pools` and `attention`
+    name blocks to pool and to follow with attention besides source's. New channels, blocks and layers read random features
+    and write nothing yet; their norms take the statistics of `strip`, a batch of ordinary positions."""
     old, c0, c = source.config, source.config.channels, channels
     if c < c0 or blocks < old.blocks or policy_hidden < old.policy_hidden or value_hidden < old.value_hidden:
         raise ValueError('A network can only grow')
     at = [round(i*blocks/old.blocks) for i in range(old.blocks)]
-    pooled = sorted({at[i] for i in old.pooled} | set(pools))
+    pooled, attended = ({at[i] for i in kept} | set(new) for kept, new in ((old.pooled, pools), (old.attended, attention)))
+    names = [','.join(map(str, sorted(v))) for v in (pooled, attended)]
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
-        model = HexNet2(Config(c, blocks, ','.join(map(str, pooled)), policy_hidden, value_hidden))
+        model = HexNet2(Config(c, blocks, *names, policy_hidden, value_hidden, margin))
     both = torch.cat((torch.arange(c0), torch.arange(c0)+c))    # source's channels in pooled [mean, max] vectors
 
     def norm(target, origin):
@@ -282,31 +327,42 @@ def grow(source, strip, channels, blocks, pools=(), policy_hidden=64, value_hidd
         block.conv1[:c0, :, :c0], block.conv2[:c0, :, :c0], block.taps[:c0] = origin.conv1, origin.conv2, origin.taps
         if origin.pool is not None:
             block.pool.weight[:c0, both], block.pool.bias[:c0] = origin.pool.weight, origin.pool.bias
+    for i, origin in source.attention.items():
+        target = model.attention[str(at[int(i)])]
+        norm(target.norm, origin.norm)
+        for name in ('query', 'key', 'value', 'out'):
+            getattr(target, name)[:c0] = 0
+            getattr(target, name)[:c0, :c0] = getattr(origin, name)
     norm(model.norm, source.norm)
     layer(model.policy_hidden, source.policy_hidden), layer(model.value_hidden, source.value_hidden, both)
     model.policy_context.weight[:old.policy_hidden, both] = source.policy_context.weight
     model.spatial.weight[:, :old.policy_hidden], model.spatial.bias[:] = source.spatial.weight, source.spatial.bias
     model.far.weight[:, both], model.far.bias[:] = source.far.weight, source.far.bias
     model.value.weight[:, :old.value_hidden], model.value.bias[:] = source.value.weight, source.value.bias
-    kept = [c0 if i in at else 0 for i in range(blocks)]
-    calibrate(model.to(strip.codes.device), strip, kept, c0)
+    old_attention = {at[int(i)] for i in source.attention}
+    calibrate(model.to(strip.codes.device), strip, [c0 if i in at else 0 for i in range(blocks)],
+              {i: c0 if i in old_attention else 0 for i in attended}, c0)
     return model
 
 
 @torch.no_grad()
-def calibrate(model, strip, kept, final):
-    """Normalise the inputs of every activation over the boards of `strip`, except the first kept[i] channels of block i
-    and the first `final` of the last one."""
+def calibrate(model, strip, kept, attended, final):
+    """Normalise the inputs of every activation over the boards of `strip`, except the first kept[i] channels of block i,
+    attended[i] of the attention after it and `final` of the last norm."""
     inside = strip.mask.bool()
 
     def measure(affine, x, first):
         variance, mean = torch.var_mean(x[inside][:, first:].float(), 0)
         affine.mean[first:], affine.inverse[first:] = mean, (variance+1e-5).rsqrt()
     x = hexstrip.conv_reference(strip, hexstrip.features_reference(strip), model.stem)
-    for block, first in zip(model.blocks, kept):
+    for i, (block, first) in enumerate(zip(model.blocks, kept)):
         measure(block.norm1, x, first)
         measure(block.norm2, hexstrip.block_reference(strip, x, *block.parameters_in_order(), middle=True), first)
         x = hexstrip.block_reference(strip, x, *block.parameters_in_order())
+        if i in attended:
+            layer = model.attention[str(i)]
+            measure(layer.norm, x, attended[i])
+            x = hexstrip.attention_reference(strip, x, *layer.parameters_in_order())
     measure(model.norm, x, final)
 
 
