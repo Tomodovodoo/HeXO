@@ -18,12 +18,49 @@ extern "C" int hxgf_root_value(void*,void*,double*);
 extern "C" int hxgf_install(void*,const uint64_t*,int,const int64_t*,const int64_t*,const double*,const double*,void**,int);
 namespace owner {
 using gumbel::Tree;using gumbel::Key;using gumbel::KeyHash;
-struct Candidate {std::vector<Cell> history;double relevance=0,cost=1;uint64_t seen=0,last=0,completed=0;int depth=0;bool solver=false,active=false,settled=false;};
-struct View {std::unique_ptr<Tree> tree;Key key;std::vector<Cell> history;std::vector<uint64_t> policy_credits;double relevance=1;uint64_t id=0,generation=0,completed=0,issued=0,cancelled=0;int depth=0,passes=0;bool active=false,discovered=false;};
+// A continuation of the focus that may become a view: the first `stones` placements of a line, then `action`. The
+// candidates found together share their line.
+struct Candidate {
+ Key key;double relevance=0,cost=1;uint64_t last=0,completed=0;int depth=0;bool solver=false,active=false,settled=false;
+ int line=-1,stones=0;Cell action;
+};
+// Candidates in a flat list, found by key through an open-addressed index at most half full. The list is scanned for
+// every allocation and rebuilt only to drop entries. References last until the next insertion.
+class Candidates {
+ std::vector<Candidate> entries;std::vector<uint32_t> index;   // an entry's number plus one, 0 for a free slot
+ uint32_t& slot(const Key& key){
+  for(size_t i=KeyHash{}(key);;++i){auto& at=index[i&(index.size()-1)];if(!at || entries[at-1].key==key)return at;}
+ }
+ void rebuild(size_t size){index.assign(size,0);for(size_t i=0;i<entries.size();++i)slot(entries[i].key)=uint32_t(i+1);}
+public:
+ size_t size()const {return entries.size();}
+ auto begin(){return entries.begin();}
+ auto end(){return entries.end();}
+ void clear(){entries.clear();std::fill(index.begin(),index.end(),0);}
+ Candidate* find(const Key& key){if(index.empty())return nullptr;const auto at=slot(key);return at?&entries[at-1]:nullptr;}
+ Candidate& operator[](const Key& key){
+  if(2*(entries.size()+1)>index.size())rebuild(std::max(size_t(1024),2*index.size()));
+  auto& at=slot(key);if(at)return entries[at-1];
+  entries.emplace_back().key=key;at=uint32_t(entries.size());return entries.back();
+ }
+ // Drops the `count` droppable candidates of least relevance per completed search; returns how many there were.
+ size_t drop(size_t count){
+  std::vector<std::pair<double,uint32_t>> victims;
+  for(size_t i=0;i<entries.size();++i)if(auto& c=entries[i];c.depth && !c.active)victims.push_back({c.relevance/std::sqrt(1.+c.completed),uint32_t(i)});
+  count=std::min(count,victims.size());
+  auto lower=[&](const auto& a,const auto& b){const Key &x=entries[a.second].key,&y=entries[b.second].key;return a.first!=b.first?a.first<b.first:x.a!=y.a?x.a<y.a:x.b<y.b;};
+  if(count<victims.size())std::nth_element(victims.begin(),victims.begin()+count,victims.end(),lower);
+  victims.resize(count);std::sort(victims.begin(),victims.end(),[](const auto& a,const auto& b){return a.second<b.second;});
+  size_t kept=0;auto victim=victims.begin();
+  for(size_t i=0;i<entries.size();++i)if(victim!=victims.end() && victim->second==i)++victim;else entries[kept++]=entries[i];
+  entries.resize(kept);rebuild(index.size());return count;
+ }
+};
+struct View {std::unique_ptr<Tree> tree;Key key;std::vector<Cell> history;std::vector<uint64_t> policy_credits;double relevance=1;uint64_t id=0,generation=0,completed=0,issued=0,cancelled=0;int depth=0,passes=0,line=-1;bool active=false,discovered=false;};
 struct Record {uint64_t id,generation,completed,shared,context_a,context_b;int depth,exact;bool raw_known,estimate_known;double value,net,ms;std::vector<Cell> history;};
 struct FeedDeleter {void operator()(void* p)const{if(p)hxgf_free(p);}};
 struct Owner {
- std::unique_ptr<void,FeedDeleter> owned_feed;void* feed;std::shared_ptr<gumbel::GameStore> game;std::vector<View> views;std::unordered_map<Key,Candidate,KeyHash> candidates;
+ std::unique_ptr<void,FeedDeleter> owned_feed;void* feed;std::shared_ptr<gumbel::GameStore> game;std::vector<View> views;Candidates candidates;std::vector<std::vector<Cell>> lines;
  std::deque<Record> records;std::vector<gumbel::RootEdge> last_root;
  std::vector<uint64_t> direct_root_credits;std::vector<int> last_members;
  std::vector<Cell> focus;std::mt19937_64 rng;uint64_t next_id=1,ticks=0,allocations=0,reclaimed=0,completed=0,issued=0,cancelled=0,created=0,retired=0,step_ns=0,discover_ns=0;
@@ -59,7 +96,7 @@ struct Owner {
   auto& t=*v.tree;auto& node=*t.root;double raw=0;
   bool raw_known=hxgf_root_value(feed,v.tree.get(),&raw)!=0;
   // An evicted cache entry does not lose the prediction an expanded root kept.
-  if(!raw_known && node.raw_known){raw=node.raw;raw_known=true;}
+  if(!raw_known && node.prediction){raw=node.prediction->value;raw_known=true;}
   if(!v.depth && raw_known){root_raw=raw;root_raw_known=true;}
   int winner=t.board.winner>=0?t.board.winner:node.exact_winner;
   bool known=winner>=0 || node.expanded || node.n>0;
@@ -81,7 +118,7 @@ struct Owner {
   v.completed+=credits;v.issued+=t.issued;v.cancelled+=t.cancelled;++v.passes;v.active=false;
   if(!v.depth)save_credits(t);
   publish_policy(v);
-  auto& c=candidates[v.key];c.active=false;c.history=v.history;c.depth=v.depth;c.relevance=std::max(c.relevance,v.relevance);c.completed+=credits;c.last=allocations;c.seen=allocations;
+  auto& c=candidates[v.key];c.active=false;c.depth=v.depth;c.relevance=std::max(c.relevance,v.relevance);c.completed+=credits;c.last=allocations;
   record(v,credits);
   if(v.depth==0 && t.completed){last_root=t.root_edges;last_members=t.round.members;}
   discover(v);
@@ -89,78 +126,74 @@ struct Owner {
  void discover(View& v){
   auto begin=std::chrono::steady_clock::now();auto& t=*v.tree;auto& node=*t.root;
   if(!node.expanded || node.exact_winner>=0 || v.depth>=max_depth)return;
-  if(candidates.size()>=14336){
-   std::vector<std::pair<double,Key>> victims;for(auto& [key,c]:candidates)if(c.depth && !c.active)victims.push_back({c.relevance/std::sqrt(1.+c.completed),key});
-   auto lower=[](const auto& a,const auto& b){if(a.first!=b.first)return a.first<b.first;if(a.second.a!=b.second.a)return a.second.a<b.second.a;return a.second.b<b.second.b;};
-   size_t drop=std::min(size_t(2048),victims.size());auto end=victims.begin()+drop;
-   // Only the lowest-ranked victims need ordering; retain the same removal order.
-   if(drop<victims.size())std::nth_element(victims.begin(),end,victims.end(),lower);
-   std::sort(victims.begin(),end,lower);
-   for(size_t i=0;i<drop;++i){candidates.erase(victims[i].second);++reclaimed;}
-  }
-  t.current(node);auto q=t.transformed(node);double maximum=-1e300,total=0;int legal=0;
-  for(size_t i=0;i<q.size();++i){q[i]=node.edges[i].read().eligible?q[i]+node.edges[i].logit:-std::numeric_limits<double>::infinity();if(node.edges[i].read().eligible){maximum=std::max(maximum,q[i]);++legal;}}
-  for(double x:q)total+=fastmath::exp(x-maximum);
+  if(candidates.size()>=14336)reclaimed+=candidates.drop(2048);
+  t.current(node);auto& share=t.transformed(node);double maximum=-1e300,total=0;int legal=0;
+  for(int i=0;i<node.size();++i){if(!node.state(i).eligible){share[i]=-std::numeric_limits<double>::infinity();continue;}share[i]+=node.logit(i);maximum=std::max(maximum,share[i]);++legal;}
+  for(double& x:share){x=fastmath::exp(x-maximum);total+=x;}
   if(!legal || !total)return;
-  for(size_t i=0;i<node.edges.size();++i){auto& edge=node.edges[i];if(!edge.read().eligible || (edge.read().child && edge.read().child->exact_winner>=0))continue;
-   Key key=gumbel::child_keys(node.position,v.history,edge.action).second;
+  if(v.line<0){v.line=int(lines.size());lines.push_back(v.history);}
+  const gumbel::Continuations next(node.position,v.history);
+  for(int i=0;i<node.size();++i){const auto& edge=node.state(i);if(!edge.eligible || (edge.child && edge.child->exact_winner>=0))continue;
+   const Cell action=node.action(i);const Key key=next(action).second;
    if(key==views[0].key)continue;
-   if(!candidates.contains(key) && candidates.size()>=16384)continue;
-   auto [it,inserted]=candidates.try_emplace(key);auto& c=it->second;
-   if(inserted || c.history.empty()){c.history=v.history;c.history.push_back(edge.action);}
-   c.depth=v.depth+1;c.seen=allocations;
-   double share=(1-exploration)*fastmath::exp(q[i]-maximum)/total+exploration/legal;
-   double relevance=v.relevance*share*.85;
+   auto* found=candidates.find(key);
+   if(!found){
+    if(candidates.size()>=16384)continue;
+    found=&candidates[key];found->line=v.line;found->stones=int(v.history.size());found->action=action;
+   }
+   auto& c=*found;c.depth=v.depth+1;
+   const double relevance=v.relevance*((1-exploration)*share[i]/total+exploration/legal)*.85;
    // Evidence under another incoming path may improve relevance; no legal move is deleted by this ranking.
    c.relevance=std::max(c.relevance,relevance);
-   if(edge.read().child && edge.read().child->n)c.cost=std::max(1.,double(edge.read().child->edges.size())/256.);
+   if(edge.child && edge.child->n)c.cost=std::max(1.,double(edge.child->size())/256.);
   }
   v.discovered=true;discover_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();
  }
- bool live(const Key& key)const {auto c=candidates.find(key);return c!=candidates.end() && c->second.active;}
+ std::vector<Cell> history(const Candidate& c)const {
+  const auto& line=lines[c.line];std::vector<Cell> out;out.reserve(c.stones+1);
+  out.assign(line.begin(),line.begin()+c.stones);out.push_back(c.action);return out;
+ }
  // Solver paths enter the same bounded queue as internally discovered views.
  // Every intermediate position remains searchable; a quiet endpoint is not a proof.
  size_t solver_path(const std::vector<Cell>& history,size_t begin,double relevance){
   if(stopped || expired() || begin>=history.size())return 0;
-  size_t added=0;std::vector<Cell> prefix(history.begin(),history.begin()+begin);
+  size_t added=0;int line=-1;std::vector<Cell> prefix(history.begin(),history.begin()+begin);
   auto position=gumbel::keys(prefix).first;
   for(size_t i=begin;i<history.size();++i){
-   auto keys=gumbel::child_keys(position,prefix,history[i]);position=keys.first;
+   const auto [key_here,key]=gumbel::Continuations(position,prefix)(history[i]);position=key_here;
    prefix.push_back(history[i]);if(prefix.size()<=focus.size())continue;
    // Automatic neural discovery keeps max_depth. A visited CPU line can end
    // deeper; cap this separate, explicit handoff at 128 placements from focus.
    int depth=int(prefix.size()-focus.size());if(depth>128)break;
-   Key key=keys.second;
-   if(game->outcomes.contains(keys.first))break;
-   if(key==views[0].key || live(key))continue;
-   if(auto found=candidates.find(key);found!=candidates.end()){
-    found->second.solver=true;found->second.relevance=std::max(found->second.relevance,relevance/(1.+.05*double(i-begin)));continue;
-   }
+   if(game->outcomes.contains(position))break;
+   if(key==views[0].key)continue;
+   const double value=relevance/(1.+.05*double(i-begin));
+   if(auto* c=candidates.find(key)){if(!c->active){c->solver=true;c->relevance=std::max(c->relevance,value);}continue;}
    if(candidates.size()>=16384)break;
    auto found=game->nodes.find(key);if(found!=game->nodes.end())if(auto node=found->second.lock())if(node->exact_winner>=0)break;
-   Candidate c;c.history=prefix;c.depth=depth;c.solver=true;c.relevance=relevance/(1.+.05*double(i-begin));c.seen=allocations;
-   candidates.emplace(key,std::move(c));++added;
+   if(line<0){line=int(lines.size());lines.push_back(history);}
+   auto& c=candidates[key];c.depth=depth;c.solver=true;c.relevance=value;c.line=line;c.stones=int(i);c.action=history[i];++added;
   }
   return added;
  }
- Candidate* choose(Key& selected){
+ Candidate* choose(){
   const bool explore=allocations%5==4;
   bool refresh=false;
   for(;;){
    Candidate* best=nullptr;double score=-1;
-   for(auto& [key,c]:candidates){if(c.depth==0 || (c.depth>max_depth && !c.solver) || c.active || c.settled)continue;
+   for(auto& c:candidates){if(c.depth==0 || (c.depth>max_depth && !c.solver) || c.active || c.settled)continue;
     // A newly exact leader triggers one complete refresh, not one rescan for
     // each proven candidate. Ordinary allocations need no per-candidate lookup.
-    if(refresh)if(auto n=game->nodes.find(key);n!=game->nodes.end())if(auto node=n->second.lock())if(node->exact_winner>=0){c.settled=true;continue;}
+    if(refresh)if(auto n=game->nodes.find(c.key);n!=game->nodes.end())if(auto node=n->second.lock())if(node->exact_winner>=0){c.settled=true;continue;}
     double age=double(allocations-c.last+1);double x=explore?age/std::sqrt(1.+c.completed):c.relevance*(1.+std::min(16.,age/16.))/std::sqrt(c.cost*(1.+double(c.completed)/quantum));
-    // Stable key breaks ties; pointer/map iteration is not the schedule's ordering.
-    if(x>score || (x==score && (key.a<selected.a || (key.a==selected.a && key.b<selected.b)))){score=x;best=&c;selected=key;}
+    // The key breaks ties, so the schedule does not depend on the list's order.
+    if(x>score || (x==score && (c.key.a<best->key.a || (c.key.a==best->key.a && c.key.b<best->key.b)))){score=x;best=&c;}
    }
    if(!best || refresh)return best;
    // Only admission needs graph evidence. An exact verdict cannot become
    // unknown in this owner's fixed game; estimates and failed proofs do not
    // settle a candidate. Keep every unresolved candidate available.
-   if(auto n=game->nodes.find(selected);n!=game->nodes.end())if(auto node=n->second.lock())if(node->exact_winner>=0){best->settled=true;refresh=true;continue;}
+   if(auto n=game->nodes.find(best->key);n!=game->nodes.end())if(auto node=n->second.lock())if(node->exact_winner>=0){best->settled=true;refresh=true;continue;}
    return best;
   }
  }
@@ -168,13 +201,22 @@ struct Owner {
   if(stopped || expired())return -1;size_t slot=1;
   while(slot<views.size() && views[slot].active)++slot;
   if(slot==views.size() && views.size()>=size_t(max_views))return -1;
-  Key key{};auto* c=choose(key);if(!c)return -1;
+  auto* c=choose();if(!c)return -1;
   if(work_limit && completed+reserved()>=work_limit)return -1;
-  auto history=c->history;double relevance=c->relevance;int depth=c->depth;c->last=allocations;
-  if(slot<views.size()){hxgf_detach(feed,views[slot].tree.get());views[slot].tree->cancel();++retired;}
-  View v;v.tree=std::make_unique<Tree>(rng(),game);v.tree->shared=v.tree->graph=true;
-  v.tree->scheduler_owned=true;v.tree->tactics=views[0].tree->tactics;v.tree->range_floor=views[0].tree->range_floor;v.tree->root_noise=views[0].tree->root_noise;v.tree->root_concentration=views[0].tree->root_concentration;v.tree->root_temperature=views[0].tree->root_temperature;v.tree->round_barrier=views[0].tree->round_barrier;v.tree->round_overlap=views[0].tree->round_overlap;
-  v.tree->root_at(history);v.history=std::move(history);v.key=key;v.depth=depth;v.relevance=relevance;v.id=next_id++;++created;
+  auto history=this->history(*c);const Key key=c->key;const double relevance=c->relevance;const int depth=c->depth;c->last=allocations;
+  std::unique_ptr<Tree> added;const auto seed=rng();
+  if(slot<views.size()){
+   // The finished view's tree moves on: its board shares most stones with the new position.
+   auto& tree=*views[slot].tree;hxgf_detach(feed,&tree);tree.cancel();++retired;
+   tree.root_sessions.clear();tree.rng.seed(seed);
+  }else added=std::make_unique<Tree>(seed,game);
+  auto& tree=added?*added:*views[slot].tree;const auto& root=*views[0].tree;
+  tree.shared=tree.graph=tree.scheduler_owned=true;tree.tactics=root.tactics;tree.range_floor=root.range_floor;
+  tree.root_noise=root.root_noise;tree.root_concentration=root.root_concentration;tree.root_temperature=root.root_temperature;
+  tree.round_barrier=root.round_barrier;tree.round_overlap=root.round_overlap;
+  tree.root_at(history);
+  View v;v.tree=added?std::move(added):std::move(views[slot].tree);
+  v.history=std::move(history);v.key=key;v.depth=depth;v.relevance=relevance;v.id=next_id++;++created;
   if(slot==views.size())views.push_back(std::move(v));else views[slot]=std::move(v);
   return start(views[slot])?int(slot):-1;
  }
@@ -226,7 +268,7 @@ struct Owner {
     publish_policy(v);record(v,t.completed);
    }
    hxgf_detach(feed,v.tree.get());v.tree->cancel();if(active){cancelled+=v.tree->cancelled;v.cancelled+=v.tree->cancelled;}v.active=false;
-   if(auto c=candidates.find(v.key);c!=candidates.end())c->second.active=false;
+   if(auto* c=candidates.find(v.key))c->active=false;
   }
   views[0].tree->trim_archive(false,false);
  }
@@ -239,19 +281,20 @@ struct Owner {
   // Deeper same-position values may refresh the choice, but an incomplete new
   // comparison does not replace the last completed root sampling credits.
   const auto& epochs=last_root.empty()?t.root_edges:last_root;int maximum=0,seen=0;
-  for(size_t i=0;i<n.edges.size() && i<epochs.size();++i){seen=std::max(seen,epochs[i].epoch);if(n.edges[i].read().eligible)maximum=std::max(maximum,epochs[i].epoch);}
+  for(int i=0;i<n.size() && size_t(i)<epochs.size();++i){seen=std::max(seen,epochs[i].epoch);if(n.state(i).eligible)maximum=std::max(maximum,epochs[i].epoch);}
   const auto& members=last_root.empty()?t.round.members:last_members;
-  bool round_survivor=t.round_barrier && std::any_of(members.begin(),members.end(),[&](int i){return i>=0 && n.edges[i].read().eligible;});
+  bool round_survivor=t.round_barrier && std::any_of(members.begin(),members.end(),[&](int i){return i>=0 && n.state(i).eligible;});
   double best=-1e300;int selected=-1;
-  for(size_t i=0;i<n.edges.size();++i){auto& e=n.edges[i];if(!e.read().eligible)continue;
-   bool finalist=round_survivor?std::find(members.begin(),members.end(),int(i))!=members.end():i<epochs.size() && epochs[i].epoch==maximum;
-    if(n.exact_winner<0 && seen && !finalist)continue;
-   double score=e.logit+q[i]+t.bonus(e);if(seen && i<epochs.size())score+=epochs[i].gumbel;
-   if(score>best){best=score;selected=int(i);}
-  }if(selected<0)return 0;action[0]=n.edges[selected].action.q;action[1]=n.edges[selected].action.r;return 1;
+  for(int i=0;i<n.size();++i){if(!n.state(i).eligible)continue;const bool sampled=size_t(i)<epochs.size();
+   bool finalist=round_survivor?std::find(members.begin(),members.end(),i)!=members.end():sampled && epochs[i].epoch==maximum;
+   if(n.exact_winner<0 && seen && !finalist)continue;
+   double score=n.logit(i)+q[i]+t.bonus(n.action(i));if(seen && sampled)score+=epochs[i].gumbel;
+   if(score>best){best=score;selected=i;}
+  }
+  if(selected<0)return 0;const Cell chosen=n.action(selected);action[0]=chosen.q;action[1]=chosen.r;return 1;
  }
  uint64_t direct_credit(size_t i)const{return (i<direct_root_credits.size()?direct_root_credits[i]:0)+(views[0].active && i<views[0].tree->root_edges.size()?views[0].tree->root_edges[i].credits:0);}
- uint64_t direct_max()const{uint64_t maximum=0;const auto& edges=views[0].tree->root->edges;for(size_t i=0;i<edges.size();++i)if(edges[i].read().eligible)maximum=std::max(maximum,direct_credit(i));return maximum;}
+ uint64_t direct_max()const{uint64_t maximum=0;const auto& root=*views[0].tree->root;for(int i=0;i<root.size();++i)if(root.state(i).eligible)maximum=std::max(maximum,direct_credit(size_t(i)));return maximum;}
  std::vector<double> policy(){auto& t=*views[0].tree;t.proof_root();if(!t.root->expanded)return {};t.current(*t.root);return t.policy(*t.root,double(direct_max()));}
 };
 }
@@ -274,8 +317,9 @@ extern "C" HX_API void hxgo_stats(void* p,uint64_t* out){auto& o=*static_cast<ow
 extern "C" HX_API int hxgo_records(void* p,uint64_t* metadata,double* values){auto& o=*static_cast<owner::Owner*>(p);if(metadata && values)for(size_t i=0;i<o.records.size();++i){auto& r=o.records[i];std::array<uint64_t,10> row{r.id,r.generation,r.completed,r.shared,r.context_a,r.context_b,uint64_t(r.depth),uint64_t(r.exact+1),uint64_t(r.raw_known),uint64_t(r.estimate_known)};std::copy(row.begin(),row.end(),metadata+10*i);values[3*i]=r.value;values[3*i+1]=r.net;values[3*i+2]=r.ms;}return int(o.records.size());}
 // Diagnostic only: preserve shared Q while exposing which count drives its temperature.
 extern "C" HX_API int hxgo_policy_audit(void* p,double* out){auto& o=*static_cast<owner::Owner*>(p);auto& t=*o.views[0].tree;auto& node=*t.root;if(!node.expanded)return 0;t.current(node);int maximum=0;auto raw=t.completed_q(node,maximum);
- if(out)for(size_t i=0;i<node.edges.size();++i){auto& e=node.edges[i];uint64_t direct=i<o.direct_root_credits.size()?o.direct_root_credits[i]:0;if(o.views[0].active && i<t.root_edges.size())direct+=t.root_edges[i].credits;
-  std::array<double,9> row{double(e.action.q),double(e.action.r),e.logit,raw[i],double(e.read().visits),double(i<t.root_edges.size()?t.root_edges[i].credits:0),double(i<o.last_root.size()?o.last_root[i].credits:0),e.read().eligible?1.:0.,double(direct)};std::copy(row.begin(),row.end(),out+9*i);}return int(node.edges.size());}
+ if(out)for(size_t i=0;i<size_t(node.size());++i){const auto& e=node.state(int(i));const Cell action=node.action(int(i));
+  std::array<double,9> row{double(action.q),double(action.r),node.logit(int(i)),raw[i],double(e.visits),double(i<t.root_edges.size()?t.root_edges[i].credits:0),double(i<o.last_root.size()?o.last_root[i].credits:0),e.eligible?1.:0.,double(o.direct_credit(i))};std::copy(row.begin(),row.end(),out+9*i);}
+ return node.size();}
 
 // One writer per game and one neural queue across independent games of one model.
 namespace owner {
@@ -370,8 +414,8 @@ struct Pool {
   // Keep this Tree address alive for outstanding solver DTOs. Packed neural rows
   // already own their encoding snapshot; cancelled subscribers never install late.
   root.tree->root_at(history);root.history=history;root.key=gumbel::keys(history).second;
-  root.completed=root.issued=root.cancelled=0;root.passes=0;root.active=root.discovered=false;root.policy_credits.clear();
-  o.focus=std::move(history);o.candidates.clear();o.last_root.clear();o.last_members.clear();o.direct_root_credits.clear();
+  root.completed=root.issued=root.cancelled=0;root.passes=0;root.line=-1;root.active=root.discovered=false;root.policy_credits.clear();
+  o.focus=std::move(history);o.candidates.clear();o.lines.clear();o.last_root.clear();o.last_members.clear();o.direct_root_credits.clear();
   o.root_raw_known=false;o.root_raw=0;
   o.completed=o.issued=o.cancelled=o.ticks=o.allocations=o.reclaimed=o.retired=o.step_ns=o.discover_ns=0;o.created=1;o.view_cursor=0;
   o.work_limit=work;o.time_limit_ms=ms;o.started=std::chrono::steady_clock::now();o.stopped=o.deadline=false;
@@ -393,9 +437,12 @@ struct Pool {
   size_t capacity=0;for(auto& o:games)capacity+=o->views.size();std::vector<void*> failures(capacity);
   int num=hxgf_install(feed,ids,count,offsets,actions,logits,values,failures.data(),int(capacity));
   if(num<0)throw std::runtime_error(gumbel::error);
-  // An unencodable leaf stops its game. Other games and shared subscribers continue.
-  for(int j=0;j<num;++j)for(size_t i=0;i<games.size();++i)for(auto& v:games[i]->views)if(v.tree.get()==failures[j]){failed[i]=true;games[i]->stop();}
-  return 1;
+  failures.resize(num);fail(failures);return 1;
+ }
+ void install(const std::vector<uint64_t>& ids,const std::vector<feeding::PredictionPtr>& predictions){fail(feeding::install(feed,ids,predictions));}
+ // An unencodable leaf stops its game. Other games and shared subscribers continue.
+ void fail(const std::vector<void*>& trees){
+  for(auto* tree:trees)for(size_t i=0;i<games.size();++i)for(auto& v:games[i]->views)if(v.tree.get()==tree){failed[i]=true;games[i]->stop();}
  }
 };
 Pool& caller(void* p){auto& pool=*static_cast<Pool*>(p);if(pool.inference_owner)throw std::runtime_error("Pool belongs to its native inference producer");return pool;}
@@ -421,18 +468,15 @@ extern "C" HX_API void* hxgm_owner(void* p,int i){auto& pool=*static_cast<owner:
 extern "C" HX_API int hxgm_proof_mode(void* p,int i,int enabled){try{auto& pool=owner::caller(p);if(pool.steps || pool.proof_owner || i<0 || i>=int(pool.games.size()) || (enabled!=0 && enabled!=1))throw std::runtime_error("Set proof mode before pool work and proof binding");pool.games[i]->proof_enabled=enabled!=0;return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 extern "C" HX_API int hxgo_proof_enabled(void* p){return static_cast<owner::Owner*>(p)->proof_enabled;}
 extern "C" HX_API int hxgo_policy(void* p,double* out){auto weights=static_cast<owner::Owner*>(p)->policy();if(out)std::copy(weights.begin(),weights.end(),out);return int(weights.size());}
-extern "C" HX_API int hxgo_root_credits(void* p,uint64_t* out){auto& o=*static_cast<owner::Owner*>(p);o.views[0].tree->proof_root();size_t count=o.views[0].tree->root->edges.size();if(out)for(size_t i=0;i<count;++i)out[i]=o.direct_credit(i);return int(count);}
+extern "C" HX_API int hxgo_root_credits(void* p,uint64_t* out){auto& o=*static_cast<owner::Owner*>(p);o.views[0].tree->proof_root();const auto count=size_t(o.views[0].tree->root->size());if(out)for(size_t i=0;i<count;++i)out[i]=o.direct_credit(i);return int(count);}
 extern "C" HX_API const char* hxgm_model(void* p){return static_cast<owner::Pool*>(p)->model.c_str();}
 extern "C" HX_API int hxgm_install(void* p,const uint64_t* ids,int count,const int64_t* offsets,const int64_t* actions,const double* logits,const double* values){try{return owner::caller(p).install(ids,count,offsets,actions,logits,values);}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+extern "C" HX_API int hxgm_install_rows(void* p,const uint64_t* ids,int count,const void* batch){try{
+ if(!ids || !batch || count<1)throw std::runtime_error("Invalid pool result rows");
+ owner::caller(p).install({ids,ids+count},packing::predictions(batch));return 1;
+}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 extern "C" HX_API void hxgm_stats(void* p,uint64_t* out){auto& pool=*static_cast<owner::Pool*>(p);uint64_t active=0,failed=0;for(size_t i=0;i<pool.games.size();++i){active+=!pool.games[i]->stopped;failed+=pool.failed[i];}std::array<uint64_t,5> stats{pool.steps,uint64_t(pool.games.size()),active,failed,pool.retargets};std::copy(stats.begin(),stats.end(),out);}
 extern "C" HX_API int hxgm_history(void* p,int i,int64_t* out){auto& pool=*static_cast<owner::Pool*>(p);if(i<0 || i>=int(pool.games.size()))return -1;auto& h=pool.games[i]->focus;if(out)for(size_t j=0;j<h.size();++j){out[2*j]=h[j].q;out[2*j+1]=h[j].r;}return int(h.size());}
-// Feed pruning runs between graph phases, before encoded snapshots are taken.
-extern "C" HX_API int hxg_retire(void* p,int id){try{
- auto& tree=*static_cast<gumbel::Tree*>(p);auto found=tree.requests.find(id);
- if(found==tree.requests.end())throw std::runtime_error("Unknown queued neural request");
- tree.proof_root();if(!tree.proof_closed(found->second))return 0;
- tree.requests.erase(found);return 1;
-}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
 extern "C" HX_API int hxgm_record_history(void* p,int game,int record,int64_t* out){auto& pool=*static_cast<owner::Pool*>(p);if(game<0 || game>=int(pool.games.size()) || record<0 || record>=int(pool.games[game]->records.size()))return -1;auto& h=pool.games[game]->records[record].history;if(out)for(size_t j=0;j<h.size();++j){out[2*j]=h[j].q;out[2*j+1]=h[j].r;}return int(h.size());}
 
 extern "C" HX_API int hxgo_history(void* p,int64_t* out){auto& h=static_cast<owner::Owner*>(p)->focus;if(out)for(size_t i=0;i<h.size();++i){out[2*i]=h[i].q;out[2*i+1]=h[i].r;}return int(h.size());}

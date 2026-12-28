@@ -20,6 +20,7 @@ for name, result, args in (
     ('cancel_game', C.c_int, [ptr, C.c_int]),
     ('retarget', C.c_int, [ptr, C.c_int, ptr, C.c_int, C.c_uint64, C.c_double]),
     ('stats', None, [ptr, ptr]), ('install', C.c_int, [ptr, ptr, C.c_int, ptr, ptr, ptr, ptr]),
+    ('install_rows', C.c_int, [ptr, ptr, C.c_int, ptr]),
 ):
     bind('hxgm_'+name, result, *args)
 for name, result, args in (
@@ -42,6 +43,7 @@ for name, result, args in (
     ('reclaim_stats', None, [ptr, ptr]), ('owner_reclaim_stats', None, [ptr, ptr]),
     ('cancel', None, [ptr]), ('take', C.c_int, [ptr, C.c_int, C.c_double, ptr, ptr, ptr]),
     ('complete', C.c_int, [ptr, C.c_uint64, ptr, ptr, ptr, ptr]),
+    ('complete_rows', C.c_int, [ptr, C.c_uint64, ptr]),
     ('abort', C.c_int, [ptr, C.c_uint64]), ('done', C.c_int, [ptr]),
     ('join', C.c_int, [ptr]), ('free', C.c_int, [ptr]), ('stats', None, [ptr, ptr]),
     ('continuous', C.c_int, [ptr]), ('event', C.c_char_p, [ptr]),
@@ -301,8 +303,12 @@ class _Feed(NativeFeed):
     def ptr(self):
         return native.hxgm_feed(self.pool.ptr)
 
-    def _install(self, ids, *outputs):
-        checked(native.hxgm_install(self.pool.ptr, ids.ctypes.data, len(ids), *outputs))
+    def _install(self, ids, *arrays):
+        checked(native.hxgm_install(self.pool.ptr, ids.ctypes.data, len(ids), *arrays))
+        return ()
+
+    def _install_rows(self, ids, batch):
+        checked(native.hxgm_install_rows(self.pool.ptr, ids.ctypes.data, len(ids), batch))
         return ()
 
     def close(self):
@@ -822,7 +828,7 @@ class InferenceService:
     def complete(self, token, rows):
         if self.leases.get(token) is not rows:
             raise ValueError('Unknown inference service snapshot')
-        checked(native.hxb_complete(self.ptr, token, *rows.outputs()))
+        checked(native.hxb_complete_rows(self.ptr, token, rows.ptr))
         del self.leases[token]
         rows.close()
 

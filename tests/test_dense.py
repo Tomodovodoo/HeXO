@@ -69,6 +69,32 @@ def legal(history):
         game.close()
 
 
+def packed_rows(test, histories):
+    """A native_dense.PackedRows of the network inputs of `histories`, one row each, which `test` closes."""
+    from native_dense import PackedRows
+    from neural_search import GameGraph, native, checked
+    trees = [GameGraph(None, 'packed', h, tactics=False) for h in histories]
+    try:
+        for tree in trees:
+            checked(native.hxg_begin(tree.ptr, 1, 1))
+        rows = PackedRows([t.ptr for t in trees], [native.hxg_next(t.ptr) for t in trees], 0)
+    finally:
+        for tree in trees:
+            tree.close()
+    test.addCleanup(rows.close)
+    return rows
+
+
+def packed_outputs(rows):
+    """The (logits, values) of every row of a decoded PackedRows, in legal order."""
+    import ctypes as C
+    offsets, _, logits, values = rows.outputs()
+    offsets = np.ctypeslib.as_array(C.cast(offsets, C.POINTER(C.c_int64)), shape=(rows.count+1,))
+    logits, values = (np.ctypeslib.as_array(C.cast(p, C.POINTER(C.c_double)), shape=(int(offsets[-1]),)).copy()
+                      for p in (logits, values))
+    return [(logits[a:b], values[a:b]) for a, b in zip(offsets[:-1], offsets[1:])]
+
+
 def random_game(rng, plies, local=True):
     """Random legal placements; `local` prefers cells within distance 2 of the last stone (compact games)."""
     game, history = Game(), []
@@ -255,8 +281,45 @@ class HexcropTests(unittest.TestCase):
             sample=samples[i];cells=sample.cells
             expected=np.where(cells<0,123-np.log(max(1,sample.far)),
                               cells//sample.size*canvases[row]+cells%sample.size)
-            np.testing.assert_array_equal(logits[offsets[row]:offsets[row+1]],expected)
+            np.testing.assert_allclose(logits[offsets[row]:offsets[row+1]],expected,rtol=1e-7)
             np.testing.assert_allclose(values[offsets[row]:offsets[row+1]],np.tanh(.2),atol=1e-8)
+
+    def test_crops_hold_the_planes_and_decode_without_a_canvas(self):
+        import ctypes as C
+        from native_dense import PackingCosts
+        from neural_search import native, checked, bind, ptr
+        bind('hxgp_crop', ptr, ptr, C.c_int, ptr)
+        bind('hxgp_crop_decode', C.c_int, ptr, C.c_int, ptr, C.c_float, C.c_float)
+        # An empty board, a compact and a long position, and one with legal moves outside its crop.
+        histories = [[], [(0, 0), (1, 0)], line_history(9, 4), line_history(31)]
+        samples = [hexcrop.encode(h) for h in histories]
+        self.assertGreater(samples[-1].far, 0)
+        rows, expected = packed_rows(self, histories), []
+        for row, sample in enumerate(samples):
+            shape = np.empty(3, np.int32)
+            pointer = native.hxgp_crop(rows.ptr, row, shape.ctypes.data)
+            height, width, remaining = map(int, shape)
+            crop = np.ctypeslib.as_array(C.cast(pointer, C.POINTER(C.c_uint8)), shape=(height, width))
+            ys, xs = (np.flatnonzero(sample.planes[3].any(axis)) for axis in (1, 0))
+            self.assertEqual((height, width, remaining), (len(ys), len(xs), sample.remaining))
+            for plane, bit in ((0, 1), (1, 2), (2, 4), (6, 8), (7, 16)):
+                np.testing.assert_array_equal((crop & bit) > 0, sample.planes[plane][np.ix_(ys, xs)] > 0)
+            y, x = np.divmod(sample.cells, sample.size)
+            expected.append(np.where(sample.cells < 0, 5-np.log(max(1, sample.far)), (y-ys[0])*width+x-xs[0]))
+        # Reading crops leaves the canvases open: an engine that declines a batch hands it on unchanged.
+        costs = PackingCosts()
+        self.addCleanup(costs._free)
+        groups = rows.groups
+        rows.plan(costs, [], 128)
+        self.assertEqual(rows.groups, groups)
+        for row, logits in enumerate(expected):
+            policy = np.arange(256*256, dtype=np.float32)
+            checked(native.hxgp_crop_decode(rows.ptr, row, policy.ctypes.data, 5., .4))
+            with self.assertRaisesRegex(ValueError, 'Duplicate'):
+                checked(native.hxgp_crop_decode(rows.ptr, row, policy.ctypes.data, 5., .4))
+        for (logits, values), wanted in zip(packed_outputs(rows), expected):
+            np.testing.assert_allclose(logits, wanted, rtol=1e-6)
+            np.testing.assert_allclose(values, np.tanh(.2), atol=1e-7)
 
     def test_native_cost_planner_retains_rows_and_minimizes_capture_cost(self):
         import ctypes as C
@@ -5923,8 +5986,7 @@ class EngineTests(unittest.TestCase):
                 self.assertTrue(all(game.stats()['completed']==16 and game.stats()['pending']==0 for game in pool.games))
                 self.assertTrue(all(int(game.evidence()['lifetime_credits'].sum())==16 for game in pool.games))
 
-    def test_inference_service_rejected_manual_prediction_can_be_fenced_and_abandoned(self):
-        import ctypes
+    def test_inference_service_rejected_batch_can_be_fenced_and_abandoned(self):
         from hybrid_scheduler import InferenceService
         from tests.test_neural_search import HybridScheduler
         evaluator = dense_selfplay.Evaluator(hexnet.HexNet(TINY),'cpu',model_version='scheduler',max_batch=128)
@@ -5933,17 +5995,13 @@ class EngineTests(unittest.TestCase):
         self.addCleanup(service.close)
         service.start()
         token, model, rows = ready(service)
-        for index, (side, count) in enumerate(rows.groups):
-            predictions = np.zeros((count,side*side+2),np.float32)
-            rows.decode(index,0,predictions)
-        ctypes.c_double.from_address(rows.outputs()[2]).value = float('nan')
-        with self.assertRaisesRegex(ValueError,'Invalid inference prediction'):
+        with self.assertRaisesRegex(ValueError,'Incomplete packed batch'):
             service.complete(token,rows)
         self.assertIsNotNone(rows.ptr)
         self.assertEqual(service.stats()['inflight_batches'],1)
         with self.assertRaisesRegex(ValueError,'abandon_fenced'):
             service.close()
-        # No GPU was launched; the manually decoded batch is already fenced.
+        # No GPU was launched, so the batch is already fenced.
         service.abandon_fenced(token)
         service.close()
         self.assertIsNone(rows.ptr)

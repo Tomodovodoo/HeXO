@@ -67,7 +67,7 @@ if hasattr(native, 'hxg_view'):
     bind('hxg_view_counters', None, ptr, ptr)
     bind('hxg_root_credits', C.c_int, ptr, ptr)
 HOLD = -3  # hxg_next: the search waits at its armed hold
-GRAPH_LIMIT = 4096  # expanded nodes a GameGraph keeps between searches, about 56 KB each at 640 legal moves
+GRAPH_LIMIT = 4096  # expanded nodes a GameGraph keeps between searches, about 7 KB each at 640 legal moves
 PV_DROP = .05       # completed-Q fall (value units, -1 to 1) of the chosen stone that sends a checked search back
 
 def checked(ok):
@@ -76,7 +76,7 @@ def checked(ok):
 
 
 def edge_bytes():
-    """Bytes the edge memory of every native game in this process holds (legal-action buffers and edge states)."""
+    """Bytes the graphs of every native game in this process hold: legal moves, their evaluations and action states."""
     return int(native.hxg_edge_bytes())
 
 class EvaluationCache:
@@ -442,11 +442,11 @@ class GameGraph(NeuralSearch):
         return dict(zip(('nodes', 'expanded', 'evicted', 'limit', 'summaries', 'outcomes'), map(int, out)))
 
     def memory(self):
-        """{nodes, edges: the stored nodes' legal actions, bytes, peak_bytes: what the game's edge memory holds now
-        and at most so far} (native hxg_memory). Call between searches."""
-        out = np.zeros(4, np.int64)
+        """{nodes, edges: the stored nodes' legal actions, bytes: what the graph holds for them} (native hxg_memory).
+        Call between searches."""
+        out = np.zeros(3, np.int64)
         native.hxg_memory(self.ptr, out.ctypes.data)
-        return dict(zip(('nodes', 'edges', 'bytes', 'peak_bytes'), map(int, out)))
+        return dict(zip(('nodes', 'edges', 'bytes'), map(int, out)))
 
     def archive(self):
         """Dormant evidence payload, estimated index bytes and reuse counts; excludes pool overhead/RSS."""
