@@ -19,6 +19,7 @@ py-modules = [
   "bot_api",
   "bubble",
   "dashboard",
+  "dense_audit",
   "dense_bootstrap",
   "dense_check",
   "dense_config",
