@@ -8,6 +8,7 @@ import dataclasses
 import gc
 from dataclasses import asdict, replace
 import hashlib
+import io
 import json
 import math
 import multiprocessing
@@ -32,6 +33,7 @@ from torch.nn import functional as F
 from hexo import Game, library
 import hexcrop
 import hexnet
+import dense_audit
 import dense_config
 import dense_data
 import dense_bootstrap
@@ -191,6 +193,46 @@ class HexcropTests(unittest.TestCase):
             height, width = sample.shape
             np.testing.assert_array_equal(planes[row, :, :height, :width], sample.planes)
             np.testing.assert_array_equal(logits[offsets[row]:offsets[row+1]], sample.cells//width*100+sample.cells%width)
+
+    def test_repeated_canvas_groups_keep_separate_staging_until_decode(self):
+        import ctypes as C
+        import native_dense
+        from neural_search import GameGraph, native, checked
+        histories = [[(0, 0)], line_history(3, 4), [(0, 0), (0, 4), (0, 8)],
+                     [(0, 0), (0, -4), (0, -8)], [(0, 0), (8, 0), (0, 8)]]
+        trees, requests = [], []
+        for history in histories:
+            tree = GameGraph(None, 'rectangles', history, tactics=False)
+            self.addCleanup(tree.close)
+            trees.append(tree.ptr)
+            checked(native.hxg_begin(tree.ptr, 1, 1))
+            requests.append(native.hxg_next(tree.ptr))
+        rows = native_dense.PackedRows(trees, requests, rectangular=True)
+        self.addCleanup(rows.close)
+        costs = native_dense.PackingCosts()
+        self.addCleanup(costs._free)
+        observed = np.array([[576, 1], [768, 1], [1024, 1], [2048, 2]], np.float64)
+        costs.learn(np.c_[observed, (observed[:, 0]+2048*observed[:, 1])*.000001])
+        # Launching four rows and one row costs less than padding five to eight.
+        rows.plan(costs, [((24, 32), 32), (32, 32)], 128, 48*48*48)
+        self.assertEqual(rows.groups, [(32, 4), (32, 1)])
+
+        def copy_predictions(x, target):
+            target.copy_(x[:, :2].sum((1, 2, 3))[:, None]*.25)
+
+        evaluator = SimpleNamespace(free=[], cuda=False, device='cpu', graph=None, max_batch=128,
+                                    memory_format=torch.contiguous_format, copy_predictions=copy_predictions)
+        with unittest.mock.patch.object(rows, 'pack', wraps=rows.pack) as pack:
+            outputs = native_dense.submit(evaluator, rows).collect().outputs()
+        offsets = np.ctypeslib.as_array(C.cast(outputs[0], C.POINTER(C.c_int64)), shape=(len(histories)+1,))
+        logits = np.ctypeslib.as_array(C.cast(outputs[2], C.POINTER(C.c_double)), shape=(int(offsets[-1]),))
+        values = np.ctypeslib.as_array(C.cast(outputs[3], C.POINTER(C.c_double)), shape=(int(offsets[-1]),))
+        for history, lo, hi in zip(histories, offsets, offsets[1:]):
+            np.testing.assert_array_equal(logits[lo:hi], len(history)*.25)
+            np.testing.assert_allclose(values[lo:hi], np.tanh(len(history)*.125))
+        # Asynchronous uploads can still be reading either group's input.
+        first, second = [call.args[1] for call in pack.call_args_list]
+        self.assertFalse(np.shares_memory(first, second))
 
     def test_move_geometry_preserves_distant_legal_replies_as_measurements(self):
         sample = hexcrop.encode([[0, 0]], rectangular=True)
@@ -2294,6 +2336,75 @@ class DenseDataTests(unittest.TestCase):
                 self.assertEqual(t['exact'], 0.)
                 self.assertEqual(t['value'], dense_data.episode_value_targets(e, .9, False, .9)[0][ply])
                 self.assertEqual(t['value'] == won, ply == len(moves)-1)
+
+    def audited_run(self, run):
+        """One shard whose saved predictions are a small network's own, except the values of rows 3 and 9 of its first
+        game and the recorded search prior of row 2 of its second."""
+        torch.manual_seed(3)
+        net = hexnet.HexNet(TINY).eval()
+        folder = run/'checkpoints'/'main'/'000100'
+        folder.mkdir(parents=True)
+        hexnet.save_model(folder/'ema.pt', net)
+        sha, evaluator = dense_audit.digest(folder/'ema.pt'), hexnet.DenseEvaluator(net, device='cpu')
+        moves, episodes, rows = winning_game(), [], []
+        for g, line in enumerate((moves, moves[:8])):
+            e, own = episode_rows(line, 0 if g == 0 else -1, [.01*(t+1) for t in range(len(line))], np.random.default_rng(g))
+            answers = evaluator.evaluate([line[:t] for t in range(len(line))])
+            values = [float(a['q'][0]) for a in answers]
+            for r, a in zip(own, answers):
+                r.update(game=g, surprise=dense_selfplay.policy_surprise(r['policy'].astype(np.float64), a['logits']))
+            if g == 0:
+                for t in (3, 9):
+                    values[t] += -.5 if values[t] > 0 else .5
+            else:
+                own[2]['surprise'] += .5
+            episodes.append(dict(e, actor=sha, network_values=values)); rows += own
+        dense_data.write_shard(run/'shards'/'000001', dict(actor_sha256=sha), episodes, rows)
+        return run/'shards'/'000001'
+
+    def test_audit_finds_exactly_the_predictions_of_other_positions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp); path = self.audited_run(run)
+            before = {f.name: f.read_bytes() for f in path.iterdir()}
+            cache, models = dense_data.index_dir(run), dense_audit.Models(run, 'cpu', 4)
+            self.assertEqual(dense_audit.audit(path, cache, models), dict(checked=20, unknown_actor=0, rows=[3, 9, 14]))
+            self.assertEqual(dense_audit.audit(path, cache, models, pick=lambda n: np.arange(4)),
+                             dict(checked=4, unknown_actor=0, rows=[3]))
+            models.paths.clear()
+            self.assertEqual(dense_audit.audit(path, cache, models), dict(checked=0, unknown_actor=20, rows=[]))
+            command = ['dense_audit', '--run', tmp, '--shards', '5', '--device', 'cpu']
+            with contextlib.redirect_stdout(io.StringIO()):
+                with unittest.mock.patch.object(sys, 'argv', command):
+                    dense_audit.main()
+                self.assertFalse((run/'quarantine').exists())
+                with unittest.mock.patch.object(sys, 'argv', command+['--write']):
+                    dense_audit.main()
+            self.assertEqual({f.name: f.read_bytes() for f in path.iterdir()}, before)
+            self.assertEqual(dense_data.quarantined(run, '000001', dense_data.manifest(path)['files']).tolist(), [3, 9, 14])
+
+    def test_quarantined_rows_leave_training_and_the_targets_of_their_neighbours(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp); path = self.audited_run(run)
+            plain = dense_data.ReplayWindow(run, capacity_rows=1000)
+            target = dense_data.quarantine_path(run, '000001'); target.parent.mkdir()
+            found = dict(rows=[3, 9, 14], files=dense_data.manifest(path)['files'])
+            target.write_text(json.dumps(found), encoding='utf-8')
+            window = dense_data.ReplayWindow(run, capacity_rows=1000)
+            self.assertEqual([i for _, i in window.index], [i for _, i in plain.index if i not in (3, 9, 14)])
+            self.assertEqual(window.total_rows, plain.total_rows)
+            for i in range(20):
+                ours, theirs = window.ref('000001', i), plain.ref('000001', i)
+                hidden = {3, 9} if i < 12 else {2}
+                self.assertEqual(ours.episode, dict(theirs.episode, root_values=[
+                    None if t in hidden else v for t, v in enumerate(theirs.episode['root_values'])]))
+                following = window.following(ours)
+                self.assertEqual(following and following.index, None if i in (2, 8, 11, 13, 19) else i+1)
+            drawn = {ref.index for seed in range(50) for ref in window.sample(np.random.default_rng(seed), 16)}
+            self.assertFalse(drawn & {3, 9, 14})
+            dense_data.examples(window, [window.ref('000001', i) for _, i in window.index], np.random.default_rng(0), outcome_lam=.9)
+            target.write_text(json.dumps(dict(found, files={})), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'does not match its shard'):
+                dense_data.ReplayWindow(run, capacity_rows=1000)
 
     def test_shards_without_proofs_load(self):
         """Rows without `proven` and a manifest without the proof counts: no exact label, outcome weight kept."""
