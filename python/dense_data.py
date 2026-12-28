@@ -642,6 +642,22 @@ def index_dir(run_dir):
     return Path(run_dir)/'cache'/'shards'
 
 
+def quarantine_path(run_dir, name):
+    return Path(run_dir)/'quarantine'/f'{name}.json'
+
+
+def quarantined(run_dir, name, files):
+    """Ascending rows of shard `name` whose saved prediction belongs to another position (dense_audit), none without a
+    quarantine file; raises when that file was written for other shard contents than `files`."""
+    try:
+        found = json.loads(quarantine_path(run_dir, name).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return np.zeros(0, np.int64)
+    if found['files'] != files:
+        raise ValueError(f'Quarantine file does not match its shard: {name}')
+    return np.array(found['rows'], np.int64)
+
+
 def label_keys(game, ply, labels):
     """Bool mask of the rows (arrays `game`, `ply`) whose (game, ply) is a key of `labels`."""
     if not labels:
@@ -830,6 +846,9 @@ class ReplayWindow:
     per-row search audit dictionaries from this window; targets do not use them. Raw shards and index caches retain
     them, and windows include them by default for diagnostics.
 
+    Quarantine: rows dense_audit listed in <run>/quarantine when their shard was loaded are in neither index, their
+    root values are null and they are no row's `following`. Pacing and window sizes still count them.
+
     Policies: on first use a shard's policy vector is written uncompressed as raw float32 to
     `policy_dir`/<shard>.f32 (default <run>/cache/policies; written under a temporary name and hard-linked into
     place, never over an existing file, so a present file is complete), and each row's slice is read from it, so
@@ -853,7 +872,7 @@ class ReplayWindow:
         self.policy_dir = self.run_dir/'cache'/'policies' if policy_dir is None else Path(policy_dir)
         self.shards = {}; self.values = OrderedDict()
         self.admitted = self.indexed = None
-        self.unlabelled = set(); self.deblunders = {}
+        self.unlabelled = set(); self.deblunders = {}; self.quarantine = {}
         self.regret_mtime = None; self.regret_entries = {}; self.exact_regret = {}
         self.refresh()
         self.refresh_regret()
@@ -895,6 +914,10 @@ class ReplayWindow:
             self.unlabelled.add(name)
         shard = Shard(**{k: x[k] for k in Shard._fields if k != 'held'}, held=held_out(x['holdout'], self.validation_fraction))
         label(shard, labels)
+        bad = self.quarantine[name] = quarantined(self.run_dir, name, self.manifests[name]['files'])
+        if len(bad):
+            shard.roots[shard.start[shard.game[bad]]+shard.ply[bad]] = np.nan
+            shard.following[np.isin(shard.following, bad)] = -1
         self.exact_regret[name] = exact_errors(name, shard.proven, x['network'], x['has_network'])
         return shard
 
@@ -923,6 +946,7 @@ class ReplayWindow:
         for name in set(self.shards) - {n for n, _ in admitted}:
             del self.shards[name]; self.unlabelled.discard(name)
             del self.deblunders[name]
+            del self.quarantine[name]
             del self.exact_regret[name]
             for key in [k for k in self.values if k[0] == name]:
                 del self.values[key]
@@ -952,7 +976,7 @@ class ReplayWindow:
             s = self.shards[name]; full = np.diff(s.offsets) > 0; positions = np.flatnonzero(full)
             start = self.starts[name] = 0 if take >= len(positions) else int(positions[-take]) if take else len(s.game)
             i = np.arange(start, len(s.game), dtype=np.int32)
-            i = i[trained_rows(s.side, s.game[i], s.ply[i])]
+            i = i[trained_rows(s.side, s.game[i], s.ply[i]) & ~np.isin(i, self.quarantine[name])]
             self.proven_rows += int(np.count_nonzero(s.proven[i]))
             held = s.held[s.game[i]]
             train = i[~held]; candidates += len(train)
