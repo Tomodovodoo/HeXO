@@ -67,6 +67,10 @@ extern "C" HX_API int hxg_encode_many_rect(void* const* trees,const int* ids,int
 
 namespace packing {
 struct Group { int side,width;std::vector<int> rows; };
+// A row's board as hexnet2 draws it, in cells of its crop: the box of the stones plus a margin, empty without stones.
+struct Board { int row,left,top,width,height; };
+// Boards stacked into `height` rows of `width` cells, each followed by a padding row and padded to the width.
+struct Strip { int width,height;std::vector<Board> boards; };
 // Recent warmed GPU service observations fit milliseconds per executed cell
 // and per launch. The bounded window adapts to the model/device/load without
 // making a first-use graph capture look like ordinary inference cost.
@@ -97,7 +101,7 @@ struct Batch {
  std::vector<int64_t> info,offsets,cells,actions;
  std::vector<uint8_t> planes,decoded;
  std::vector<double> logits,values;
- std::vector<Group> groups;bool sealed=false,mixed=false;
+ std::vector<Group> groups;std::vector<Strip> strips;bool sealed=false,mixed=false;
  void retain(){owners.fetch_add(1,std::memory_order_relaxed);}
  void release(){if(owners.fetch_sub(1,std::memory_order_acq_rel)==1)delete this;}
  ~Batch(){for(auto* storage:retained)storage->release();}
@@ -302,6 +306,86 @@ struct Batch {
   }
   for(int i=0;i<count;++i)decode_row(g,g.rows[start+i],policy+int64_t(i)*area,far[i],value[i]);
  }
+ // The crop is the box of all legal cells, a rectangle of ones in plane 3; the board lies `inset` cells inside it.
+ Board board(int id,int inset){
+  auto* row=info.data()+13*int64_t(id);const int height=int(row[0]),width=int(row[12]),left=int(row[7]),top=int(row[8]);
+  const uint8_t* crop=row_planes(id)+3*int64_t(height)*width;int right=left,bottom=top;
+  while(right<width && crop[int64_t(top)*width+right])++right;
+  while(bottom<height && crop[int64_t(bottom)*width+left])++bottom;
+  const int w=right-left-2*inset,h=bottom-top-2*inset;
+  return w>0 && h>0?Board{id,left+inset,top+inset,w,h}:Board{id,0,0,0,0};
+ }
+ // Cut the undecoded rows into strips of at most `capacity` cells whose widths are multiples of `step`, so that their cells
+ // plus `launch` for every strip, the cells a forward's fixed cost is worth, are fewest.
+ int cut(int inset,int step,int64_t capacity,int64_t launch){
+  if(sealed)throw std::runtime_error("Packed layout already submitted");
+  if(inset<0 || step<1 || launch<0)throw std::runtime_error("Invalid strip layout");
+  std::map<int,std::vector<Board>> by_width;
+  for(int i=0;i<int(decoded.size());++i)if(!decoded[i]){Board b=board(i,inset);by_width[(b.width+step)/step*step].push_back(b);}
+  std::vector<int> widths;std::vector<int64_t> rows{0};    // rows[i]: of the first i widths
+  for(auto& [width,boards]:by_width){int64_t n=0;for(auto& b:boards){n+=b.height+1;if((b.height+1)*int64_t(width)>capacity)throw std::runtime_error("Board larger than a strip");}
+   widths.push_back(width);rows.push_back(rows.back()+n);}
+  const int n=int(widths.size());std::vector<int64_t> best(n+1,std::numeric_limits<int64_t>::max());std::vector<int> before(n+1);best[0]=0;
+  for(int end=1;end<=n;++end)for(int start=0;start<end;++start){
+   const int64_t cells=(rows[end]-rows[start])*widths[end-1],cost=best[start]+cells+launch*((cells+capacity-1)/capacity);
+   if(cost<best[end]){best[end]=cost;before[end]=start;}
+  }
+  strips.clear();
+  for(int end=n;end;end=before[end]){
+   const int width=widths[end-1];const int64_t cells=(rows[end]-rows[before[end]])*width,parts=(cells+capacity-1)/capacity,share=cells/parts;
+   strips.push_back({width,0,{}});
+   for(int i=before[end];i<end;++i)for(auto& b:by_width[widths[i]]){
+    auto* s=&strips.back();    // equal parts, unless their last boards do not fit
+    if(s->height && (int64_t(s->height+b.height+1)*width>capacity || int64_t(s->height)*width>=share)){strips.push_back({width,0,{}});s=&strips.back();}
+    s->boards.push_back(b);s->height+=b.height+1;
+   }
+  }
+  return int(strips.size());
+ }
+ Strip& strip(int index){if(index<0 || index>=int(strips.size()))throw std::runtime_error("Invalid strip");return strips[index];}
+ // The arrays of hexstrip.Layout and Strip: cell codes and masks, every board's first cell and number of cells, every
+ // row's board, and the runs of at most `band` rows, padding rows left out. Returns the number of runs.
+ int draw(int index,int band,uint8_t* codes,uint8_t* mask,int32_t* first,float* count,int32_t* owner,int32_t* tiles){
+  auto& s=strip(index);if(band<1 || !codes || !mask || !first || !count || !owner || !tiles)throw std::runtime_error("Missing strip buffers");
+  sealed=true;const int W=s.width;int at=0,runs=0;
+  std::memset(codes,0,size_t(s.height)*W);std::memset(mask,0,size_t(s.height)*W);
+  for(int k=0;k<int(s.boards.size());++k){
+   auto& b=s.boards[k];auto* row=info.data()+13*int64_t(b.row);const int64_t width=row[12],area=row[0]*width;
+   const uint8_t* planes=row_planes(b.row);const uint8_t base=uint8_t(8|(row[3]==2?64:0));
+   for(int y=0;y<b.height;++y){
+    const uint8_t* p=planes+(b.top+y)*width+b.left;uint8_t* c=codes+size_t(at+y)*W;
+    for(int x=0;x<b.width;++x)c[x]=uint8_t(base|p[x]|p[area+x]<<1|p[2*area+x]<<2|p[6*area+x]<<4|p[7*area+x]<<5);
+    std::memset(mask+size_t(at+y)*W,1,size_t(b.width));
+   }
+   first[k]=at*W;count[k]=float(std::max(1,b.width*b.height));
+   for(int y=0;y<=b.height;++y)owner[at+y]=k;
+   for(int y=0;y<b.height;y+=band,++runs){int32_t* t=tiles+4*int64_t(runs);t[0]=at+y;t[1]=k;t[2]=at;t[3]=at+b.height+1;}
+   at+=b.height+1;
+  }
+  first[s.boards.size()]=at*W;
+  if(!runs){std::memset(tiles,0,4*sizeof(int32_t));++runs;}    // an empty run keeps the grids positive
+  return runs;
+ }
+ // Legal cells outside their board share its far logit equally.
+ void read(int index,const float* policy,const float* far,const float* value){
+  auto& s=strip(index);if(!policy || !far || !value)throw std::runtime_error("Missing strip predictions");
+  int64_t at=0;std::vector<int64_t> outside;
+  for(int k=0;k<int(s.boards.size());++k){
+   auto& b=s.boards[k];if(decoded[b.row])throw std::runtime_error("Duplicate packed row completion");
+   const uint32_t width=uint32_t(info[13*int64_t(b.row)+12]);const auto* legal=row_cells(b.row);const int64_t from=offsets[b.row],to=offsets[b.row+1];
+   const double q=std::tanh(double(value[k])/2);bool finite=std::isfinite(q);outside.clear();
+   for(int64_t j=from;j<to;++j){
+    const int64_t cell=legal[j-from];const uint32_t c=uint32_t(std::max<int64_t>(cell,0)),y=c/width,x=c-y*width;
+    if(cell>=0 && x-uint32_t(b.left)<uint32_t(b.width) && y-uint32_t(b.top)<uint32_t(b.height)){
+     logits[j]=double(policy[at+int64_t(y-b.top)*s.width+(x-b.left)]);finite&=std::isfinite(logits[j]);
+    }else outside.push_back(j);
+    values[j]=q;
+   }
+   if(!outside.empty()){const double rest=double(far[k])-std::log(double(outside.size()));finite&=std::isfinite(rest);for(int64_t j:outside)logits[j]=rest;}
+   if(!finite)throw std::runtime_error("Nonfinite dense model predictions");
+   decoded[b.row]=1;at+=int64_t(b.height+1)*s.width;
+  }
+ }
  void outputs(void** out){if(!out || std::find(decoded.begin(),decoded.end(),0)!=decoded.end())throw std::runtime_error("Incomplete packed batch");
   out[0]=offsets.data();out[1]=actions.data();out[2]=logits.data();out[3]=values.data();
  }
@@ -343,6 +427,26 @@ HX_API int hxgp_pack(void* p,int index,uint8_t* out,int64_t capacity){try{static
 HX_API int hxgp_features(void* p,int index,int start,int count,float* out,int64_t capacity){try{static_cast<packing::Batch*>(p)->features(index,start,count,out,capacity);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxgp_decode_split(void* p,int index,int start,int count,const float* policy,const float* far,const float* value){try{static_cast<packing::Batch*>(p)->decode_split(index,start,count,policy,far,value);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxgp_decode(void* p,int index,int start,int count,const float* out,int64_t capacity){try{static_cast<packing::Batch*>(p)->decode(index,start,count,out,capacity);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+// Strips of the batch: hxgp_strips plans them and writes {width, rows, boards} of at most `size`; draw fills one's arrays and
+// returns its number of tiles; read takes one's predictions. As above, planning and drawing end with the first submission.
+HX_API int hxgp_strips(void* p,int inset,int step,int64_t capacity,int64_t launch,int32_t* out,int size){try{
+ auto& b=*static_cast<packing::Batch*>(p);const int n=b.cut(inset,step,capacity,launch);
+ if(n>size || (n && !out))throw std::runtime_error("Too many strips");
+ for(int i=0;i<n;++i){auto& s=b.strips[i];out[3*i]=s.width;out[3*i+1]=s.height;out[3*i+2]=int(s.boards.size());}
+ return n;
+}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
+HX_API int hxgp_strip_draw(void* p,int index,int band,uint8_t* codes,uint8_t* mask,int32_t* first,float* count,int32_t* owner,int32_t* tiles){try{return static_cast<packing::Batch*>(p)->draw(index,band,codes,mask,first,count,owner,tiles);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
+HX_API int hxgp_strip_read(void* p,int index,const float* policy,const float* far,const float* value){try{static_cast<packing::Batch*>(p)->read(index,policy,far,value);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+// Launch a sequence of CUDA kernels on a stream: `launch` is the driver's cuLaunchKernel, whose context is current. One of a
+// step's two grid sides is fixed, the other is sizes[measure]/unit rounded up. Returns the driver's error code.
+struct Step { void* function;void** parameters;int32_t fixed,axis,measure,unit,block,reserved; };
+HX_API int hxgp_launch(void* launch,void* stream,const Step* steps,int count,const int32_t* sizes){
+ auto run=reinterpret_cast<int(*)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)>(launch);
+ for(int i=0;i<count;++i){auto& s=steps[i];const unsigned n=unsigned((sizes[s.measure]+s.unit-1)/s.unit);
+  const int code=run(s.function,s.axis?unsigned(s.fixed):n,s.axis?n:unsigned(s.fixed),1,unsigned(s.block),1,1,0,stream,s.parameters,nullptr);
+  if(code)return code;}
+ return 0;
+}
 // Borrowed output buffers remain valid until hxgp_free. No tree is accessed by decoding.
 HX_API int hxgp_outputs(void* p,void** out){try{static_cast<packing::Batch*>(p)->outputs(out);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 }

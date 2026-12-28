@@ -49,6 +49,7 @@ def native():
     lib = C.CDLL(str(library.with_name(library.name.replace('hexo', 'hexo_replay'))))
     lib.hxr_sparse.restype = C.c_int64
     lib.hxr_sparse.argtypes = [C.c_void_p]*4+[C.c_int, C.c_void_p, C.c_void_p, C.c_float, C.c_int, C.c_int64]+[C.c_void_p]*3
+    lib.hxr_tighten.restype, lib.hxr_tighten.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p]
     lib.hxr_measure.restype, lib.hxr_measure.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_void_p]
     lib.hxr_render.restype, lib.hxr_render.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int]+[C.c_void_p]*9
     if lib.hxr_request_bytes() != REQUEST.itemsize or lib.hxr_target_bytes() != TARGET.itemsize:
@@ -296,13 +297,23 @@ class Store:
             np.maximum(out[1:], extent[:-1], out=out[1:], casting='same_kind')
         return out
 
+    def _requests(self, ply, symmetry):
+        requests = np.empty(len(ply), REQUEST)
+        requests['ply'], requests['game'], requests['symmetry'] = ply, self.games(ply), symmetry
+        return requests
+
+    def tighten(self, ply, symmetry):
+        """For the position before every ply one of the symmetries evaluators may draw it with, those that make the longer side
+        of its box shortest: usually four of the twelve. Numbers 0-11 in `symmetry` choose which."""
+        requests = self._requests(ply, symmetry)
+        native().hxr_tighten(C.addressof(self.pointers), requests.ctypes.data, len(ply), self.symmetries.ctypes.data)
+        return requests['symmetry']
+
     def render(self, ply, symmetry, *, margin=5, max_cells=120000, min_cells=12000, step=4, horizons=HORIZONS):
         """The positions before placements `ply` as Boards of equal width each: the padding column included, a multiple of
         `step`. A width with fewer than `min_cells` cells joins the next one, and more than `max_cells` split."""
         lib, n = native(), len(ply)
-        requests = np.empty(n, REQUEST)
-        requests['ply'], requests['game'], requests['symmetry'] = ply, self.games(ply), symmetry
-        sizes = np.empty(n, SIZE)
+        requests, sizes = self._requests(ply, symmetry), np.empty(n, SIZE)
         store, table = C.addressof(self.pointers), self.symmetries.ctypes.data
         lib.hxr_measure(store, requests.ctypes.data, n, table, margin, sizes.ctypes.data)
         stride = -(-(sizes['width']+1)//step)*step

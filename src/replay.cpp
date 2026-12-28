@@ -192,6 +192,24 @@ API void hxr_measure(const Store *s, const Request *requests, int n, const int32
     }
 }
 
+// Turns every request's symmetry s into the s-th, counted around, of those that draw its position on a box whose longer
+// side is shortest. The evaluator (encode in gumbel.cpp) always takes one of these.
+API void hxr_tighten(const Store *s, Request *requests, int n, const int32_t *symmetries) {
+    for (int i = 0; i < n; ++i) {
+        Request r = requests[i];
+        int side[12], best = 1 << 30, count = 0;
+        for (r.symmetry = 0; r.symmetry < 12; ++r.symmetry) {
+            const Position b(*s, r, symmetries, 0);
+            const int longer = side[r.symmetry] = std::max(b.width, b.height);
+            if (longer < best) best = longer, count = 0;
+            count += longer == best;
+        }
+        int left = requests[i].symmetry%count, k = 0;
+        while (side[k] != best || left--) ++k;
+        requests[i].symmetry = k;
+    }
+}
+
 // Renders request i into codes and when from cell first[i] on, (height+1) rows of stride[i] cells; everything outside the
 // box is zero. when = u - t + 1 (at most 255) for a cell that placement u of the game's rest fills, 0 for the others.
 // Its entries of head h go to entry_cell (index into codes) and entry_prob from entry[3*i+h] on; unused places get

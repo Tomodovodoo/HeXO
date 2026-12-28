@@ -135,28 +135,43 @@ class HexNet2(nn.Module):
         for layer in (self.policy_context, self.spatial, self.far, self.value):
             nn.init.zeros_(layer.weight)
         self.register_buffer('bits', torch.tensor([1, 2, 4, 8, 0, 64, 16, 32], dtype=torch.uint8), persistent=False)    # of a code, by plane
+        self._forget()
         self.set_kernels(net_kernels)
-        self._packed, self._layouts, self._captured = None, {}, set()
 
     def set_kernels(self, mode):
         """'fused' runs hexstrip's CUDA kernels on CUDA; 'reference' and every other device run the PyTorch reference."""
         if mode not in ('reference', 'fused'):
             raise ValueError(f'Unknown net kernels: {mode!r}')
-        self.net_kernels = mode
+        self.net_kernels, self._engine = mode, None
         return self
 
+    def _forget(self):
+        """Drop everything derived from the parameters or tied to their device."""
+        self._packed, self._engine, self._layouts, self._captured = None, None, {}, set()
+
     def train(self, mode=True):
-        self._packed = None
+        self._packed = self._engine = None
         return super().train(mode)
 
     def _apply(self, fn, recurse=True):
-        self._packed, self._layouts, self._captured = None, {}, set()
+        self._forget()
         return super()._apply(fn, recurse)
+
+    @property
+    def engine(self):
+        """The strip_engine.StripEngine of a frozen model. As with _pack, call eval() after changing parameters in place."""
+        if self._engine is None:
+            from strip_engine import StripEngine
+            self._engine = StripEngine(self)
+        return self._engine
+
+    def launch(self, rows, staging):
+        return self.engine.launch(self, rows, staging)
 
     def trunk(self, strip):
         """The last block's output [N, C], junk on padding cells: fp16 from the kernels of a frozen model, bf16 from those of
         a trained one."""
-        kernels = self.net_kernels == 'fused' and strip.codes.is_cuda
+        kernels = self.net_kernels == 'fused' and strip.codes.is_cuda and strip.layout.band > 0
         frozen = kernels and not torch.is_grad_enabled() and not self.stem.requires_grad
         x = hexstrip.features(strip, torch.float16 if frozen else torch.bfloat16 if kernels else self.stem.dtype)
         if frozen:

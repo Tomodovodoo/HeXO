@@ -92,6 +92,22 @@ def compile_cubin(source, options):
         lib.nvrtcDestroyProgram(C.byref(program))
 
 
+def cubin(source, architecture, constants):
+    """`source` compiled with -D constants for an architecture such as 'sm_86', from the disk cache if possible. Touches no GPU."""
+    options = (f'--gpu-architecture={architecture}', *OPTIONS,
+               *(f'-D{k}={int(v) if isinstance(v, bool) else v}' for k, v in sorted(constants.items())))
+    key = hashlib.sha256('\0'.join((source, *options, torch.version.cuda, sys.platform)).encode()).hexdigest()
+    path = CACHE/f'{key}.cubin'
+    if path.exists():
+        return path.read_bytes()
+    data = compile_cubin(source, options)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    pending = path.with_name(f'{key}.{os.getpid()}.{threading.get_ident()}.tmp')
+    pending.write_bytes(data)
+    os.replace(pending, path)    # concurrent writers replace it with identical bytes
+    return data
+
+
 @functools.lru_cache(None)
 def context(index):
     """PyTorch's CUDA context of device `index`: the device's primary context, retained until the process ends."""
@@ -109,6 +125,19 @@ def bind(handle):
     if getattr(_bound, 'context', None) != handle:
         check(driver().cuCtxSetCurrent(handle), 'cuCtxSetCurrent')
         _bound.context = handle
+
+
+def launcher():
+    """The address of the driver's cuLaunchKernel, for native code."""
+    return C.cast(driver().cuLaunchKernel, C.c_void_p)
+
+
+def parameters(args):
+    """(C values, the array of pointers to them) of a launch's arguments; a C value passes as it is, so that later launches
+    see what is assigned to it."""
+    values = [C.c_void_p(a.data_ptr()) if isinstance(a, torch.Tensor) else C.c_void_p() if a is None else
+              C.c_float(a) if isinstance(a, float) else C.c_int(a) if isinstance(a, int) else a for a in args]
+    return values, (C.c_void_p*len(values))(*[C.addressof(v) for v in values])
 
 
 class Kernel:
@@ -130,9 +159,7 @@ class Kernel:
         return dict(max_threads=self.attribute(0), shared=self.attribute(1), registers=self.attribute(4))
 
     def __call__(self, grid, block, *args, shared=0):
-        values = [C.c_void_p(a.data_ptr()) if isinstance(a, torch.Tensor) else C.c_void_p() if a is None else
-                  C.c_float(a) if isinstance(a, float) else C.c_int(a) for a in args]
-        pointers = (C.c_void_p*len(values))(*[C.addressof(v) for v in values])
+        _, pointers = parameters(args)
         grid, block = (*grid, 1, 1)[:3], (*block, 1, 1)[:3]
         bind(self.module.context)
         stream = torch.cuda.current_stream(self.module.device).cuda_stream
@@ -149,21 +176,10 @@ class Module:
         self.device = torch.device('cuda', torch.cuda.current_device() if index is None else index)
         self.constants = constants
         major, minor = torch.cuda.get_device_capability(self.device)
-        options = (f'--gpu-architecture=sm_{major}{minor}', *OPTIONS,
-                   *(f'-D{k}={int(v) if isinstance(v, bool) else v}' for k, v in sorted(constants.items())))
-        key = hashlib.sha256('\0'.join((source, *options, torch.version.cuda, sys.platform)).encode()).hexdigest()
-        path = CACHE/f'{key}.cubin'
-        if path.exists():
-            cubin = path.read_bytes()
-        else:
-            cubin = compile_cubin(source, options)
-            CACHE.mkdir(parents=True, exist_ok=True)
-            pending = path.with_name(f'{key}.{os.getpid()}.{threading.get_ident()}.tmp')
-            pending.write_bytes(cubin)
-            os.replace(pending, path)    # concurrent writers replace it with identical bytes
+        data = cubin(source, f'sm_{major}{minor}', constants)
         self.context, self.handle, self.kernels = context(self.device.index), C.c_void_p(), {}
         bind(self.context)
-        check(driver().cuModuleLoadData(C.byref(self.handle), cubin), 'cuModuleLoadData')
+        check(driver().cuModuleLoadData(C.byref(self.handle), data), 'cuModuleLoadData')
 
     def kernel(self, name):
         if name not in self.kernels:

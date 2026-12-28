@@ -567,6 +567,10 @@ def _worker(connection, cancellation, config):
                     milliseconds=(time.monotonic()-started)*1000,
                     incremental_bytes=player.evaluator.graph.incremental_reserved_bytes,
                     budget_exhausted=player.evaluator.graph.budget_exhausted)
+            elif hasattr(player.evaluator.model, 'launch'):
+                started = time.monotonic()
+                player.evaluator.model.engine.prepare(player.evaluator.model)
+                identity['kernel_preparation'] = dict(milliseconds=(time.monotonic()-started)*1000)
             search_limits = dict(simulations=search.get('max_simulations', search.get('simulations')),
                                  root_samples=search.get('root_samples', 16),
                                  views=search.get('views', VIEWS),

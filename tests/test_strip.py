@@ -1,4 +1,5 @@
-"""hexstrip, hexnet2, replay and strip_learn on small random networks and games; the kernel checks need CUDA."""
+"""hexstrip, hexnet2, strip_engine, replay and strip_learn on small random networks and games; the kernel checks need CUDA."""
+import ctypes as C
 import math
 from pathlib import Path
 import tempfile
@@ -14,6 +15,8 @@ import hexcrop
 import hexnet
 import hexnet2
 import hexstrip
+import native_dense
+from neural_search import GameGraph, checked, native
 import replay
 import strip_learn
 
@@ -111,6 +114,30 @@ class Network(unittest.TestCase):
             want = np.full(len(cells), float(heads['far'][i, 0])-math.log(max(1, (~inside).sum())))
             want[inside] = heads['spatial'][:, 0].view(board.shape)[i].numpy()[y[inside], x[inside]]
             np.testing.assert_allclose(out['logits'], want[order], rtol=1e-4, atol=1e-4)
+
+    def test_strips_of_native_rows_give_the_predictions_of_canvases(self):
+        rng = np.random.default_rng(3)
+        games = [random_game(rng, int(n)) for n in rng.integers(2, 45, 14)]
+        histories = [[], [(0, 0)], [(8*i, 0) for i in range(16)], *(m[:-1] if winner >= 0 else m for m, winner in games)]
+        trees = [GameGraph(None, 'strips', h, tactics=False) for h in histories]
+        self.addCleanup(lambda: [t.close() for t in trees])
+        for tree in trees:
+            checked(native.hxg_begin(tree.ptr, 1, 1))
+        requests = [native.hxg_next(t.ptr) for t in trees]
+        net = hexnet2.grow(hexnet2.convert(random_hexnet()), full_strip(self.planes), 64, 5, pools=(3,), policy_hidden=16, value_hidden=32)
+        for device, tolerance in (('cpu', 1e-4), ('cuda', .03))[:1+torch.cuda.is_available()]:
+            evaluator = hexnet.DenseEvaluator(net.set_kernels('fused' if device == 'cuda' else 'reference'), device)
+            evaluator.free = []
+            for _ in range(2):    # a second batch reuses the buffers
+                rows = native_dense.PackedRows([t.ptr for t in trees], requests, rectangular=True)
+                self.addCleanup(rows.close)
+                outputs = native_dense.submit(evaluator, rows).collect().outputs()
+            offsets = np.ctypeslib.as_array(C.cast(outputs[0], C.POINTER(C.c_int64)), shape=(len(trees)+1,))
+            logits, values = (np.ctypeslib.as_array(C.cast(outputs[i], C.POINTER(C.c_double)), shape=(int(offsets[-1]),)) for i in (2, 3))
+            want = hexnet.DenseEvaluator(net.set_kernels('reference'), 'cpu').evaluate(histories)
+            for a, b, w in zip(offsets, offsets[1:], want):
+                np.testing.assert_allclose(logits[a:b], w['logits'], rtol=0, atol=tolerance)
+                np.testing.assert_allclose(values[a:b], w['q'], rtol=0, atol=tolerance)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
     def test_kernels_match_the_reference(self):
@@ -221,6 +248,15 @@ class Data(unittest.TestCase):
                         self.assertAlmostEqual(float(target['value'][k+1]), total/known, delta=3e-3/known)
                 seen += 1
         self.assertEqual(seen, len(rows))
+
+    def test_tight_symmetries_include_the_evaluators(self):
+        rows = self.store.rows()[::5]
+        drawn = np.stack([self.store.tighten(rows, np.full(len(rows), k)) for k in range(12)], 1)
+        for row, choices in zip(rows, drawn):
+            moves = self.store.moves[self.store.start[self.store.games(np.array([row]))[0]]:row].astype(int)
+            side = [int((np.ptp(moves @ m, axis=0)).max()) for m in hexcrop.SYMMETRIES]
+            self.assertEqual(set(choices), {k for k in range(12) if side[k] == min(side)})
+            self.assertIn(hexcrop.encode(moves.tolist(), rectangular=True).symmetry, choices)
 
     def test_policies_keep_the_largest_entries_of_the_legal_list(self):
         for i in range(0, len(self.legal), 7):

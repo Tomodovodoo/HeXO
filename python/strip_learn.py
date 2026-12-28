@@ -150,7 +150,7 @@ class Feed:
 
     def batch(self, step):
         rows = np.concatenate([e.take(step*n, n) for e, n in zip(self.epochs, self.counts.tolist())])
-        symmetry = np.random.default_rng((self.s.seed, 1 << 20, step)).integers(0, 12, len(rows))
+        symmetry = self.store.tighten(rows, np.random.default_rng((self.s.seed, 1 << 20, step)).integers(0, 12, len(rows)))
         weights = self.weights.copy()
         weights[:, 0] *= self.store.trust[rows]
         return render(self.store, rows, symmetry, weights, *self.margins, self.s.max_cells)
@@ -392,8 +392,18 @@ class Learner:
                                                kernels).requires_grad_(False).eval() if taught else None
         self.margins = self.model.config.margin, (self.teacher or self.model).config.margin
         self.optimiser, self.at, self.begin = Muon(self.model), state['step'], state['begin']    # of the current cycle
+        if self.device.type == 'cuda':
+            self._reserve()
         if state['optimiser']:
             self.optimiser.load_state_dict(state['optimiser'])
+
+    def _reserve(self):
+        """Have the allocator cache a block for the largest strip's activations wherever a backward pass keeps one. Otherwise
+        every strip larger than the ones before adds new blocks, until the GPU pages memory and training slows tenfold."""
+        torch.cuda.set_per_process_memory_fraction(.65)    # beyond it the allocator frees what it caches
+        c = self.model.config
+        blocks = [torch.empty((self.s.max_cells, c.channels), dtype=torch.bfloat16, device=self.device) for _ in range(3*c.blocks+8)]
+        del blocks
 
     def save(self):
         """The whole training state, replaced atomically."""
@@ -485,7 +495,8 @@ class Learner:
             for k in range(0, len(rows), s.batch):
                 part_rows = rows[k:k+s.batch]
                 weights = np.repeat(np.array([[1, 1, part.teacher > 0]], np.float32), len(part_rows), 0)
-                for b in self.batches(render(store, part_rows, rng.integers(0, 12, len(part_rows)), weights, *self.margins, s.max_cells)):
+                symmetry = store.tighten(part_rows, rng.integers(0, 12, len(part_rows)))
+                for b in self.batches(render(store, part_rows, symmetry, weights, *self.margins, s.max_cells)):
                     heads = model.heads(b.strip)
                     for name, (total, weight) in {**objective(heads, b, s)[1], **quality(heads, b)}.items():
                         a = sums.setdefault(name, [0., 0.])

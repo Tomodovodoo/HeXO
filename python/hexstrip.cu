@@ -84,6 +84,11 @@ __device__ __forceinline__ uint4 affine(uint4 v, const float4 *S, const float4 *
     return make_uint4(pair(fmaf(f[0].x, s.x, b.x), fmaf(f[0].y, s.y, b.y)), pair(fmaf(f[1].x, s.z, b.z), fmaf(f[1].y, s.w, b.w)),
                       pair(fmaf(f[2].x, t.x, c.x), fmaf(f[2].y, t.y, c.y)), pair(fmaf(f[3].x, t.z, c.z), fmaf(f[3].y, t.w, c.w)));
 }
+// relu(v*s + b) of eight channels, all in fp16.
+__device__ __forceinline__ uint4 relu_affine_fp16(uint4 v, uint4 s, uint4 b) {
+    return make_uint4(relu_fma_fp16x2(v.x, s.x, b.x), relu_fma_fp16x2(v.y, s.y, b.y), relu_fma_fp16x2(v.z, s.z, b.z),
+                      relu_fma_fp16x2(v.w, s.w, b.w));
+}
 __device__ __forceinline__ uint4 scaled(uint4 v, float s) {    // eight bf16 values times s, in fp16
     return make_uint4(fp16x2(low(v.x)*s, high(v.x)*s), fp16x2(low(v.y)*s, high(v.y)*s), fp16x2(low(v.z)*s, high(v.z)*s),
                       fp16x2(low(v.w)*s, high(v.w)*s));
@@ -125,6 +130,10 @@ __device__ __forceinline__ void ldmatrix_t(u32 *r, u32 address) {
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(address));
 }
 
+__device__ __forceinline__ float quad_sum(float v) {    // over the four lanes that hold a row of mma's d
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v+__shfl_xor_sync(0xffffffffu, v, 2);
+}
 // Top[0] = max(Top[0], every lane's v), as the bits of a float; v holds the magnitude bits of a bf16.
 __device__ __forceinline__ void record(u32 *Top, u32 v) {
     if (!Top) return;
@@ -147,17 +156,18 @@ extern "C" __global__ void __launch_bounds__(256) peak(const uint4 *__restrict__
 #endif
 
 #ifdef PACK
-// Out = the weight W [CO, 7, CI] as conv reads it: fp16 pairs [CO/16, CI/16, 7, 32 lanes, 4], the b fragments of mma for
-// output columns 0-7 (registers 0, 1) and 8-15 (2, 3). With TRANSPOSED, W is [CI, 7, CO], the weight of a forward
-// convolution, and Out that of its input gradient: channels swap and tap t becomes 6-t. Grid ceil(CO*CI*7/2/256).
+// Out = the weight W [CO, TAPS, CI] as conv (seven taps) and policy (one) read it: fp16 pairs [CO/16, CI/16, TAPS, 32 lanes,
+// 4], the b fragments of mma for output columns 0-7 (registers 0, 1) and 8-15 (2, 3). With TRANSPOSED, W is [CI, TAPS, CO],
+// the weight of a forward convolution, and Out that of its input gradient: channels swap and tap t becomes TAPS-1-t. Grid
+// ceil(CO*CI*TAPS/2/256).
 extern "C" __global__ void __launch_bounds__(256) pack(const float *__restrict__ W, u32 *__restrict__ Out) {
-    const int i = blockIdx.x*256+threadIdx.x, r = i & 3, lane = i >> 2 & 31, t = (i >> 7)%7, k = (i >> 7)/7;
+    const int i = blockIdx.x*256+threadIdx.x, r = i & 3, lane = i >> 2 & 31, t = (i >> 7)%TAPS, k = (i >> 7)/TAPS;
     const int o = k/(CI/16)*16+(r >> 1)*8+(lane >> 2), c = k%(CI/16)*16+(r & 1)*8+(lane & 3)*2;
-    if (i >= CO*CI*7/2) return;
+    if (i >= CO*CI*TAPS/2) return;
 #if TRANSPOSED
-    Out[i] = fp16x2(W[(c*7+6-t)*CO+o], W[((c+1)*7+6-t)*CO+o]);
+    Out[i] = fp16x2(W[(c*TAPS+TAPS-1-t)*CO+o], W[((c+1)*TAPS+TAPS-1-t)*CO+o]);
 #else
-    Out[i] = fp16x2(W[(o*7+t)*CI+c], W[(o*7+t)*CI+c+1]);
+    Out[i] = fp16x2(W[(o*TAPS+t)*CI+c], W[(o*TAPS+t)*CI+c+1]);
 #endif
 }
 #endif
@@ -207,10 +217,7 @@ conv(const uint4 *__restrict__ X, const u8 *__restrict__ M, const float *__restr
         UNROLL for (int i = 0; i < ITEMS; ++i) if (at[i] >= 0) v[i] = X[at[i]+kc/8];
 #if INPUT == 1 && HALF
         const uint4 s = ((const uint4 *)Scale)[kc/8+octet], b = ((const uint4 *)Bias)[kc/8+octet];
-        const auto prepare = [&](uint4 u) {
-            return make_uint4(relu_fma_fp16x2(u.x, s.x, b.x), relu_fma_fp16x2(u.y, s.y, b.y), relu_fma_fp16x2(u.z, s.z, b.z),
-                              relu_fma_fp16x2(u.w, s.w, b.w));
-        };
+        const auto prepare = [&](uint4 u) { return relu_affine_fp16(u, s, b); };
 #elif INPUT == 1
         const float4 *S = (const float4 *)(Scale+kc+octet*8), *B = (const float4 *)(Bias+kc+octet*8);
         const float4 s4[2] = {S[0], S[1]}, b4[2] = {B[0], B[1]};
@@ -554,18 +561,29 @@ activate(const uint4 *__restrict__ X, const u8 *__restrict__ M, const float *__r
 
 #ifdef POOL
 // Reductions over the masked cells First[s] <= p < First[s+1] of every sample; grid (C/32, samples), 128 threads.
-//   MAX 1: Out[s] = [sum of relu(X)/Count[s], max of relu(X)] and Ties[s] = the cells holding each max
+//   MAX 1: Out[s] = [sum of relu(X)/Count[s], max of relu(X)] and Ties[s] = the cells holding each max, if wanted
 //   MAX 0: Out[s] = sum of X
+// With NORM, X*Scale + Bias takes the place of X, all three in fp16.
 extern "C" __global__ void __launch_bounds__(128)
 pool(const uint4 *__restrict__ X, const u8 *__restrict__ M, const int *__restrict__ First, const float *__restrict__ Count,
-     float *__restrict__ Out, float *__restrict__ Ties) {
+     float *__restrict__ Out, float *__restrict__ Ties
+#if NORM
+     , const uint4 *__restrict__ Scale, const uint4 *__restrict__ Bias
+#endif
+     ) {
     __shared__ float parts[MAX ? 3 : 1][32][32];
     const int tid = threadIdx.x, octet = tid & 3, stream = tid >> 2, s = blockIdx.y, c0 = blockIdx.x*32;
+#if NORM
+    const uint4 scale = Scale[c0/8+octet], bias = Bias[c0/8+octet];
+#endif
     float sum[8], top[8], ties[8];
     UNROLL for (int i = 0; i < 8; ++i) sum[i] = top[i] = ties[i] = 0.f;
     for (int p = First[s]+stream; p < First[s+1]; p += 32) {
-        const uint4 v = X[p*(C/8)+c0/8+octet];
+        uint4 v = X[p*(C/8)+c0/8+octet];
         if (!M[p]) continue;
+#if NORM
+        v = relu_affine_fp16(v, scale, bias);
+#endif
         const float2 f[4] = {unpack(v.x), unpack(v.y), unpack(v.z), unpack(v.w)};
         const float x[8] = {f[0].x, f[0].y, f[1].x, f[1].y, f[2].x, f[2].y, f[3].x, f[3].y};
         UNROLL for (int i = 0; i < 8; ++i) {
@@ -597,7 +615,8 @@ pool(const uint4 *__restrict__ X, const u8 *__restrict__ M, const int *__restric
 #endif
     }
 #if MAX
-    Out[s*2*C+c0+tid] = total/Count[s], Out[s*2*C+C+c0+tid] = best, Ties[s*C+c0+tid] = held;
+    Out[s*2*C+c0+tid] = total/Count[s], Out[s*2*C+C+c0+tid] = best;
+    if (Ties) Ties[s*C+c0+tid] = held;
 #else
     Out[s*C+c0+tid] = total;
 #endif
@@ -633,6 +652,68 @@ pool_grad(const uint4 *__restrict__ X, const u8 *__restrict__ M, const int *__re
         most = max(most, max(max(magnitude(y[0]), magnitude(y[1])), max(magnitude(y[2]), magnitude(y[3]))));
     }
     record(Top, most);
+}
+#endif
+
+#ifdef DENSE
+// A linear layer on one vector per sample: Out[s][o] = sum over i < CI of In[s][i]*W[i][o] + B[o], with relu(In) if RELU;
+// the vectors In lie FROM floats apart. Grid (ceil(CO/32), ceil(samples/8)), a warp per sample.
+extern "C" __global__ void __launch_bounds__(256)
+dense(const float4 *__restrict__ In, const float *__restrict__ W, const float *__restrict__ B, float *__restrict__ Out,
+      const int samples) {
+    const int s = blockIdx.y*8+(threadIdx.x >> 5), o = blockIdx.x*32+(threadIdx.x & 31);
+    if (s >= samples || o >= CO) return;
+    float sum = B[o];
+    for (int i = 0; i < CI; i += 4) {
+        float4 v = In[(s*FROM+i)/4];
+        if (RELU) v = make_float4(fmaxf(v.x, 0.f), fmaxf(v.y, 0.f), fmaxf(v.z, 0.f), fmaxf(v.w, 0.f));
+        sum += v.x*W[i*CO+o]+v.y*W[(i+1)*CO+o]+v.z*W[(i+2)*CO+o]+v.w*W[(i+3)*CO+o];
+    }
+    Out[s*CO+o] = sum;
+}
+#endif
+
+#ifdef POLICY
+// The policy logit of every cell, junk on padding: Out[p] = sum over h < H of relu(relu(X[p]*Scale + Bias).W[h] +
+// Context[s][h])*V[h] + *Shift for a cell of sample s = Owner[row]. X, Scale and Bias are fp16, W comes from `pack` with one
+// tap, the vectors Context lie FROM floats apart. Grid ceil(N/64), a warp per 16 cells.
+extern "C" __global__ void __launch_bounds__(128)
+policy(const uint4 *__restrict__ X, const uint4 *__restrict__ Scale, const uint4 *__restrict__ Bias, const uint4 *__restrict__ W,
+       const float *__restrict__ Context, const int *__restrict__ Owner, const float *__restrict__ V,
+       const float *__restrict__ Shift, float *__restrict__ Out, const int N, const int width) {
+    __shared__ __align__(16) uint4 patch[64*PITCH(32)];
+    const int tid = threadIdx.x, lane = tid & 31, octet = tid & 3, p0 = blockIdx.x*64;
+    const u32 row = shared_address(patch)+((tid >> 5)*16+(lane & 7)+((lane >> 3) & 1)*8)*PITCH(32)*16+(lane >> 4)*16;    // as in conv
+    u32 acc[H/8][2];
+    UNROLL for (int i = 0; i < H/4; ++i) acc[i/2][i%2] = 0;
+    for (int kc = 0; kc < C; kc += 32) {
+        const uint4 s = Scale[kc/8+octet], b = Bias[kc/8+octet];
+        UNROLL for (int i = 0; i < 2; ++i) {
+            const int cell = tid/4+i*32, p = p0+cell;
+            patch[cell*PITCH(32)+octet] = p < N ? relu_affine_fp16(X[p*(C/8)+kc/8+octet], s, b) : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        UNROLL for (int k = 0; k < 2; ++k) {
+            u32 a[4];
+            ldmatrix(a, row+k*32);
+            UNROLL for (int n = 0; n < H/16; ++n) {
+                const uint4 w = W[(n*(C/16)+kc/16+k)*32+lane];
+                mma(acc[n*2], a, w.x, w.y), mma(acc[n*2+1], a, w.z, w.w);
+            }
+        }
+        __syncthreads();
+    }
+    UNROLL for (int e = 0; e < 2; ++e) {
+        const int p = p0+(tid >> 5)*16+(lane >> 2)+e*8;
+        const float *context = Context+(p < N ? Owner[p/width] : 0)*FROM+(lane & 3)*2, *v = V+(lane & 3)*2;
+        float sum = 0.f;
+        UNROLL for (int n = 0; n < H/8; ++n) {
+            const float2 u = fp16(acc[n][e]), h = fp16(relu_fp16x2(u.x+context[n*8], u.y+context[n*8+1]));
+            sum += h.x*v[n*8]+h.y*v[n*8+1];
+        }
+        sum = quad_sum(sum);
+        if (!(lane & 3) && p < N) Out[p] = sum+*Shift;
+    }
 }
 #endif
 
@@ -719,10 +800,6 @@ __device__ __forceinline__ void add_product(float o[4][4], const float p[8][4], 
     }
 }
 __device__ __forceinline__ void clear(float o[4][4]) { UNROLL for (int i = 0; i < 16; ++i) o[i/4][i%4] = 0.f; }
-__device__ __forceinline__ float quad_sum(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v+__shfl_xor_sync(0xffffffffu, v, 2);
-}
 __device__ __forceinline__ float quad_max(float v) {
     v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
     return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));

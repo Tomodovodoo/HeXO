@@ -32,6 +32,11 @@ SLABS = 16     # independent partial sums of a weight gradient; more would only 
 SHARED = 48*1024    # bytes of shared memory a CUDA block may use
 
 
+def band(width):
+    """The rows a line kernel takes at once, as many as their TILE (hexstrip.cu) fits in shared memory; 0 for strips too wide."""
+    return next((r for r in (16, 8, 4) if ((r+2*REACH)*(width+4)+8)*32 <= SHARED), 0)
+
+
 class Layout:
     """Where the samples of a strip lie: `heights` rows each (the last one padding) of `width` cells (the last one padding).
 
@@ -44,7 +49,7 @@ class Layout:
         heights = np.asarray(heights, np.int64)
         start = np.concatenate(([0], heights.cumsum()))
         sample, row = np.repeat(np.arange(len(heights)), heights), np.arange(start[-1])
-        self.band = next((r for r in (16, 8, 4) if ((r+2*REACH)*(width+4)+8)*32 <= SHARED), 0)    # TILE of hexstrip.cu
+        self.band = band(width)
         counts = -(-heights//self.band) if self.band else np.zeros_like(heights)
         owner = np.repeat(np.arange(len(heights)), counts)
         tile = np.arange(len(owner))-np.repeat(counts.cumsum()-counts, counts)
@@ -214,8 +219,24 @@ def features_reference(strip):
 @functools.lru_cache(None)
 def kernel(name, **constants):
     import hexcuda
-    source = Path(__file__).with_name('hexstrip.cu').read_text(encoding='utf-8')
-    return hexcuda.Module(source, **{name.upper().replace('_', ''): 1}, **constants).kernel(name)
+    flag = name.upper().replace('_', '')
+    return hexcuda.Module(source(flag), **{flag: 1}, **constants).kernel(name)
+
+
+@functools.lru_cache(None)
+def source(flag):
+    """hexstrip.cu without the sections of other kernels, so that changing one kernel recompiles that one alone."""
+    out, depth, wanted = [], 0, True
+    for line in Path(__file__).with_name('hexstrip.cu').read_text(encoding='utf-8').splitlines():
+        depth += line.startswith('#if')
+        if depth == 1 and line.startswith(('#ifdef', '#if defined')):
+            wanted = flag in line.split()
+        if wanted:
+            out.append(line)
+        if line.startswith('#endif'):
+            depth -= 1
+            wanted |= not depth
+    return '\n'.join(out)
 
 
 def fused(x):
@@ -231,10 +252,11 @@ def _ceil(a, b):
 
 
 def pack(weight, transposed=False):
-    """A [CO, 7, CI] weight as `conv` reads it, or the weight of its transposed convolution, the input gradient."""
-    outputs, inputs = (weight.shape[2], weight.shape[0]) if transposed else (weight.shape[0], weight.shape[2])
+    """A [CO, 7, CI] weight as `conv` reads it, or the weight of its transposed convolution, the input gradient. With one
+    tap instead of seven, as the kernel `policy` reads it."""
+    outputs, taps, inputs = weight.shape[::-1] if transposed else weight.shape
     out = torch.empty(weight.numel(), device=weight.device, dtype=torch.float16)
-    kernel('pack', CI=inputs, CO=outputs, TRANSPOSED=int(transposed))((_ceil(weight.numel()//2, 256),), (256,), weight, out)
+    kernel('pack', CI=inputs, CO=outputs, TAPS=taps, TRANSPOSED=int(transposed))((_ceil(weight.numel()//2, 256),), (256,), weight, out)
     return out
 
 
@@ -251,12 +273,18 @@ def peak(x):
     return out
 
 
+def conv_kernel(inputs, outputs, width, *, normed, back=False, add=False, half=False):
+    """The kernel `conv` for strips of `width` cells. It keeps five warps with 96 registers each on every scheduler."""
+    return kernel('conv', CI=inputs, CO=outputs, SPAN=_ceil(64+2*width, 32)*32, HALF=int(half), INPUT=int(normed),
+                  OUTPUT=2*back+add, RESIDENT=max(1, 640//outputs))
+
+
 def _conv(strip, x, packed, outputs, *, scale=None, bias=None, add=None, forward_input=None, top=None):
     """Y [N, outputs]; with forward_input (Y, the per-channel partial sums [blocks, 2, outputs], the peak of Y)."""
     n, inputs = x.shape
     back, blocks = forward_input is not None, _ceil(n, 64)
-    run = kernel('conv', CI=inputs, CO=outputs, SPAN=_ceil(64+2*strip.layout.width, 32)*32, HALF=int(halved(x)),
-                 INPUT=int(scale is not None and not back), OUTPUT=2*back+(add is not None), RESIDENT=max(1, 640//outputs))    # five warps per scheduler with 96 registers each
+    run = conv_kernel(inputs, outputs, strip.layout.width, normed=scale is not None and not back, back=back, add=add is not None,
+                      half=halved(x))
     y = torch.empty((n, outputs), device=x.device, dtype=x.dtype)
     partial = torch.empty((blocks, 2, outputs), device=x.device) if back else None
     record = torch.zeros(1, device=x.device) if back else None
@@ -293,12 +321,18 @@ def conv_weight_grad(strip, x, grad, scale=None, bias=None, top=None):
     return partial.sum(0)
 
 
+def line_kernel(name, channels, width, **constants):
+    """(a line kernel for strips of `width` cells, the rows of its tiles)."""
+    rows = band(width)
+    if not rows:
+        raise ValueError(f'Strips of width {width} are too wide for the fused line kernels')
+    return kernel(name, C=channels, WIDTH=width, ROWS=rows, **constants), rows
+
+
 def _line(strip, name, y, **constants):
     """(the kernel, its grid and block) for a line kernel over y."""
-    layout, c = strip.layout, y.shape[1]
-    if not layout.band:
-        raise ValueError(f'Strips of width {layout.width} are too wide for the fused line kernels')
-    return kernel(name, C=c, WIDTH=layout.width, ROWS=layout.band, **constants), (c//16, len(layout.tiles)), (layout.band*8,)
+    run, rows = line_kernel(name, y.shape[1], strip.layout.width, **constants)
+    return run, (y.shape[1]//16, len(strip.layout.tiles)), (rows*8,)
 
 
 def line(strip, y, taps, shift=None):
@@ -329,7 +363,8 @@ def pool(strip, y):
     """(mean and max of relu(y) over the crop [samples, 2C], the number of cells holding each max [samples, C])."""
     c = y.shape[1]
     out, ties = torch.empty((strip.layout.samples, 2*c), device=y.device), torch.empty((strip.layout.samples, c), device=y.device)
-    kernel('pool', C=c, MAX=1, HALF=int(halved(y)))((c//32, strip.layout.samples), (128,), y, strip.mask, strip.layout.first, strip.count, out, ties)
+    kernel('pool', C=c, MAX=1, NORM=0, HALF=int(halved(y)))((c//32, strip.layout.samples), (128,), y, strip.mask, strip.layout.first,
+                                                            strip.count, out, ties)
     return out, ties
 
 
@@ -337,7 +372,7 @@ def sample_sum(strip, x):
     """[samples, C] sums of x over the crop."""
     c = x.shape[1]
     out = torch.empty((strip.layout.samples, c), device=x.device)
-    kernel('pool', C=c, MAX=0)((c//32, strip.layout.samples), (128,), x, strip.mask, strip.layout.first, None, out, None)
+    kernel('pool', C=c, MAX=0, NORM=0)((c//32, strip.layout.samples), (128,), x, strip.mask, strip.layout.first, None, out, None)
     return out
 
 

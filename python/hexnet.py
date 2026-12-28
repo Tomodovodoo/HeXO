@@ -682,7 +682,7 @@ class DenseEvaluator:
         self.max_batch = max_batch
         self.staging = {}
         self.graph = None
-        if cuda_graphs and self.cuda:
+        if cuda_graphs and self.cuda and not hasattr(model, 'launch'):    # hexnet2 prepares its own launches
             self.graph = graph_class()(self.model)
 
     def predict(self, planes):
