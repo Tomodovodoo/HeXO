@@ -528,6 +528,22 @@ struct Board {
         player=u.player;remaining=u.remaining;winner=u.winner;
         candidate_nearby(u.c,-1);
     }
+    // Moves to the position after `moves`, undoing and placing only what differs from this one. False, with the board
+    // where it was, when one of them is not legal in its place.
+    bool go(const std::vector<Cell>& moves) {
+        size_t common=0;
+        while(common<moves.size() && common<history.size() && history[common].c==moves[common]) ++common;
+        std::vector<Cell> undone;
+        for(size_t i=common;i<history.size();++i) undone.push_back(history[i].c);
+        while(history.size()>common) undo();
+        for(size_t i=common;i<moves.size();++i) {
+            if(legal(moves[i])) {make(moves[i]);continue;}
+            while(history.size()>common) undo();
+            for(auto c:undone) make(c);
+            return false;
+        }
+        return true;
+    }
     std::array<Pressure,2> pressure(const Cell* changed=nullptr) const {
         std::array<Pressure,2> result;
         for(int p=0;p<2;++p) for(auto w:threats[p]) {
@@ -564,19 +580,26 @@ struct Board {
         for(auto [c,_]:cells) {check();q0=std::min(q0,c.q);q1=std::max(q1,c.q);r0=std::min(r0,c.r);r1=std::max(r1,c.r);}
         const int64_t width=q1-q0+17,height=r1-r0+17;
         if(width<=int64_t(1)<<22 && height<=int64_t(1)<<22 && width*height<=int64_t(1)<<22) {
-            // Dense (q, r)-major grid over the stones' box plus radius 8: row-major scanning is the sorted order.
-            std::vector<uint8_t> grid(size_t(width*height));
-            for(auto [c,_]:cells) for(int q=-8;q<=8;++q) {
+            // A bit per cell of the stones' box plus radius 8, in rows of whole words by q: the sorted order.
+            const size_t words=size_t(height+63)/64;
+            std::vector<uint64_t> open(size_t(width)*words);
+            for(auto [c,_]:cells) {
                 check();
-                auto row=grid.data()+(c.q-q0+8+q)*height+(c.r-r0+8);
-                for(int r=std::max(-8,-q-8);r<=std::min(8,-q+8);++r) row[r]=1;
+                for(int q=-8;q<=8;++q) {
+                    const int low=std::max(-8,-q-8),length=std::min(8,-q+8)-low+1;
+                    const size_t from=size_t(c.r-r0+8+low),shift=from%64;
+                    auto* row=open.data()+size_t(c.q-q0+8+q)*words+from/64;
+                    const uint64_t run=(uint64_t(1)<<length)-1;
+                    row[0]|=run<<shift;if(shift+length>64) row[1]|=run>>(64-shift);
+                }
             }
-            for(auto [c,_]:cells) {check();grid[size_t((c.q-q0+8)*height+c.r-r0+8)]=0;}
-            std::vector<Cell> result;
-            for(int64_t i=0;i<width;++i) for(int64_t j=0;j<height;++j) {
-                if(!(j&255)) check();
-                if(grid[size_t(i*height+j)]) {
-                    Cell p{q0-8+i,r0-8+j};
+            for(auto [c,_]:cells) {const auto r=size_t(c.r-r0+8);open[size_t(c.q-q0+8)*words+r/64]&=~(uint64_t(1)<<(r%64));}
+            size_t count=0;for(auto word:open) count+=size_t(std::popcount(word));
+            std::vector<Cell> result;result.reserve(count);
+            for(int64_t i=0;i<width;++i) {
+                check();
+                for(size_t w=0;w<words;++w) for(auto bits=open[size_t(i)*words+w];bits;bits&=bits-1) {
+                    const Cell p{q0-8+i,r0-8+int64_t(64*w)+std::countr_zero(bits)};
                     if(std::abs(p.q)<=limit && std::abs(p.r)<=limit) result.push_back(p);
                 }
             }
