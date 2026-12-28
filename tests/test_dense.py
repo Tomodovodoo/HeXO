@@ -1200,6 +1200,33 @@ class FusedCudaTests(unittest.TestCase):
             torch.testing.assert_close(actual, expected, atol=.005, rtol=.005)
             self.assertEqual(float(actual[0].abs().max()), 0.)
 
+    def test_flat_engine_evaluates_mixed_crops_like_the_network(self):
+        import native_dense
+        torch.manual_seed(3072)
+        model = hexnet.HexNet(hexnet.HexNetConfig(blocks=3, pool_every=2)).eval()
+        exact = hexnet.DenseEvaluator(model, 'cpu', 'exact')
+        evaluator = hexnet.DenseEvaluator(model, 'cuda', 'flat', flat=True)
+        self.addCleanup(evaluator.flat.close)
+        def check(histories, flight, tolerance):
+            rows = flight.collect()
+            for (logits, values), wanted in zip(packed_outputs(rows), exact.evaluate(histories)):
+                np.testing.assert_allclose(logits, wanted['logits'], atol=tolerance)
+                np.testing.assert_allclose(values, wanted['q'], atol=tolerance)
+        # Crops of one cell, a few hundred and several thousand cells share a pass.
+        mixed = [[], [(0, 0)], line_history(9, 4), [], line_history(3), *POSITIONS[4:40]]
+        flights = [evaluator.flat.submit(packed_rows(self, h)) for h in (mixed, mixed[:1], mixed[::-1])]
+        self.assertNotIn(None, flights)
+        flights.pop(1).close()                      # abandoned: its slot is free again
+        for histories, flight in zip((mixed, mixed[::-1]), flights):
+            check(histories, flight, .01)
+        self.assertGreater(evaluator.flat.stats()['cells'], 0)
+        # A crop too wide for the kernels' shared memory sends its batch to the network's own modules.
+        wide = [line_history(26), *mixed[:3]]
+        self.assertIsNone(evaluator.flat.submit(packed_rows(self, wide)))
+        flight = native_dense.submit(evaluator, packed_rows(self, wide))
+        self.assertIsInstance(flight, native_dense.Forward)
+        check(wide, flight, .1)
+
     def test_actor_graph_captures_while_another_thread_runs_cuda_work(self):
         # The actor's launcher thread captures new canvases while its main
         # thread may evaluate, load a model or read memory statistics.

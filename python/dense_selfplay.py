@@ -229,9 +229,9 @@ class Evaluator(hexnet.DenseEvaluator):
 class Model:
     """A frozen evaluator, its identity and its position cache; trees of one Model share GPU batches."""
 
-    def __init__(self, net, sha, checkpoint, device, max_batch, cache_positions, cuda_graphs=False):
+    def __init__(self, net, sha, checkpoint, device, max_batch, cache_positions, cuda_graphs=False, flat=False):
         self.sha, self.checkpoint, self.config = sha, checkpoint, net.config
-        self.evaluator = Evaluator(net, device, sha, max_batch, cuda_graphs=cuda_graphs)
+        self.evaluator = Evaluator(net, device, sha, max_batch, cuda_graphs=cuda_graphs, flat=flat)
         self.cache = EvaluationCache(cache_positions)
 
     def tree(self, history, seed, tactics, graph=False, q_range_floor=0., limit=0):
@@ -255,7 +255,7 @@ def load(run, config, initial=None, source=None):
         net, sha = hexnet.load_model(path), digest(path)
     net.set_kernels(config.actor.net_kernels)
     return Model(net, sha, checkpoint, config.device, config.actor.leaf_batch, config.actor.cache_positions,
-                 cuda_graphs=config.actor.cuda_graphs and source is None)
+                 cuda_graphs=config.actor.cuda_graphs and source is None, flat=config.actor.flat_engine)
 
 
 def position_key(history):

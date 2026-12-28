@@ -162,6 +162,7 @@ class ActorSettings:
     fork_min_choices: int = 3
     net_kernels: str = 'reference'  # opt-in Triton features, normalization and inference LineConv
     cuda_graphs: bool = False  # reuse bounded CUDA graphs for frozen fused actor models
+    flat_engine: bool = False  # packed search batches run on hexnet_flat's CUDA kernels instead of the network's modules
 
     @property
     def graph_nodes(self):
