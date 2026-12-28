@@ -1,0 +1,273 @@
+"""hexstrip, hexnet2, replay and strip_learn on small random networks and games; the kernel checks need CUDA."""
+import math
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from dense_data import holdout_key, player_at
+from hexo import Game
+import hexcrop
+import hexnet
+import hexnet2
+import hexstrip
+import replay
+import strip_learn
+
+BITS = torch.tensor([1, 2, 4, 8, 0, 64, 16, 32])    # hexcrop.PLANES as cell code bits
+
+
+def random_game(rng, plies):
+    """Random placements within two cells of the last stones; stops when a side has six in a row."""
+    game, moves = Game([(0, 0)]), [(0, 0)]
+    while len(moves) < plies and game.winner < 0:
+        near = moves[rng.integers(max(0, len(moves)-6), len(moves))]
+        move = (near[0]+int(rng.integers(-2, 3)), near[1]+int(rng.integers(-2, 3)))
+        if game.legal(*move):
+            game.play(*move)
+            moves.append(move)
+    return moves, game.winner
+
+
+def full_strip(planes):
+    """A Strip of the whole crop plane instead of hexnet2's tight board."""
+    planes = F.pad(torch.as_tensor(planes), (0, 1, 0, 1)).long()
+    b, _, h, w = planes.shape
+    codes = (planes*BITS[:, None, None]).sum(1)*planes[:, 3]
+    return hexstrip.Strip(hexstrip.Layout([h]*b, w), codes.to(torch.uint8).flatten())
+
+
+def random_hexnet():
+    torch.manual_seed(0)
+    net = hexnet.HexNet(hexnet.HexNetConfig(blocks=3, channels=32, value_hidden=16, head_channels=8), 'masked').eval()
+    for name, value in net.state_dict().items():
+        if value.is_floating_point():
+            value.add_(torch.randn_like(value)*.1)
+        if name.endswith('running_var'):
+            value.abs_()
+    return net
+
+
+def synthetic_index(rng, games=6):
+    """(index, probabilities) of a shard of random games as dense_data.shard_index and load_policies return them."""
+    played = [random_game(rng, int(rng.integers(20, 60))) for _ in range(games)]
+    rows = [(g, t) for g, (moves, _) in enumerate(played) for t in range(1, len(moves))]
+    game, ply = (np.array(v) for v in zip(*rows))
+    where = {row: i for i, row in enumerate(rows)}
+    legal = [hexcrop.legal_array(hexcrop.Position(np.array(played[g][0][:t])), np.array(played[g][0][:t])) for g, t in rows]
+    policies = [rng.dirichlet(np.full(len(a), .05)).astype(np.float32) if i % 3 else np.zeros(0, np.float32) for i, a in enumerate(legal)]
+    start = np.cumsum([0]+[len(m) for m, _ in played])
+    plies = int(start[-1])
+    return dict(game=game, ply=ply, remaining=np.where(ply % 2, 2, 1), proven=np.zeros(len(rows), np.int8),
+                known_result=np.zeros(len(rows), np.int8), following=np.array([where.get((g, t+1), -1) for g, t in rows]),
+                offsets=np.cumsum([0]+[len(p) for p in policies]), surprise=rng.random(len(rows)), start=start,
+                winner=np.array([w for _, w in played]), side=np.full(games, -1), moves=np.array([m for g, _ in played for m in g]),
+                holdout=np.array([holdout_key(dict(moves=[list(c) for c in m])) for m, _ in played], np.uint64),
+                roots=np.where(rng.random(plies) < .2, np.nan, rng.uniform(-1, 1, plies)), searched=rng.random(plies) < .5,
+                proof_action={}, search={}), np.concatenate(policies), legal
+
+
+class Network(unittest.TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(0)
+        self.samples = [s for s in (hexcrop.encode(random_game(rng, 30)[0][:int(rng.integers(3, 25))], rectangular=True) for _ in range(12))
+                        if s.shape == (24, 24)][:4]
+        self.planes = torch.from_numpy(np.stack([s.planes for s in self.samples])).float()
+
+    def test_conversion_computes_the_hexnet_and_growth_keeps_it(self):
+        net = random_hexnet()
+        converted, strip, crop = hexnet2.convert(net).eval(), full_strip(self.planes), self.planes[:, 3] > 0
+        with torch.no_grad():
+            want, got = net(self.planes, self.planes[:, 3:4], aux=False), converted.heads(strip)
+        logits = got['spatial'][:, 0].view(len(crop), 25, 25)[:, :24, :24]
+        torch.testing.assert_close(logits[crop], want['policy'].view_as(crop)[crop], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(got['value'][:, 0], want['value_logit'], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(got['far'][:, 0], want['far'], atol=1e-4, rtol=1e-4)
+        grown = hexnet2.grow(converted, strip, 64, 5, pools=(4,), policy_hidden=16, value_hidden=32)
+        with torch.no_grad():
+            larger, inside = grown.heads(strip), strip.mask.bool()
+        torch.testing.assert_close(larger['spatial'][inside], got['spatial'][inside], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(larger['value'], got['value'], atol=1e-4, rtol=1e-4)
+
+    def test_evaluator_interface_covers_every_legal_cell(self):
+        net = hexnet2.grow(hexnet2.convert(random_hexnet()), full_strip(self.planes), 32, 3, policy_hidden=8, value_hidden=16)
+        with tempfile.TemporaryDirectory() as folder:
+            hexnet2.save_model(Path(folder)/'net.pt', net)
+            loaded = hexnet.load_model(Path(folder)/'net.pt')
+        self.assertEqual(hexnet.model_digest(loaded), hexnet.model_digest(net))
+        result = hexnet.DenseEvaluator(loaded, 'cpu').evaluate(self.samples)
+        with torch.no_grad():
+            strip, tight, legal = net.strip(self.planes)
+            heads = net.heads(strip)
+        for i, (sample, out) in enumerate(zip(self.samples, result)):
+            cells = np.flatnonzero(legal[i])
+            order = np.argsort(np.argsort(sample.cells))
+            y, x = cells//24-3, cells % 24-3
+            inside = (y >= 0) & (x >= 0) & (y < 19) & (x < 19)
+            inside[inside] = tight[i].numpy()[y[inside], x[inside]]
+            want = np.full(len(cells), float(heads['far'][i, 0])-math.log(max(1, (~inside).sum())))
+            want[inside] = heads['spatial'][:, 0].view(tight.shape)[i].numpy()[y[inside], x[inside]]
+            np.testing.assert_allclose(out['logits'], want[order], rtol=1e-4, atol=1e-4)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
+    def test_kernels_match_the_reference(self):
+        def rounded(v):    # the kernels store bf16; its gradient passes straight through
+            return v+(v.to(torch.bfloat16).to(v.dtype)-v).detach()
+        torch.manual_seed(0)
+        for channels, width, pooled in ((64, 20, True), (160, 28, False)):
+            heights = [14, 9, 21]
+            codes = torch.zeros(sum(heights), width, dtype=torch.uint8)
+            for start, h in zip(np.cumsum([0]+heights), heights):
+                codes[start:start+h-1, :width-2] = 8
+            strip = hexstrip.Strip(hexstrip.Layout(heights, width, 'cuda'), codes.flatten().cuda())
+            block = hexnet2.Block(channels, pooled).cuda()
+            for p in block.parameters():
+                p.data += torch.randn_like(p)*.05
+            x = torch.randn(len(strip), channels, device='cuda').to(torch.bfloat16).requires_grad_()
+            grad = (torch.randn(len(strip), channels, device='cuda')*strip.mask[:, None]).to(torch.bfloat16)
+            parameters = list(block.parameters())
+            out = block(strip, x)
+            got = [out*strip.mask[:, None], *torch.autograd.grad(out, [x, *parameters], grad)]
+            y = x.detach().float().requires_grad_()
+            out = hexstrip.block_reference(strip, y, *block.parameters_in_order(), store=rounded)
+            want = [out*strip.mask[:, None], *torch.autograd.grad(out, [y, *parameters], grad.float())]
+            for a, b in zip(got, want):
+                self.assertLess(float((a.float()-b.float()).norm()/b.float().norm()), .02)
+
+
+class Data(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.default_rng(1)
+        cls.index, cls.probabilities, cls.legal = synthetic_index(rng)
+        cls.folder = tempfile.TemporaryDirectory()
+        path = Path(cls.folder.name)/'store'
+        for source in ('first', 'second'):    # the second writer appends
+            writer = replay.Writer(path)
+            replay.add_shard(writer, source, cls.index, cls.probabilities)
+            writer.close()
+        cls.store = replay.Store(path)
+
+    @classmethod
+    def tearDownClass(cls):
+        del cls.store    # Windows cannot remove mapped files
+        cls.folder.cleanup()
+
+    def test_boards_and_targets_match_the_crop_encoder(self):
+        store, rng = self.store, np.random.default_rng(2)
+        rows = rng.choice(store.rows(), 120, replace=False)
+        symmetry = rng.integers(0, 12, len(rows))
+        seen = 0
+        for b in store.render(rows, symmetry, max_cells=9000, min_cells=2000):
+            top = np.concatenate(([0], np.cumsum(b.heights)))
+            for j, i in enumerate(b.index):
+                game = store.games(rows[i:i+1])[0]
+                t, moves = int(rows[i]-store.start[game]), store.moves[store.start[game]:store.start[game+1]].astype(np.int64)
+                s = hexcrop.encode(moves[:t].tolist(), symmetry=int(symmetry[i]), rectangular=True)
+                y, x = np.nonzero(s.planes[3])
+                y, x = slice(y.min()+3, y.max()-2), slice(x.min()+3, x.max()-2)
+                want = (s.planes[:, y, x].astype(int)*BITS.numpy()[:, None, None]).sum(0)
+                codes = b.codes.reshape(-1, b.width)[top[j]:top[j+1]]
+                when = b.when.reshape(-1, b.width)[top[j]:top[j+1]]
+                h, w = want.shape
+                self.assertEqual(h+1, b.heights[j])
+                np.testing.assert_array_equal(codes[:h, :w] & 127, want)
+                self.assertFalse(codes[h:].any() or codes[:, w:].any())
+
+                def place(cells):
+                    xy = np.asarray(cells).reshape(-1, 2) @ hexcrop.SYMMETRIES[s.symmetry]+np.array(s.offset[2:])-s.offset[:2]
+                    xy -= (x.start, y.start)
+                    return xy, (xy >= 0).all(1) & (xy < (w, h)).all(1)
+                target = b.targets[j]
+                self.assertEqual(target['far_cells'], (~place(s.actions)[1]).sum())
+                filled = np.zeros_like(when)
+                for u, (xy, inside) in enumerate(zip(*place(moves[t:]))):
+                    if inside:
+                        filled[xy[1], xy[0]] = u+1
+                np.testing.assert_array_equal(when, filled)
+                a, e = store.offset[rows[i]], store.offset[rows[i]+1]
+                xy, inside = place(store.cell[a:e])
+                want = {(int(c[1])*b.width+int(c[0])): p for c, p, k in zip(xy, store.prob[a:e], inside) if k}
+                m = (b.entry_head == 3*j) & (b.entry_prob > 0)
+                got = dict(zip((b.entry_cell[m]-top[j]*b.width).tolist(), b.entry_prob[m].tolist()))
+                self.assertEqual(got.keys(), want.keys())
+                self.assertTrue(all(abs(got[k]-want[k]) < 1e-5 for k in want))
+                me, roots = player_at(t), store.root[store.start[game]:store.start[game+1]]
+                for k, horizon in enumerate(replay.HORIZONS):
+                    keep, total, known = 1., 0., 0.
+                    for u in range(t, len(moves)):
+                        if np.isfinite(roots[u]):
+                            total += keep/horizon*(1+roots[u]*(1 if player_at(u) == me else -1))/2
+                            known += keep/horizon
+                        keep *= 1-1/horizon
+                    if store.winner[game] >= 0:
+                        total, known = total+keep*(store.winner[game] == me), known+keep
+                    self.assertAlmostEqual(float(target['value_weight'][k+1]), known, delta=3e-3)
+                    if known > .01:
+                        self.assertAlmostEqual(float(target['value'][k+1]), total/known, delta=3e-3/known)
+                seen += 1
+        self.assertEqual(seen, len(rows))
+
+    def test_policies_keep_the_largest_entries_of_the_legal_list(self):
+        for i in range(0, len(self.legal), 7):
+            p = self.probabilities[self.index['offsets'][i]:self.index['offsets'][i+1]]
+            at = self.index['start'][self.index['game'][i]]+self.index['ply'][i]
+            a, e = self.store.offset[at], self.store.offset[at+1]
+            keep = np.flatnonzero(p >= 1e-4)
+            keep = keep[np.argsort(-p[keep], kind='stable')[:128]]
+            got = {tuple(c): v for c, v in zip(self.store.cell[a:e].tolist(), self.store.prob[a:e])}
+            self.assertEqual(got.keys(), {tuple(c) for c in self.legal[i][keep].tolist()})
+            for c, v in zip(self.legal[i][keep].tolist(), p[keep]/max(p[keep].sum(), 1e-9)):
+                self.assertAlmostEqual(got[tuple(c)], v, places=5)
+
+    def test_epochs_visit_every_row_and_resume(self):
+        part = strip_learn.Part('first', 1., surprise=.5)
+        rows = strip_learn.Epochs(self.store, part, .0, (3, 0))
+        n = len(rows.rows)
+        self.assertLessEqual(len(np.unique(rows.take(0, n))), n)
+        np.testing.assert_array_equal(rows.take(0, 3*n)[n-4:n+9], strip_learn.Epochs(self.store, part, .0, (3, 0)).take(n-4, 13))
+
+    def test_objective_matches_a_loop_over_positions(self):
+        rows = self.store.rows()[::9]
+        weights = np.random.default_rng(4).random((len(rows), 2)).astype(np.float32)
+        settings = strip_learn.Settings('')
+        torch.manual_seed(0)
+        for boards, policy, value in strip_learn.with_weights(self.store.render(rows, np.zeros(len(rows), int), min_cells=0), weights,
+                                                              np.ones(len(rows), np.float32)):
+            b = strip_learn.Batch(boards, policy, value, 'cpu')
+            out = dict(spatial=torch.randn(len(b.strip), len(hexnet2.SPATIAL)), far=torch.randn(b.samples, 4), value=torch.randn(b.samples, 4))
+            _, stats = strip_learn.objective(out, b, settings)
+            want, first = dict.fromkeys(stats, 0.), 0
+            for j, height in enumerate(boards.heights):
+                cells = slice(first, first := first+height*boards.width)
+                code, when, logits = b.strip.codes[cells], b.when[cells], out['spatial'][cells]
+                legal = (code & 4) > 0
+                for head, name in enumerate(replay.HEADS):
+                    m = boards.entry_head == 3*j+head
+                    for column, power, weight, key in ((head, 1, policy[j] if head == 0 else 1, name),)+(((3, .25, policy[j], 'soft'),) if head == 0 else ()):
+                        target = torch.zeros(len(code)).index_add(0, b.entry_cell[m]-cells.start, b.entry_prob[m])[legal]**power
+                        target = torch.cat((target, b.far[j, head:head+1]**power))
+                        if b.weight[j, head]:
+                            whole = torch.cat((logits[legal, column], out['far'][j, column:column+1]))
+                            want[key] += float(weight*F.cross_entropy(whole[None], target[None]/target.sum()))
+                bce = F.binary_cross_entropy_with_logits(out['value'][j], b.value[j], reduction='none')*b.value_weight[j]*value[j]
+                want['value'] += float(bce[0])
+                want['averages'] += float(bce[1:].sum())
+                mine = torch.tensor([player_at(int(b.remaining[j] == 2)+int(w)-1) == player_at(int(b.remaining[j] == 2)) for w in when])
+                empty = (code & 11) == 8
+                for k, (horizon, own) in enumerate(((6, True), (6, False), (20, True), (20, False))):
+                    target = ((when > 0) & (when <= horizon) & (mine == own)).float()
+                    want['occupancy'] += float(b.known[j, k//2]*F.binary_cross_entropy_with_logits(logits[empty, 4+k], target[empty], reduction='sum'))/100
+                for k, side in enumerate((1, -1)):
+                    target = (((code & 128) > 0) & bool(b.known[j, 2] == side)).float()
+                    crop = (code & 8) > 0
+                    want['line'] += float(abs(b.known[j, 2])*F.binary_cross_entropy_with_logits(logits[crop, 8+k], target[crop], reduction='sum'))/100
+            for name, (total, _) in stats.items():
+                self.assertAlmostEqual(float(total), want[name], delta=1e-3*max(1, abs(want[name])), msg=name)
+
+
+if __name__ == '__main__':
+    unittest.main()

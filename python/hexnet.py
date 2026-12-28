@@ -593,11 +593,15 @@ def model_digest(model):
 
 
 def save_model(path, model):
-    """Write via a sibling temporary file and os.replace so readers never see a partial checkpoint."""
+    save_file(path, dict(schema=SCHEMA, config=saved_config(model.config), future_target=model.future_target,
+                         state=model.state_dict()))
+
+
+def save_file(path, data):
+    """torch.save via a sibling temporary file and os.replace, so readers never see a partial checkpoint."""
     path = Path(path)
     pending = path.with_name(path.name+'.tmp')
-    torch.save(dict(schema=SCHEMA, config=saved_config(model.config), future_target=model.future_target,
-                    state=model.state_dict()), pending)
+    torch.save(data, pending)
     for attempt in range(8):
         try:
             os.replace(pending, path)
@@ -609,8 +613,12 @@ def save_model(path, model):
 
 
 def load_model(path, device='cpu', future_target=None, net_kernels='reference'):
-    """Load the saved mode by default; an explicit mode switch keeps shared/legacy weights and adds a fresh head."""
+    """Load the saved mode by default; an explicit mode switch keeps shared/legacy weights and adds a fresh head.
+    A hexnet2 checkpoint returns its HexNet2, which has the same evaluator interface."""
     data = torch.load(path, map_location=device, weights_only=True)
+    if data.get('schema') == 'hexo-strip-policy-value-v1':
+        import hexnet2
+        return hexnet2.from_checkpoint(data, device, net_kernels)
     if data.get('schema') != SCHEMA:
         raise ValueError(f'{path} is not a {SCHEMA} checkpoint')
     saved_target = data.get('future_target', 'legacy')

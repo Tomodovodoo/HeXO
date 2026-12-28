@@ -1,0 +1,474 @@
+"""Learner of hexnet2: packed replay stores (replay.py), strip batches, Muon, cosine cycles and averaged weights.
+
+One process, one GPU. A background thread samples and renders each step's positions; the step runs them as a few strips
+of equal width, accumulates their gradients and updates once. Every batch is a function of the seed and the step, so a
+resumed run continues with the batches it would have seen.
+
+    python strip_learn.py init RUN --source CHECKPOINT --store STORE [--channels 160 --blocks 16]
+    python strip_learn.py train RUN [--cycles N]
+
+RUN/config.json holds Settings; edit it between cycles. A cycle warms up, follows a cosine to `floor` and exports the
+averaged weights to RUN/checkpoints/<step>.pt, which hexnet.load_model reads. replay.py may append
+games to the store at any time; the next cycle sees them.
+"""
+import argparse
+import contextlib
+from dataclasses import asdict, dataclass, field
+import fnmatch
+import functools
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import threading
+import time
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+import hexnet2
+from hexnet2 import MAPS, POLICIES, VALUES
+from hexstrip import CROP, LEGAL, OPPONENT, OWN, Layout, Strip
+import replay
+
+LINE = 128    # replay's code bit of the six that ended the game
+
+
+@dataclass
+class Part:
+    """A share of every batch: trainable positions of the sources matching `source`, with (True), without (False) or with
+    and without (None) a search policy. `policy` and `value` scale those losses for its rows; `surprise` is the part of the
+    sampling weight that follows the search's surprise instead of being uniform."""
+    source: str
+    share: float
+    searched: bool | None = True
+    policy: float = 1.
+    value: float = 1.
+    surprise: float = 0.
+
+
+@dataclass
+class Settings:
+    store: str
+    parts: list = field(default_factory=lambda: [asdict(Part('*', 1.))])
+    batch: int = 512
+    steps: int = 10000            # of one cycle
+    warmup: int = 500
+    lr: float = 1e-3              # peak rate of Muon's matrices
+    vector_lr: float = 5e-4       # peak rate of everything else (AdamW)
+    floor: float = .02            # rate at the end of a cycle over its peak
+    weight_decay: float = .02
+    clip: float = 4.              # of the global gradient norm
+    ema: float = .999
+    margin: int = 5
+    max_cells: int = 110000       # of one strip: bounds the memory of its activations
+    held_out: float = .02         # share of games kept for validation
+    validation: int = 4096        # held-out positions per part
+    seed: int = 1
+    # Loss weights per position.
+    policy: float = 1.
+    partner: float = .15
+    reply: float = .15
+    soft: float = 2.
+    value: float = 1.
+    averages: float = .4          # each of the three temporal value averages
+    occupancy: float = .5         # per position the cell losses of four maps, summed over empty cells and divided by 100
+    line: float = .5
+
+
+# Data
+
+class Epochs:
+    """Endless rows of one part: every epoch visits each row floor(w) or ceil(w) times, w its weight over the mean."""
+
+    def __init__(self, store, part, held_out, seed):
+        sources = [s for s in store.meta['sources'] if fnmatch.fnmatchcase(s, part.source)]
+        self.rows = np.sort(np.concatenate([store.rows(s, policy=part.searched, validation=False, fraction=held_out) for s in sources]
+                                           or [np.zeros(0, np.int64)]))
+        if not len(self.rows):
+            raise ValueError(f'No positions for {part}; the store has {store.meta["sources"]}')
+        weight = np.ones(len(self.rows))
+        surprise = np.asarray(store.surprise[self.rows], np.float64)
+        known = np.isfinite(surprise)
+        if part.surprise and surprise[known].sum() > 0:    # rows without one count as average
+            weight[known] += part.surprise*((surprise[known]/surprise[known].mean()).clip(max=8)-1)
+        self.edges = weight.cumsum()*(len(weight)/weight.sum())
+        self.seed, self.current = seed, None
+
+    def epoch(self, k):
+        if self.current is None or self.current[0] != k:
+            rng = np.random.default_rng((*self.seed, k))
+            picks = np.searchsorted(self.edges, np.arange(len(self.rows))+rng.random()*.999999).clip(max=len(self.rows)-1)
+            self.current = k, self.rows[rng.permutation(picks)]
+        return self.current[1]
+
+    def take(self, start, n):
+        out = []
+        while n:
+            k, at = divmod(start, len(self.rows))
+            out.append(self.epoch(k)[at:at+n])
+            start, n = start+len(out[-1]), n-len(out[-1])
+        return np.concatenate(out)
+
+
+class Feed:
+    """Rendered batches of steps first, first+1, ... from a background thread: [(Boards, policy weight, value weight)]."""
+
+    def __init__(self, store, s, first=0, depth=4):
+        self.store, self.s, parts = store, s, [Part(**p) for p in s.parts]
+        self.epochs = [Epochs(store, p, s.held_out, (s.seed, i)) for i, p in enumerate(parts)]
+        share = np.cumsum([0]+[p.share for p in parts])/sum(p.share for p in parts)
+        self.counts = np.diff(np.round(share*s.batch).astype(int))
+        self.weights = np.repeat([[p.policy, p.value] for p in parts], self.counts, 0).astype(np.float32)
+        self.queue, self.stop = queue.Queue(depth), threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(first,), daemon=True)
+        self.thread.start()
+
+    def batch(self, step):
+        rows = np.concatenate([e.take(step*n, n) for e, n in zip(self.epochs, self.counts.tolist())])
+        symmetry = np.random.default_rng((self.s.seed, 1 << 20, step)).integers(0, 12, len(rows))
+        return with_weights(self.store.render(rows, symmetry, margin=self.s.margin, max_cells=self.s.max_cells), self.weights,
+                            np.asarray(self.store.trust[rows]))
+
+    def _run(self, step):
+        try:
+            while not self.stop.is_set():
+                self._put(self.batch(step))
+                step += 1
+        except BaseException as error:    # noqa: BLE001 - raised again in the consumer
+            self._put(error)
+
+    def _put(self, item):
+        while not self.stop.is_set():
+            with contextlib.suppress(queue.Full):
+                return self.queue.put(item, timeout=.2)
+
+    def __next__(self):
+        item = self.queue.get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+
+
+def with_weights(boards, weights, trust):
+    return [(b, weights[b.index, 0]*trust[b.index], weights[b.index, 1]) for b in boards]
+
+
+class Batch:
+    """One strip of positions and targets on the training device."""
+
+    def __init__(self, boards, policy_weight, value_weight, device):
+        cuda = torch.device(device).type == 'cuda'
+
+        def move(array):
+            tensor = torch.from_numpy(np.ascontiguousarray(array))
+            return tensor.pin_memory().to(device, non_blocking=True) if cuda else tensor
+        t = boards.targets
+        self.samples = len(t)
+        codes = move(boards.codes)
+        self.strip = Strip(Layout(boards.heights, boards.width, device), codes, move(t['cells'].astype(np.float32)))
+        self.when = move(boards.when)
+        self.entry_cell, self.entry_prob, self.entry_head = move(boards.entry_cell), move(boards.entry_prob), move(boards.entry_head)
+        self.far, self.weight, self.known = move(t['far']), move(t['weight']), move(t['known'])
+        self.value, self.value_weight = move(t['value']), move(t['value_weight'])
+        self.far_cells, self.remaining = move(t['far_cells']), move(t['remaining'])
+        self.policy_scale, self.value_scale = move(policy_weight), move(value_weight)
+
+
+# Losses
+
+def objective(out, b, s):
+    """(the summed loss of a batch, {name: (sum, weight)} of its unweighted parts)."""
+    strip, sample = b.strip, b.strip.layout.sample
+    spatial, codes = out['spatial'].float(), strip.codes
+    n = len(POLICIES)
+
+    # Policies: a softmax per position over its legal cells on the board and one entry for all legal cells outside.
+    logits = spatial[:, :n].masked_fill((codes & LEGAL).eq(0)[:, None], -math.inf)
+    far = out['far'].float().masked_fill(b.far_cells.eq(0)[:, None], -math.inf)
+    top = far.detach().index_reduce(0, sample, logits.detach(), 'amax').clamp_min(-1e9)
+    total = (far-top).exp().index_add(0, sample, (logits-top[sample]).exp())
+    normaliser = top+total.log()
+    head = b.entry_head % 3
+    heads = len(replay.HEADS)
+    gathered = torch.zeros(b.samples*heads, device=spatial.device).index_add(0, b.entry_head, spatial[b.entry_cell, head]*b.entry_prob)
+    outside = torch.where(b.far > 0, far[:, :heads].clamp_min(-1e9), 0)*b.far
+    entropy = normaliser[:, :heads]-gathered.view(-1, heads)-outside    # cross entropies [samples, HEADS]
+    first = head == 0
+    softened = torch.where(first, b.entry_prob, 0)**.25
+    far_soft = b.far[:, 0]**.25
+    mass = far_soft.index_add(0, b.entry_head//heads, softened).clamp_min(1e-9)
+    soft = normaliser[:, 3]-(torch.zeros_like(mass).index_add(0, b.entry_head//heads, spatial[b.entry_cell, 3]*softened)
+                             + torch.where(far_soft > 0, far[:, 3].clamp_min(-1e9), 0)*far_soft)/mass
+    own = b.weight[:, 0]*b.policy_scale
+
+    # Values
+    value = F.binary_cross_entropy_with_logits(out['value'].float(), b.value, reduction='none')
+    value_weight = b.value_weight*b.value_scale[:, None]
+
+    # Where stones will stand, on cells empty now; the cells of the six that ended the game, on all cells.
+    when, left = b.when.int(), b.remaining[sample]
+    mine = (when <= left) | ((when-left-1) % 4 >= 2)    # my remaining stones, then two of the opponent, two of mine, ...
+    empty = ((codes & (OWN | OPPONENT | CROP)) == CROP).float()
+    maps = spatial[:, n:]
+    target = torch.stack([(when > 0) & (when <= h) & (mine if k == 0 else ~mine) for h in (6, 20) for k in (0, 1)], 1).float()
+    cells = F.binary_cross_entropy_with_logits(maps[:, :4], target, reduction='none')*empty[:, None]
+    occupancy = torch.zeros(b.samples, 4, device=spatial.device).index_add(0, sample, cells)/100
+    horizon = b.known[:, [0, 0, 1, 1]]
+    winner = b.known[:, 2]
+    line = ((codes & LINE) > 0)[:, None] & torch.stack((winner > 0, winner < 0), 1)[sample]
+    inside = strip.mask[:, None].float()
+    lines = F.binary_cross_entropy_with_logits(maps[:, 4:], line.float(), reduction='none')*inside
+    lines = torch.zeros(b.samples, 2, device=spatial.device).index_add(0, sample, lines)/100
+
+    parts = dict(policy=(entropy[:, 0], own, s.policy), partner=(entropy[:, 1], b.weight[:, 1], s.partner),
+                 reply=(entropy[:, 2], b.weight[:, 2], s.reply), soft=(soft, own, s.soft),
+                 value=(value[:, 0], value_weight[:, 0], s.value),
+                 averages=(value[:, 1:], value_weight[:, 1:], s.averages),
+                 occupancy=(occupancy, horizon, s.occupancy), line=(lines, winner.abs()[:, None].expand(-1, 2), s.line))
+    loss, stats = 0., {}
+    for name, (losses, weight, scale) in parts.items():
+        summed = (losses*weight).sum()
+        loss = loss+scale*summed
+        stats[name] = summed.detach(), weight.sum()
+    return loss, stats
+
+
+# Optimiser
+
+def orthogonalise(x, steps=5):
+    """The nearest semi-orthogonal matrix of each [k, m, n] matrix, roughly: Newton-Schulz iterations with Muon's
+    coefficients leave the singular values between about 0.7 and 1.2."""
+    wide = x.shape[1] <= x.shape[2]
+    x = x if wide else x.mT
+    x = x/x.norm(dim=(1, 2), keepdim=True).clamp_min(1e-12)
+    for _ in range(steps):
+        gram = x @ x.mT
+        x = 3.4445*x+(-4.7750*gram+2.0315*gram @ gram) @ x
+    return x if wide else x.mT
+
+
+class Muon:
+    """Muon with Nesterov momentum on the convolution, pooling and hidden matrices, AdamW on the other parameters. An
+    orthogonal update is scaled to a root mean square of 0.2*lr per element, so both rates have the same meaning."""
+
+    def __init__(self, model, momentum=.95):
+        named = dict(model.named_parameters())
+        self.matrices = {}
+        for name, p in named.items():
+            if name.split('.')[-1] in ('conv1', 'conv2') or name.endswith(('pool.weight', 'hidden.weight')):
+                self.matrices.setdefault(tuple(p.flatten(1).shape), []).append((name, p))
+        chosen = {name for group in self.matrices.values() for name, _ in group}
+        rest = [p for name, p in named.items() if name not in chosen]
+        self.momentum = momentum
+        self.buffers = {shape: torch.zeros(len(group), *shape, device=group[0][1].device) for shape, group in self.matrices.items()}
+        self.vectors = torch.optim.AdamW([dict(params=[p for p in rest if p.ndim > 1], decay=True),
+                                          dict(params=[p for p in rest if p.ndim < 2], decay=False)],
+                                         betas=(.9, .98), fused=rest[0].is_cuda)
+
+    @torch.no_grad()
+    def step(self, lr, vector_lr, weight_decay):
+        for shape, group in self.matrices.items():
+            grad, buffer = torch.stack([p.grad.flatten(1) for _, p in group]), self.buffers[shape]
+            buffer.mul_(self.momentum).add_(grad)
+            update = orthogonalise(grad.add_(buffer, alpha=self.momentum))
+            parameters = [p for _, p in group]
+            torch._foreach_mul_(parameters, 1-lr*weight_decay)
+            torch._foreach_add_(parameters, [u.view_as(p) for u, p in zip(update, parameters)], alpha=-.2*lr*math.sqrt(max(shape)))
+        for group in self.vectors.param_groups:
+            group['lr'], group['weight_decay'] = vector_lr, weight_decay if group['decay'] else 0.
+        self.vectors.step()
+
+    def state_dict(self):
+        return dict(buffers={f'{m}x{n}': b for (m, n), b in self.buffers.items()}, vectors=self.vectors.state_dict())
+
+    def load_state_dict(self, state):
+        for (m, n), buffer in self.buffers.items():
+            buffer.copy_(state['buffers'][f'{m}x{n}'])
+        self.vectors.load_state_dict(state['vectors'])
+
+
+def rate(step, s):
+    """Learning rate over its peak at `step` of a cycle: linear warm-up, then a cosine to `floor`."""
+    if step < s.warmup:
+        return (step+1)/s.warmup
+    return s.floor+(1-s.floor)*.5*(1+math.cos(math.pi*(step-s.warmup)/max(1, s.steps-s.warmup)))
+
+
+# Runs
+
+class Learner:
+    def __init__(self, run, device='cuda'):
+        self.run, self.device = Path(run), torch.device(device)
+        self.s = Settings(**json.loads((self.run/'config.json').read_text()))
+        state = torch.load(self.run/'state.pt', map_location='cpu', weights_only=True)
+        kernels = 'fused' if self.device.type == 'cuda' else 'reference'
+        self.model = hexnet2.from_checkpoint(state['model'], self.device, kernels)
+        self.average = hexnet2.from_checkpoint(state['average'], self.device, kernels).requires_grad_(False)
+        self.optimiser, self.at = Muon(self.model), state['step']
+        if state['optimiser']:
+            self.optimiser.load_state_dict(state['optimiser'])
+
+    def save(self):
+        """The whole training state, replaced atomically."""
+        from hexnet import save_file
+        save_file(self.run/'state.pt', dict(step=self.at, model=hexnet2.checkpoint(self.model), average=hexnet2.checkpoint(self.average),
+                                            optimiser=self.optimiser.state_dict()))
+
+    def log(self, **values):
+        with open(self.run/'log.jsonl', 'a', encoding='utf-8') as file:
+            file.write(json.dumps(dict(step=self.at, time=round(time.time()), **values))+'\n')
+        print(json.dumps(dict(step=self.at, **values)), flush=True)
+
+    def step(self, item, lr):
+        """One update from a rendered batch; returns the gradient norm and the summed statistics."""
+        totals = {}
+        for p in self.model.parameters():
+            p.grad = None
+        for boards, policy, value in item:
+            b = Batch(boards, policy, value, self.device)
+            loss, stats = objective(self.model.heads(b.strip), b, self.s)
+            (loss/self.s.batch).backward()
+            for name, (total, weight) in stats.items():
+                a = totals.setdefault(name, [0., 0.])
+                a[0], a[1] = a[0]+total, a[1]+weight
+        for p in self.model.parameters():    # a head without targets in this batch
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+        norm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.s.clip))
+        if math.isfinite(norm):
+            self.optimiser.step(self.s.lr*lr, self.s.vector_lr*lr, self.s.weight_decay)
+            with torch.no_grad():
+                decay = min(self.s.ema, (self.at+1)/(self.at+10))
+                torch._foreach_lerp_(list(self.average.parameters()), list(self.model.parameters()), 1-decay)
+        self.at += 1
+        return norm, totals
+
+    def train(self, steps=None, log_every=50, save_every=1000, stop=lambda: False):
+        """Finish the current cycle, or `steps` steps of it; exports and validates at the end of the cycle."""
+        s, store = self.s, replay.Store(self.s.store)
+        feed, end = Feed(store, s, self.at), (self.at//s.steps+1)*s.steps
+        if steps is not None:
+            end = min(end, self.at+steps)
+        seen, skipped, waited, sums, t = 0, 0, 0., {}, time.time()
+        try:
+            while self.at < end and not stop():
+                w = time.time()
+                item = next(feed)
+                waited += time.time()-w
+                norm, totals = self.step(item, rate(self.at % s.steps, s))
+                seen, skipped = seen+s.batch, skipped+(not math.isfinite(norm))
+                for name, (total, weight) in totals.items():
+                    a = sums.setdefault(name, [0., 0.])
+                    a[0], a[1] = a[0]+total, a[1]+weight
+                if self.at % log_every == 0 or self.at == end:
+                    self.log(lr=s.lr*rate((self.at-1) % s.steps, s), norm=round(norm, 3), skipped=skipped,
+                             **{k: round(float(a)/max(float(b), 1e-9), 4) for k, (a, b) in sums.items()},
+                             rate=round(seen/(time.time()-t)), waiting=round(waited/(time.time()-t), 3))
+                    if skipped > log_every//5:
+                        raise FloatingPointError(f'{skipped} updates since the last log had no finite gradient')
+                    seen, skipped, waited, sums, t = 0, 0, 0., {}, time.time()
+                if self.at % save_every == 0:
+                    self.save()
+        finally:
+            feed.close()
+        self.save()
+        if self.at % s.steps == 0:
+            folder = self.run/'checkpoints'
+            folder.mkdir(exist_ok=True)
+            hexnet2.save_model(folder/f'{self.at}.pt', self.average)
+            self.log(validation=self.validate(store))
+
+    @torch.no_grad()
+    def validate(self, store, model=None):
+        """{part: metrics} of the averaged weights on a fixed sample of each part's held-out games."""
+        out, s = {}, self.s
+        model = (model or self.average).eval()    # drops weights packed before the last update
+        for i, part in enumerate(Part(**p) for p in s.parts):
+            sources = [x for x in store.meta['sources'] if fnmatch.fnmatchcase(x, part.source)]
+            rows = np.concatenate([store.rows(x, policy=part.searched, validation=True, fraction=s.held_out) for x in sources])
+            rng = np.random.default_rng((s.seed, 1 << 21, i))
+            rows = np.sort(rng.permutation(rows)[:s.validation])
+            sums = {}
+            for k in range(0, len(rows), s.batch):
+                part_rows = rows[k:k+s.batch]
+                boards = store.render(part_rows, rng.integers(0, 12, len(part_rows)), margin=s.margin, max_cells=s.max_cells)
+                for item in with_weights(boards, np.ones((len(part_rows), 2), np.float32), np.ones(len(part_rows), np.float32)):
+                    b = Batch(*item, self.device)
+                    heads = model.heads(b.strip)
+                    for name, (total, weight) in {**objective(heads, b, s)[1], **quality(heads, b)}.items():
+                        a = sums.setdefault(name, [0., 0.])
+                        a[0], a[1] = a[0]+float(total), a[1]+float(weight)
+            out[f'{i}:{part.source}'] = dict(rows=len(rows), **{k: round(a/b, 4) for k, (a, b) in sums.items() if b})
+        return out
+
+
+def quality(out, b):
+    """Validation only: policy divergence from the search, agreement on the best move, squared value errors."""
+    heads, sample = len(replay.HEADS), b.strip.layout.sample
+    entropy = torch.zeros(b.samples*heads, device=b.far.device).index_add(0, b.entry_head, torch.special.entr(b.entry_prob))
+    entropy = entropy.view(-1, heads)[:, 0]+torch.special.entr(b.far[:, 0])
+    has = b.weight[:, 0]
+    logits = out['spatial'][:, 0].float().masked_fill((b.strip.codes & LEGAL).eq(0), -math.inf)
+    best = torch.full((b.samples,), -math.inf, device=logits.device).index_reduce(0, sample, logits, 'amax')
+    first = b.entry_head % heads == 0
+    prob = torch.where(first, b.entry_prob, 0)
+    owner = b.entry_head//heads
+    most = torch.zeros(b.samples, device=logits.device).index_reduce(0, owner, prob, 'amax')
+    hit = first & (prob == most[owner]) & (prob > 0) & (logits[b.entry_cell] >= best[owner])
+    agree = torch.zeros(b.samples, device=logits.device).index_add(0, owner, hit.float()).clamp_max(1)
+    p = out['value'].float().sigmoid()
+    return dict(target_entropy=((entropy*has).sum(), has.sum()), best_move=((agree*has).sum(), has.sum()),
+                value_error=(((p[:, 0]-b.value[:, 0])**2*b.value_weight[:, 0]).sum(), b.value_weight[:, 0].sum()),
+                middle_error=(((p[:, 2]-b.value[:, 2])**2*b.value_weight[:, 2]).sum(), b.value_weight[:, 2].sum()))
+
+
+def initialise(run, source, settings, channels, blocks, pools, seed=0):
+    """Create a run whose network is `source` (a HexNet or HexNet2 checkpoint), grown to the given size."""
+    from hexnet import load_model, save_file
+    run = Path(run)
+    model = load_model(source)
+    model = model if isinstance(model, hexnet2.HexNet2) else hexnet2.convert(model)
+    if (channels, blocks) != (model.config.channels, model.config.blocks):
+        store = replay.Store(settings.store)
+        rng = np.random.default_rng(seed)
+        boards = max(store.render(rng.choice(store.rows(), 64, replace=False), rng.integers(0, 12, 64), max_cells=16000),
+                     key=lambda b: len(b.codes))
+        strip = Strip(Layout(boards.heights, boards.width), torch.from_numpy(boards.codes))
+        model = hexnet2.grow(model, strip, channels, blocks, pools, seed=seed)
+    run.mkdir(parents=True)
+    (run/'config.json').write_text(json.dumps(asdict(settings), indent=1), encoding='utf-8')
+    data = hexnet2.checkpoint(model)
+    save_file(run/'state.pt', dict(step=0, model=data, average=data, optimiser=None))
+    return model
+
+
+def main():
+    p = argparse.ArgumentParser(description='Train a hexnet2 network from a packed replay store.')
+    sub = p.add_subparsers(dest='command', required=True)
+    q = sub.add_parser('init')
+    q.add_argument('run'), q.add_argument('--source', required=True), q.add_argument('--store', required=True)
+    q.add_argument('--channels', type=int, default=160), q.add_argument('--blocks', type=int, default=16)
+    q.add_argument('--pools', default='', help='blocks to pool besides those of the source, comma-separated')
+    q.add_argument('--set', action='append', default=[], metavar='NAME=JSON', help='override a setting')
+    q = sub.add_parser('train')
+    q.add_argument('run'), q.add_argument('--cycles', type=int, default=1), q.add_argument('--steps', type=int)
+    args = p.parse_args()
+    if args.command == 'init':
+        overrides = {k: json.loads(v) for k, v in (x.split('=', 1) for x in args.set)}
+        model = initialise(args.run, args.source, Settings(args.store, **overrides), args.channels, args.blocks,
+                           [int(i) for i in args.pools.split(',') if i])
+        print(json.dumps(dict(asdict(model.config), parameters=sum(p.numel() for p in model.parameters()))))
+        return
+    for _ in range(args.cycles):
+        Learner(args.run).train(args.steps, stop=lambda: (Path(args.run)/'stop').exists())
+
+
+if __name__ == '__main__':
+    main()
