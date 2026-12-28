@@ -547,9 +547,10 @@ def initialise(run, source, settings, channels, blocks, pools=(), attention=(), 
     model = load_model(source)
     model = teacher = model if isinstance(model, hexnet2.HexNet2) else hexnet2.convert(model)
     if (channels, blocks, margin) != (model.config.channels, model.config.blocks, model.config.margin) or pools or attention:
-        store = replay.Store(settings.store)
-        rng = np.random.default_rng(seed)
-        boards = max(store.render(rng.choice(store.rows(), 64, replace=False), rng.integers(0, 12, 64), margin=margin, max_cells=16000),
+        store, rng = replay.Store(settings.store), np.random.default_rng(seed)
+        rows = np.unique(np.concatenate([Part(**p).rows(store, settings.held_out) for p in settings.parts]))
+        rows = rng.choice(rows, 64, replace=False)
+        boards = max(store.render(rows, store.tighten(rows, rng.integers(0, 12, 64)), margin=margin, max_cells=16000),
                      key=lambda b: len(b.codes))
         strip = Strip(Layout(boards.heights, boards.width), torch.from_numpy(boards.codes))
         model = hexnet2.grow(model, strip, channels, blocks, pools, attention, margin=margin, seed=seed)
