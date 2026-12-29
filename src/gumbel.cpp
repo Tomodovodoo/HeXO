@@ -54,6 +54,12 @@ std::shared_ptr<const Moves> shared_moves(const Board& board){
 // same identity as dense_selfplay.position_key.
 struct Key { uint64_t a=0,b=0;bool operator==(const Key&)const=default; };
 struct KeyHash { size_t operator()(const Key& k)const {return size_t(k.a^mix(k.b));} };
+// The x that `mix` turned into y.
+constexpr uint64_t unmix(uint64_t y) {
+ y=(y^(y>>31)^(y>>62))*0x319642b2d24d8ec3ULL;y=(y^(y>>27)^(y>>54))*0x96de1b173f119089ULL;
+ return (y^(y>>30)^(y>>60))-0x9e3779b97f4a7c15ULL;
+}
+static_assert(unmix(mix(0x123456789abcdefULL))==0x123456789abcdefULL);
 std::pair<Key,Key> keys(const Board& board) {
  Key position{mix(board.player*3+board.remaining+17),mix(board.player*3+board.remaining+71)};
  for(auto [cell,p]:board.cells){auto h=CellHash{}(cell);position.a+=mix(h^mix(p+1));position.b+=mix(h+mix(p+911));}
@@ -392,9 +398,9 @@ struct GameStore {
  size_t expanded=0;  // no less than the expanded nodes in the store; evict counts them when it passes the limit
  // Nodes discarded so far, and that count when evict last swept expired index entries.
  uint64_t released=0,swept=0;
- // Lost positions of a mover with one stone left: how often one was learnt, and a bit by key for each, so that a node
- // looks up only the moves that may lead to one.
- uint64_t half_losses=0;std::bitset<1<<16> half_lost;
+ // Lost positions of a mover with one stone left: how often one was learnt, the latest of them, number n at n modulo
+ // their size, and a bit by key for each (Tree::inherit_half_losses).
+ uint64_t half_losses=0;std::array<Key,512> latest_halves{};std::bitset<1<<16> half_lost;
  std::unordered_map<const void*,std::vector<Node*>> pins;
  // A native owner may observe installed evidence, `evidence_game` being its number for this game. Workers never call this.
  void* evidence_owner=nullptr;void (*evidence)(void*,Tree&,const Path&)=nullptr;size_t evidence_game=0;
@@ -623,22 +629,29 @@ struct Tree : Settings {
  }
  // Losing after A with one stone left proves every A,B continuation lost.
  // At the sibling half-turn after B, mark A without materializing all pairs.
- // Only new half-turn loss evidence rescans the existing legal edge list.
+ // A node looks at the losses learnt since it last did. The key of a loss gives the stone that would lead to it from the
+ // turn's start, if there is one. When too many were learnt, the node looks up its actions instead.
  void inherit_half_losses(Node& node) {
   if(state->scheduler_owner && !scheduler_owned)return;
   if(!graph || !node.expanded || node.remaining!=1 || !node.stones || node.losses_seen==state->half_losses)return;
-  node.losses_seen=state->half_losses;bool changed=false;
+  const uint64_t seen=std::exchange(node.losses_seen,state->half_losses);bool changed=false;
   const auto old=CellHash{}(node.first);const int p=node.player;const uint64_t a=mix(p+1),b=mix(p+911);
   const Key before{node.position.a-mix(old^a),node.position.b-mix(old+b)};
-  for(int i=0;i<node.size();++i){
-   const auto h=CellHash{}(node.action(i));const uint64_t other=before.a+mix(h^a);
-   if(!state->half_lost[other%state->half_lost.size()])continue;
-   auto found=outcomes.find({other,before.b+mix(h+b)});
-   if(found==outcomes.end() || found->second.winner==p || found->second.distance<2)continue;
+  auto inherit=[&](int i,const Key& half){
+   auto found=outcomes.find(half);
+   if(found==outcomes.end() || found->second.winner==p || found->second.distance<2)return;
    const auto& loss=found->second;
    // The alternate half-turn includes one remaining defender placement, just
    // as this edge does. A different response can only use a shorter distance.
    changed|=node.prove(i,loss.winner,loss.distance,true);
+  };
+  const auto& latest=state->latest_halves;
+  if(node.losses_seen-seen<=latest.size())for(uint64_t n=seen;n<node.losses_seen;++n){
+   const Key& half=latest[n%latest.size()];const uint64_t h=unmix(half.a-before.a)^a;
+   if(mix(h+b)==half.b-before.b)for(int i=0;i<node.size();++i)if(CellHash{}(node.action(i))==h)inherit(i,half);
+  }else for(int i=0;i<node.size();++i){
+   const auto h=CellHash{}(node.action(i));const uint64_t other=before.a+mix(h^a);
+   if(state->half_lost[other%state->half_lost.size()])inherit(i,{other,before.b+mix(h+b)});
   }
   if(changed){settle(node);learn(node);revise(node);}
  }
@@ -867,7 +880,8 @@ struct Tree : Settings {
   auto [o,added]=outcomes.try_emplace(position,outcome);
   auto changed_loss=[&](){
    if(outcome.winner==outcome.player || outcome.stones<=0 || outcome.stones%2)return;
-   ++state->half_losses;state->half_lost.set(position.a%state->half_lost.size());
+   state->latest_halves[state->half_losses++%state->latest_halves.size()]=position;
+   state->half_lost.set(position.a%state->half_lost.size());
   };
   if(added){changed_loss();return true;}
   auto& old=o->second;bool changed=false;
