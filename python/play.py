@@ -3493,11 +3493,22 @@ class Session:
                             raise ValueError(f'Engine file changed since the batch started: {path}')
                     entry = {k: Path(v) if k in ('path', 'model', 'engine', 'library') else v for k, v in source.items()
                              if k in ('kind', 'path', 'command', 'cwd', 'model', 'engine', 'library', 'mirrored',
-                                      'libraries')}
+                                      'libraries', 'q_range_floor')}
                     entry.update(id=seat['engine'], name=source.get('name', seat['name']), presets=PRESETS[source['kind']],
                                  badge=source.get('badge', source['kind']))
                     if seat['checkpoint'] is not None:
-                        entry['checkpoints'] = [seat['checkpoint']]
+                        previous = registry.get(seat['engine'], {})
+                        current = self.entries.get(seat['engine'], {})
+                        if not previous and source['kind'] == 'bubble' and current.get('path') == entry['path']:
+                            previous = current
+                        entry['checkpoints'] = list(dict.fromkeys([*previous.get('checkpoints', ()), seat['checkpoint']]))
+                        # Two seats may play different networks of one engine id: keep both, by checkpoint.
+                        networks = previous.get('networks', {})
+                        if source['kind'] == 'six' and source['command'][1:2] == ['--net']:   # see command_of
+                            entry['command'] = [source['command'][0], *source['command'][3:]]
+                            entry['networks'] = networks | {seat['checkpoint']: source['command'][2]}
+                        elif source['kind'] == 'strix':
+                            entry['networks'] = networks | {seat['checkpoint']: source['model']}
                     registry[seat['engine']] = entry
                 number = len(results)+1
                 current_path = directory / 'current.json'
