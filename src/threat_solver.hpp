@@ -211,6 +211,8 @@ class Solver {
   // The position. Stones may go down in any order and for either player. What the table knows
   // stays useful from one position to the next.
   void clear();
+  // Drops what the table knows, so that the next report depends on its position alone.
+  void clear_table();
   void play(Cell c, int player);
   void undo();
   // Moves to a game record in the standard turn order, replaying only what differs. Any vector of

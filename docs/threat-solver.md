@@ -101,6 +101,12 @@ are never visited again. The solver gets n nodes for the opponent's win, n for t
 win. A stone never helps the other side, so when the position before had a win for neither, only the side that just placed a
 stone is asked again.
 
+A search with a thread to itself, as in a timed turn or on the play page, leaves this work to other threads
+(`src/gumbel_scouts.hpp`). They study a new position while the network evaluates it, so such a search has both answers at the
+first visit. A process keeps up to four of these threads, a quarter of its processors. A question starts with an empty
+table, so its answer does not depend on who gives it, and the search thread answers the questions that nobody has taken in
+time. At 256 simulations this takes 37% of the search thread's time off each evaluation.
+
 - **A win or a loss** ends the simulation with its exact value. A search graph also records what the winning turn says about
   the positions after either of its stones.
 - **A threat** leaves the search only the cells of `keep`. With one stone left every other move is marked lost, with its
@@ -164,7 +170,7 @@ the solver at every first visit:
 | Asking at the first visit to a position, not the second | -5 ± 16 | +26% |
 | Trying defences with two stones left against any threat | +8 ± 16 | +8% |
 
-With the solver the search threads spend about twice as long on each evaluation as without it.
+With the solver the search threads of self-play spend about twice as long on each evaluation as without it.
 
 ## Tests and benchmarks
 

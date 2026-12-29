@@ -179,7 +179,9 @@ Each game graph has one mutation owner at a time. Independent games may use
 parallel native workers; a producer owns its pools until service close.
 Selection and installation phases finish before control/proof delivery mutates
 the same graph. CPU solver workers own immutable jobs and private solver
-instances. They return answers; they do not modify graph nodes.
+instances. They return answers; they do not modify graph nodes. The same holds for
+the threads that study new positions for a single game with the threat solver
+([threat-solver.md](threat-solver.md)).
 
 Python configures, loads models, launches captured inference, collects fenced
 outputs and writes actor data. Per-leaf selection, encoding, keys, deduplication,
@@ -599,6 +601,7 @@ separately from the backed-up `node_value`.
 | Bulk native feeding, deduplication, encoding, cache, packed results | `src/gumbel_feed.cpp`, `src/gumbel_batch.cpp` |
 | Independent producers, broker queue, completion ownership, retirement | `src/gumbel_broker.hpp`, `src/gumbel_parallel.hpp` |
 | CPU frontier, immutable jobs, scoped facts, native/external workers, endpoint replay | `src/gumbel_proof.cpp` |
+| Threads that study a single game's new positions | `src/gumbel_scouts.hpp` |
 | Search pools, proof and inference adapters | `python/hybrid_scheduler.py`, `python/native_dense.py` |
 | Hybrid actor data/lifecycle | `python/hybrid_selfplay.py`, `python/dense_selfplay.py` |
 | CUDA capacities and tail packing | `python/hexnet_graphs.py` |

@@ -200,6 +200,11 @@ void Solver::clear() {
   outside_ = 0;
 }
 
+void Solver::clear_table() {
+  std::fill(table_.begin(), table_.end(), Entry{});
+  pool_.clear();
+}
+
 // Centres the 59 usable rows and columns on the stones.
 void Solver::frame() {
   const Word band = (Word{1} << (reach + 1)) - 1;

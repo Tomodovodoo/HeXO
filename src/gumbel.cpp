@@ -4,6 +4,7 @@
 #include "gumbel_feed.hpp"
 #include "thread_error.hpp"
 #include "threat_solver.cpp"
+#include "gumbel_scouts.hpp"
 #include <atomic>
 #include <memory>
 #include <memory_resource>
@@ -307,8 +308,9 @@ private:
  }
 };
 // A pending leaf: its history, its legal moves in sorted order and, with tactics, the side to move's completions
-// (own) and the opponent's (threats), both restricted to fully legal ones, and what the threat solver says (study).
-struct Path { Node* leaf=nullptr;hexo::threat::Report report;std::vector<std::pair<Node*,int>> edges;std::vector<Cell> history;std::shared_ptr<const Moves> legal;int player=0,remaining=1,round_slot=-1,round_id=-1;std::vector<std::vector<Cell>> own,threats; };
+// (own) and the opponent's (threats), both restricted to fully legal ones, and what the threat solver says (study), or the
+// question that another thread may be answering (scout).
+struct Path { Node* leaf=nullptr;hexo::threat::Report report;std::shared_ptr<Study> study;std::vector<std::pair<Node*,int>> edges;std::vector<Cell> history;std::shared_ptr<const Moves> legal;int player=0,remaining=1,round_slot=-1,round_id=-1;std::vector<std::vector<Cell>> own,threats; };
 std::optional<packing::Crop> crop(const Path& path);
 struct Summary { int n=0,count=1;bool blind=false;double q=0,value=0;Key position;std::vector<uint64_t> excluded;std::vector<std::pair<int,uint64_t>> policy_credits;double policy_floor=0,policy_q=0; };
 struct ColouredCell {Cell cell;int player;bool operator==(const ColouredCell&)const=default;};
@@ -394,6 +396,7 @@ struct GameStore {
  std::unordered_map<Key,Summary,KeyHash> evicted_stats;
  std::unique_ptr<Archive> archive;Tree* primary=nullptr;
  std::unique_ptr<hexo::threat::Solver> solver;  // for all views of the game (Tree::study)
+ Scouts* scouts=nullptr;  // study new positions while the network evaluates them (Tree::scout)
  size_t limit=0;uint64_t clock=0;int64_t evicted=0;void* scheduler_owner=nullptr;
  size_t expanded=0;  // no less than the expanded nodes in the store; evict counts them when it passes the limit
  // Nodes discarded so far, and that count when evict last swept expired index entries.
@@ -1242,18 +1245,35 @@ struct Tree : Settings {
   prepare_root();
  }
  using Found=hexo::threat::Verdict;
+ // What the threat solver may spend on the position `path` leads to: `times` threat_nodes for the opponent's win, as many for
+ // trying defences and four times as many for the mover's own win. A stone never helps the other side, so after a calm
+ // position only the side that just placed one can have a new win.
+ hexo::threat::Budget allowance(const Path& path,int times)const {
+  const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(times);const Node* before=path.edges.empty()?nullptr:path.edges.back().first;
+  const bool calm=before && before->calm,same=calm && before->player==path.player;
+  return {calm && !same?0:4*nodes,same?0:nodes,nodes};
+ }
+ // The solver that a game keeps has a small table, which stays in the processor's cache while many games take turns.
+ hexo::threat::Solver& solver(){
+  auto& kept=state->solver;if(!kept)kept=std::make_unique<hexo::threat::Solver>(Study::bits);return *kept;
+ }
  // Asks the threat solver about the position `path` leads to, which nobody can win within this turn: who wins by fours, and
- // which actions stop the opponent from it. It gets `times` threat_nodes for the opponent's win, as many for trying defences
- // and four times as many for the mover's own win. A stone never helps the other side, so after a calm position only the side
- // that just placed one can have a new win.
+ // which actions stop the opponent from it.
  void study(Path& path,int times){
-  // The table that a game keeps is small, so that it stays in the processor's cache while many games take turns.
-  auto& kept=state->solver;std::unique_ptr<hexo::threat::Solver> large;
-  if(times>1)large=std::make_unique<hexo::threat::Solver>(12);else if(!kept)kept=std::make_unique<hexo::threat::Solver>(9);
-  auto& solver=large?*large:*kept;auto& report=path.report;const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(times);
-  const Node* before=path.edges.empty()?nullptr:path.edges.back().first;const bool calm=before && before->calm,same=calm && before->player==path.player;
-  solver.sync(path.history);report=solver.analyse(path.player,path.remaining,{calm && !same?0:4*nodes,same?0:nodes,nodes});
-  path.leaf->studied=times;path.leaf->calm=report.verdict==Found::unknown && !report.threatened;
+  std::unique_ptr<hexo::threat::Solver> large;if(times>1)large=std::make_unique<hexo::threat::Solver>(12);
+  auto& asked=large?*large:solver();
+  asked.sync(path.history);path.report=asked.analyse(path.player,path.remaining,allowance(path,times));note(path,times);
+ }
+ // Has a pending leaf below the root studied by another thread, if there are any. Its evaluation brings the answer (materialize).
+ void scout(int request){
+  if(!state->scouts || !solves())return;
+  auto& path=requests.at(request);if(path.edges.empty())return;
+  path.study=std::make_shared<Study>();auto& study=*path.study;
+  study.history=path.history;study.player=path.player;study.remaining=path.remaining;study.budget=allowance(path,1);state->scouts->ask(path.study);
+ }
+ // Takes the solver's report on the position `path` leads to.
+ void note(Path& path,int times){
+  auto& report=path.report;path.leaf->studied=times;path.leaf->calm=report.verdict==Found::unknown && !report.threatened;
   // The solver does not know that a stone needs another within eight cells. A cell out of reach is no action yet, and the
   // turn's first stone may bring it within reach of the second.
   const auto& legal=*path.legal;
@@ -1496,6 +1516,7 @@ struct Tree : Settings {
   // A retained proven loss covers every legal continuation even if this node had not needed expansion yet.
   if(node.exact_winner>=0 && node.exact_winner!=node.player)node.presume({node.exact_winner,node.distance,true,true});
   if(tactics)classify(path,node);
+  if(path.study){path.report=Scouts::report(*path.study,solver());note(path,1);}
   if(solves())heed(path,node);
   if(at_root && root_noise>0 && root_concentration>0)draw_noise();
   if(graph){
@@ -1672,6 +1693,7 @@ const Path& pending(void* tree,int request){
  return found->second;
 }
 Leaf leaf(void* tree,int request){const auto& path=pending(tree,request);return {crop(path),path.remaining,path.legal};}
+void waits(void* tree,int request){static_cast<Tree*>(tree)->scout(request);}
 void evaluate(void* tree,int request,const feeding::PredictionPtr& prediction){
  auto& t=*static_cast<Tree*>(tree);t.fulfill(request,prediction);t.trim_archive(false,false);
 }
