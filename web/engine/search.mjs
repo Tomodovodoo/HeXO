@@ -2,7 +2,7 @@
  * owner (src/gumbel_owner.cpp, the hybrid scheduler) that schedules their searches and proof frontier. */
 import {nextTask} from './tasks.mjs';
 
-export const GRAPH_LIMIT = 4096;  // expanded nodes a GameGraph keeps between searches (neural_search.GRAPH_LIMIT)
+export const GRAPH_LIMIT = 4096;  // expanded nodes a GameGraph keeps between searches, about 6 KB each
 
 export class Native {
   /** The static page, search and inference workers can all instantiate one
