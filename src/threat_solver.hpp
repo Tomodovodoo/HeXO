@@ -47,14 +47,40 @@ constexpr Word covered(Word windows) {
 }
 
 struct alignas(64) Line {
-  Word stones[2]{};
-  Word count[2][3]{};  // bit i of plane k: bit k of the number of stones in window i
+  // One player's stones, and the windows with none, one, two, three and four or five of them.
+  struct Side {
+    Word stones = 0;
+    Word count[3]{};  // bit i of plane k: bit k of the number of stones in window i
 
-  Word open(int p) const { return ~(count[!p][0] | count[!p][1] | count[!p][2]); }
-  Word four(int p) const { return count[p][2] & open(p); }  // four or five
-  Word three(int p) const { return count[p][1] & count[p][0] & ~count[p][2] & open(p); }
-  Word two(int p) const { return count[p][1] & ~count[p][0] & ~count[p][2] & open(p); }
-  Word one(int p) const { return count[p][0] & ~count[p][1] & ~count[p][2] & open(p); }
+    void put(unsigned at) {
+      stones |= Word{1} << at;
+      Word carry = holding(at);
+      for (Word& plane : count) {
+        const Word next = plane & carry;
+        plane ^= carry, carry = next;
+      }
+    }
+    void lift(unsigned at) {
+      stones &= ~(Word{1} << at);
+      Word carry = holding(at);
+      for (Word& plane : count) {
+        const Word next = ~plane & carry;
+        plane ^= carry, carry = next;
+      }
+    }
+    Word none() const { return ~(count[0] | count[1] | count[2]); }
+    Word one() const { return count[0] & ~count[1] & ~count[2]; }
+    Word two() const { return count[1] & ~count[0] & ~count[2]; }
+    Word three() const { return count[1] & count[0] & ~count[2]; }
+    Word four() const { return count[2]; }
+  };
+  Side side[2];
+
+  // The same without a stone of the opponent's.
+  Word one(int p) const { return side[p].one() & side[!p].none(); }
+  Word two(int p) const { return side[p].two() & side[!p].none(); }
+  Word three(int p) const { return side[p].three() & side[!p].none(); }
+  Word four(int p) const { return side[p].four() & side[!p].none(); }
 };
 static_assert(sizeof(Line) == 64);
 
@@ -71,9 +97,23 @@ class Board {
   void take(Id c, int player, const Summary& before) { lift(c, player), at = before; }
   void lift(Id c, int player);  // leaves the summary to the caller
 
+  // An attack of p's together with the answer to it. It refreshes each line of the summary once, and only what a search for
+  // p's win reads: not the opponent's threes and twos. Taking the turn back restores all of it.
+  struct Turn {
+    explicit Turn(const Summary& now) : before(now) {}
+    Summary before;
+    int size = 0;
+    struct {
+      Line::Side* side;
+      Word was[4];
+    } kept[12];
+  };
+  void put(const Id (&attack)[2], const Id (&answer)[2], int p, Turn& turn);
+  void take(const Turn& turn);
+
   bool empty(Id c) const {
     const Line& line = lines[0][c >> 6];
-    return !((line.stones[0] | line.stones[1]) >> (c & 63) & 1);
+    return !((line.side[0].stones | line.side[1].stones) >> (c & 63) & 1);
   }
   bool fours(int p) const { return at.four[p][0] | at.four[p][1] | at.four[p][2]; }
 

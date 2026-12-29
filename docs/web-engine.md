@@ -21,7 +21,7 @@ preset's simulations are the owner's work per stone, counted as completed simula
 spends them in one of the served page's two ways (`FOCUSED` and `WIDE` in `worker.mjs`,
 [play.md](play.md#how-bubble-searches)). WebAssembly and WebGPU through 1,024 simulations per stone use the focused
 search: one view, quantum 128 and eight root samples. Larger WebGPU searches use the wide schedule. Both select
-below the root by PUCT (1.8, urgency 0.7) and ask the [threat solver](threat-solver.md) about every new position.
+below the root by PUCT (1.8, urgency 0.7) and ask the [threat solver](threat-solver.md) about every position they return to.
 Playing chooses the highest improved-policy move, as in league evaluation; actors use Gumbel for training. With
 solver nodes above 0 the owner's proof frontier runs concurrently at 0.1 owner-time share; no preliminary win,
 threat or defence checks delay ordinary search. Zero solver nodes means no proof work. Deep Solve explicitly

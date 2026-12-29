@@ -121,7 +121,7 @@ class NeuralSearch:
     root's Gumbel draws; at 0 the root searches the moves of highest logit, for playing rather than training.
     `puct` c > 0 selects below the root by value + c * prior * sqrt(1 + node visits) / (1 + move visits) instead of
     the improved policy; a move without a value counts as its node's less `urgency` * sqrt(prior mass of the visited
-    moves). With `tactics`, `threat_nodes` n > 0 has the threat solver study every new position before the network sees it,
+    moves). With `tactics`, `threat_nodes` n > 0 has the threat solver study the root and every position the search returns to,
     with a budget of n nodes (docs/threat-solver.md). `root_noise` e in [0, 1) is the
     uniform share of the root's candidate sampling: Gumbel-top-k draws the root samples from (1 - e) p + e / N over
     the N eligible moves instead of the prior p, while halving, the final choice and the policy target keep p.

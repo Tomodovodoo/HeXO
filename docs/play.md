@@ -315,8 +315,8 @@ over up to eight views: the position itself and positions below it that its own 
 placements down. Each view searches in slices of 32 simulations, draws up to 16 root candidates anew for each,
 and has a whole halving round in flight at once. The simulations of a wide search are neural work spent around
 its position, not visits at the root alone. In both, PUCT selects below the root
-([neural-search.md](neural-search.md)) and the [threat solver](threat-solver.md) studies every new position
-before the network. When it proves the turn, the page draws the line to six in a row.
+([neural-search.md](neural-search.md)) and the [threat solver](threat-solver.md) studies the root and
+every position the search returns to. When it proves the turn, the page draws the line to six in a row.
 
 Matches of a small network on the CPU, focused against wide with as many simulations (95 percent):
 

@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -25,6 +26,8 @@ Point point(const Solver& s, Id c) {
 }
 
 // ---------------------------------------------------------------------------------------------
+
+bool same(const Board& a, const Board& b) { return !std::memcmp(a.lines, b.lines, sizeof a.lines); }
 
 void board(std::mt19937_64& rng) {
   for (int round = 0; round < 200; ++round) {
@@ -56,8 +59,35 @@ void board(std::mt19937_64& rng) {
         }
     while (!s.placed_.empty()) s.undo();
     CHECK(!s.board_.at.hash);
-    for (const auto& axis : s.board_.lines)
-      for (const Line& l : axis) CHECK(!(l.stones[0] | l.stones[1] | l.count[0][0] | l.count[0][1] | l.count[0][2] | l.count[1][0] | l.count[1][1] | l.count[1][2]));
+    CHECK(same(s.board_, Board{}));
+  }
+}
+
+// A whole turn at once against its stones one by one, and the board before it against the one after it was taken back.
+void whole_turns(std::mt19937_64& rng) {
+  for (int round = 0; round < 2000; ++round) {
+    const Position at = scatter(rng, 4 + int(rng() % 40), 6 + int(rng() % 5));
+    Solver s(4);
+    at.load(s), s.frame();
+    const int p = int(rng() % 2);
+    Id cell[4];
+    for (int i = 0; i < 4; ++i)
+      do cell[i] = Id(rng() % 4096);
+      while (!s.inside(cell[i]) || !s.board_.empty(cell[i]) || std::find(cell, cell + i, cell[i]) != cell + i);
+    if (rng() % 4 == 0) cell[1] = none;
+    const Board before = s.board_;
+    Board one = before, all = before;
+    for (int i = 0; i < 4; ++i)
+      if (cell[i] != none) one.put(cell[i], i < 2 ? p : !p);
+    Board::Turn turn(all.at);
+    all.put({cell[0], cell[1]}, {cell[2], cell[3]}, p, turn);
+    CHECK(same(one, all) && one.at.hash == all.at.hash);
+    for (int axis = 0; axis < 3; ++axis) {
+      CHECK(one.at.four[p][axis] == all.at.four[p][axis] && one.at.four[!p][axis] == all.at.four[!p][axis]);
+      CHECK(one.at.three[p][axis] == all.at.three[p][axis] && one.at.two[p][axis] == all.at.two[p][axis]);
+    }
+    all.take(turn);
+    CHECK(same(before, all) && !std::memcmp(&before.at, &all.at, sizeof all.at));
   }
 }
 
@@ -442,6 +472,7 @@ int main(int argc, char** argv) {
   frame();
   widening();
   board(rng);
+  whole_turns(rng);
   covers(rng);
   Tally tally;
   turns(rng, rounds, tally);
