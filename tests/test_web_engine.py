@@ -846,8 +846,8 @@ console.log(JSON.stringify([partial,proven(table,root,old,2)]));"""
         answer = node(dict(kind='proofs',history=history,ply=4,found=child,records=[(history[:-1],old)]))
         for shown in (answer['analysed'],answer['undone']['shown'],answer['quick']['shown'],answer['reloaded']):
             self.assertEqual(shown['proof'], dict(winner=0,plies=30,turns=8))
-            self.assertEqual(shown['moves'], [[0,1],[0,2]])
-            self.assertEqual(shown['pv'], [[0,1,0,1],[0,2,0,2]])
+            self.assertEqual(sorted(shown['moves']), [[0,1],[0,2]])   # a search may start the turn with either stone
+            self.assertEqual(shown['pv'], [[*move,0,i+1] for i,move in enumerate(shown['moves'])])
 
     def test_shorter_complete_line_reaches_parent_even_with_the_same_padded_bound(self):
         root = [[0,0],[0,1]]
