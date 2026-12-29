@@ -33,6 +33,11 @@ bind('hxg_done', C.c_int, ptr)
 bind('hxg_tactics', C.c_int, ptr, C.c_int)
 bind('hxg_graph', C.c_int, ptr, C.c_int)
 bind('hxg_q_range_floor', C.c_int, ptr, C.c_double)
+bind('hxg_gumbel_scale', C.c_int, ptr, C.c_double)
+bind('hxg_puct', C.c_int, ptr, C.c_double)
+bind('hxg_urgency', C.c_int, ptr, C.c_double)
+bind('hxg_threat_nodes', C.c_int, ptr, C.c_double)
+bind('hxg_forced_line', C.c_int, ptr, C.c_int, C.c_int, C.c_int, ptr)
 bind('hxg_root_noise', C.c_int, ptr, C.c_double)
 bind('hxg_root_concentration', C.c_int, ptr, C.c_double)
 bind('hxg_root_temperature', C.c_int, ptr, C.c_double)
@@ -67,8 +72,12 @@ if hasattr(native, 'hxg_view'):
     bind('hxg_view_counters', None, ptr, ptr)
     bind('hxg_root_credits', C.c_int, ptr, ptr)
 HOLD = -3  # hxg_next: the search waits at its armed hold
-GRAPH_LIMIT = 4096  # expanded nodes a GameGraph keeps between searches, about 56 KB each at 640 legal moves
+GRAPH_LIMIT = 4096  # expanded nodes a GameGraph keeps between searches, about 7 KB each at 640 legal moves
 PV_DROP = .05       # completed-Q fall (value units, -1 to 1) of the chosen stone that sends a checked search back
+# How a tree searches (see NeuralSearch): each setting with its native setter.
+SETTINGS = {name: getattr(native, 'hxg_'+name) for name in (
+    'q_range_floor', 'gumbel_scale', 'puct', 'urgency', 'threat_nodes', 'root_noise', 'root_concentration',
+    'root_temperature', 'round_barrier', 'round_overlap')}
 
 def checked(ok):
     if not ok:
@@ -76,7 +85,7 @@ def checked(ok):
 
 
 def edge_bytes():
-    """Bytes the edge memory of every native game in this process holds (legal-action buffers and edge states)."""
+    """Bytes the graphs of every native game in this process hold: legal moves, their evaluations and action states."""
     return int(native.hxg_edge_bytes())
 
 class EvaluationCache:
@@ -108,7 +117,12 @@ class EvaluationCache:
 
 class NeuralSearch:
     """One native tree. `q_range_floor` is the least Q range of the completed-Q rescale (0 keeps mctx's
-    min-max rescale); it applies to every search and policy target of the tree. `root_noise` e in [0, 1) is the
+    min-max rescale); it applies to every search and policy target of the tree. `gumbel_scale` multiplies the
+    root's Gumbel draws; at 0 the root searches the moves of highest logit, for playing rather than training.
+    `puct` c > 0 selects below the root by value + c * prior * sqrt(1 + node visits) / (1 + move visits) instead of
+    the improved policy; a move without a value counts as its node's less `urgency` * sqrt(prior mass of the visited
+    moves). With `tactics`, `threat_nodes` n > 0 has the threat solver study every new position before the network sees it,
+    with a budget of n nodes (docs/threat-solver.md). `root_noise` e in [0, 1) is the
     uniform share of the root's candidate sampling: Gumbel-top-k draws the root samples from (1 - e) p + e / N over
     the N eligible moves instead of the prior p, while halving, the final choice and the policy target keep p.
     `root_concentration` c > 0 replaces the uniform 1 / N by KataGo's shaped Dirichlet noise, drawn once per search
@@ -120,11 +134,11 @@ class NeuralSearch:
     payload/index byte allowance (at least 64 KiB); it does not bound allocator residency or the active graph.
     `archive_forward` releases opposite-colour conflicts with the primary played board at safe owner points;
     leave it false when retaining analysis for undo. `round_barrier` keeps sampled root candidates fixed
-    within each halving round while permitting concurrent work across visit layers; default false."""
+    within each halving round while permitting concurrent work across visit layers; default false. `settings` are
+    those named above and `round_overlap`, as `configure` takes them."""
     def __init__(self, evaluator, model_version, history=(), seed=0, cache=None,
-                 tactics=False, proof_solver=None, proof_ms=100, graph=False, q_range_floor=0., root_noise=0.,
-                 root_concentration=0., limit=None, archive_bytes=0, archive_forward=False, round_barrier=False,
-                 root_temperature=1., round_overlap=0):
+                 tactics=False, proof_solver=None, proof_ms=100, graph=False, limit=None, archive_bytes=0,
+                 archive_forward=False, **settings):
         if not model_version:
             raise ValueError('A model version is required')
         self.evaluator, self.model_version = evaluator, model_version
@@ -143,12 +157,7 @@ class NeuralSearch:
                 checked(native.hxg_archive(self.ptr, int(archive_bytes)))
             if archive_forward:
                 checked(native.hxg_archive_forward(self.ptr, 1))
-            checked(native.hxg_q_range_floor(self.ptr, q_range_floor))
-            checked(native.hxg_root_noise(self.ptr, root_noise))
-            checked(native.hxg_root_concentration(self.ptr, root_concentration))
-            checked(native.hxg_root_temperature(self.ptr, root_temperature))
-            checked(native.hxg_round_barrier(self.ptr, int(round_barrier)))
-            checked(native.hxg_round_overlap(self.ptr, int(round_overlap)))
+            self.configure(**settings)
             for point in history:
                 self.advance(point)
         except Exception:
@@ -159,6 +168,13 @@ class NeuralSearch:
         if self.ptr:
             native.hxg_free(self.ptr)
             self.ptr = None
+
+    def configure(self, **settings):
+        """Change how this tree searches, from its next search on; its other settings stay."""
+        for name, value in settings.items():
+            if name not in SETTINGS:
+                raise TypeError(f'Unknown search setting {name}')
+            checked(SETTINGS[name](self.ptr, value))
 
     def advance(self, action):
         q, r = action
@@ -377,16 +393,12 @@ class GameGraph(NeuralSearch):
     and reads its stored child's value, so a search at a later position moves the values of every earlier position
     that reaches it, and each playout also counts as a visit of every stored edge along the root's history. `at(history)` moves the root to any position, stored or new; `advance` keeps the siblings of the played stone. Between
     searches at most `limit` expanded nodes are kept (0: no bound), the least recently used leaves leaving first.
-    `search(..., pv_check=f)` adds the principal-variation check (Recheck)."""
+    `search(..., pv_check=f)` adds the principal-variation check (Recheck). `options` are NeuralSearch's."""
 
     def __init__(self, evaluator, model_version, history=(), seed=0, cache=None, tactics=False, proof_solver=None,
-                 proof_ms=100, q_range_floor=0., root_noise=0., root_concentration=0., limit=GRAPH_LIMIT, archive_bytes=0,
-                 archive_forward=False, round_barrier=False, root_temperature=1., round_overlap=0):
+                 proof_ms=100, *, limit=GRAPH_LIMIT, **options):
         super().__init__(evaluator, model_version, history, seed, cache, tactics, proof_solver, proof_ms,
-                         q_range_floor=q_range_floor, root_noise=root_noise, root_concentration=root_concentration,
-                         root_temperature=root_temperature,
-                         limit=limit, archive_bytes=archive_bytes,
-                         archive_forward=archive_forward, round_barrier=round_barrier, round_overlap=round_overlap)
+                         limit=limit, **options)
 
     def at(self, history):
         """Move the root to the position after `history`, keeping every node's statistics."""
@@ -442,11 +454,11 @@ class GameGraph(NeuralSearch):
         return dict(zip(('nodes', 'expanded', 'evicted', 'limit', 'summaries', 'outcomes'), map(int, out)))
 
     def memory(self):
-        """{nodes, edges: the stored nodes' legal actions, bytes, peak_bytes: what the game's edge memory holds now
-        and at most so far} (native hxg_memory). Call between searches."""
-        out = np.zeros(4, np.int64)
+        """{nodes, edges: the stored nodes' legal actions, bytes: what the graph holds for them} (native hxg_memory).
+        Call between searches."""
+        out = np.zeros(3, np.int64)
         native.hxg_memory(self.ptr, out.ctypes.data)
-        return dict(zip(('nodes', 'edges', 'bytes', 'peak_bytes'), map(int, out)))
+        return dict(zip(('nodes', 'edges', 'bytes'), map(int, out)))
 
     def archive(self):
         """Dormant evidence payload, estimated index bytes and reuse counts; excludes pool overhead/RSS."""
@@ -504,6 +516,16 @@ class GameGraph(NeuralSearch):
         result.update({key: sum(p[key] for p in passes) for key in ('completed', 'evaluated', 'cache_hits', 'elapsed_ms')},
                       pv_check=check.summary())
         return result
+
+
+def forced_line(history, winner, plies):
+    """The placements that finish the open game `history`, which `winner` wins by fours within `plies`: the winner's turns
+    as the threat solver plays them, answered by the defence that holds out longest (docs/threat-solver.md). Every position
+    on the way is won within what is left of `plies`. Empty when the solver finds no such win."""
+    stones, out = np.asarray(history, np.int64).reshape(-1, 2), np.empty((max(1, plies), 2), np.int64)
+    count = native.hxg_forced_line(stones.ctypes.data, len(stones), winner, plies, out.ctypes.data)
+    checked(count >= 0)
+    return [tuple(map(int, cell)) for cell in out[:count]]
 
 
 def player_of(length):

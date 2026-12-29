@@ -1,6 +1,7 @@
 """Hybrid-scheduler self-play: played roots through persistent native graph owners and one GPU queue."""
 from collections import deque
 import numpy as np
+from dense_config import search_options
 from hybrid_scheduler import SearchPool, InferenceService, ProofWorkers
 from dense_selfplay import record_network_values
 from neural_search import checked, native
@@ -283,7 +284,7 @@ class HybridGames:
         placeholders = {}
         for index,game in enumerate(self.games):
             s = game.settings
-            source = model.tree([],game.seed+index,s.tactics,s.search_graph,s.q_range_floor,s.graph_nodes)
+            source = model.tree([],game.seed+index,s.tactics,s.search_graph,s.graph_nodes,**search_options(s))
             if s.hybrid_round_barrier:
                 checked(native.hxg_round_barrier(source.ptr, 1))
             placeholders[index] = source
@@ -622,7 +623,7 @@ class ActorEngine:
 
     def account(self):
         service = self.engine.service
-        current = (service.stats()['launched_rows'],service.calls,service.full_calls)
+        current = (service.stats()['launched_rows'],*service.batches())
         a,b,c = (x-y for x,y in zip(current,self.accounted))
         self.evals += a;self.calls += b;self.full_calls += c
         self.accounted = current
@@ -642,10 +643,11 @@ class ActorEngine:
             raise ValueError('Resume the hybrid actor before stepping')
         if self.engine is None:
             s = self.settings
-            self.engine = HybridGames(self.slots,dynamic=True,producers=s.hybrid_producers,
+            producers, share = s.producers
+            self.engine = HybridGames(self.slots,dynamic=True,producers=producers,
                 quantum=s.hybrid_quantum,views=s.hybrid_views,depth=s.hybrid_depth,
                 cache=s.cache_positions,batch_size=s.leaf_batch,proof_workers=s.hybrid_proof_workers,
-                slice_ms=s.hybrid_proof_slice_ms,progress=self.progress,model_producers=s.hybrid_model_producers,
+                slice_ms=s.hybrid_proof_slice_ms,progress=self.progress,model_producers=share,
                 proof_budget=s.hybrid_proof_budget,proof_stamps=s.hybrid_proof_stamps,proof_floor=s.hybrid_proof_floor)
         finished = self.engine.step()
         self.account()

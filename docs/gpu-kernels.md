@@ -6,6 +6,19 @@
 
 Kernel dimensions are runtime arguments, so an actor compiles four kernels once and reuses them from `~/.triton/cache` (or `TRITON_CACHE_DIR`) for every batch and crop size.
 
+## Flat engine
+
+The flat engine evaluates a frozen model's packed search batches on CUDA kernels written for the whole network, without PyTorch in the loop. Actors, the evaluator, timed players and the play page use it wherever it runs (`hexnet_flat.available`), whatever `--net-kernels` says. A batch is one dense run of the crop cells of its positions: crops of any size share it, and no cell is padding. It takes HexNets of 96 channels with pre-activation blocks and a line convolution in every block, and [strip networks](strip-networks.md) of 96 channels (`hexnet_flat.supports`). Other networks run on their modules, and so does every network on the CPU or on a GPU the kernels do not compile for, which a warning reports.
+
+- `python/hexnet_flat.cu` holds the kernels and their data layout. Hex convolutions run on tensor cores with binary16 operands and accumulators. Each block loads the stretch of cells its outputs can see into shared memory once and gathers every tap from there. The line convolution, pooling and both heads are plain binary16 and binary32 code.
+- `python/hexnet_flat.py` packs the weights into the kernels' layout and compiles the source with the NVRTC library PyTorch ships, once per GPU architecture and head size, into the Triton cache folder.
+- `src/hexnet_cuda.cpp` copies a batch into pinned memory, launches it through the CUDA driver on a stream of its own and decodes the results into the search's batch. For a strip network it leaves out the cells beyond the network's border, and a legal cell out there gets its share of the logit they have in common. It holds no Python lock, so the search threads keep working during a pass. A pass takes up to 65,536 cells; larger batches run as several.
+- `src/inference_launcher.cpp` keeps a search service (`hybrid_scheduler.InferenceService`) supplied where every network has the engine. It has a thread for every batch that may be in flight, two by default. Each takes a batch from the queue, launches it, waits for it, decodes it and hands the predictions back, so one packs or decodes while the GPU computes for the other, and neither waits for Python. They run at a higher priority than the searches, because every search waits for them and they mostly sleep.
+
+A batch with a crop too wide for the kernels' shared memory runs on the modules too. Each loaded model's pass buffers take 43 MB of GPU memory next to its weights.
+
+Over 5,564 recorded self-play roots, its values differ from the single-precision network's by at most 0.032 on the scale from -1 to 1, and the divergence between searched policy and prior by at most 0.043 nats.
+
 ## Measured on the RTX 3070 Ti
 
 Paired reference/fused/fused/reference windows on frozen real inputs, with the training run sharing the card.
@@ -18,6 +31,15 @@ Paired reference/fused/fused/reference windows on frozen real inputs, with the t
 | Learner samples/s (batch 256, full training step) | 442.6 | 652.7 | 1.47x |
 | Actor positions/s, fused with CUDA graphs, batch 128 | 671 | 1051 | 1.57x |
 
+Self-play with 256-simulation full searches, 96 games and the 10-block, 96-channel network, before and after the flat engine with the card to itself:
+
+| Work | Fused with CUDA graphs | Flat engine | Gain |
+|---|---:|---:|---:|
+| Actor placements/s | 28.7 | 129 | 4.5x |
+| Actor evaluated positions/s | 4,131 | 18,031 | 4.4x |
+
+The search code changed between these two runs as well (shared moves and evaluations, legal moves from bit rows); the kernels need it to be fed.
+
 Fused outputs match the reference within two bf16 epsilons on every check, including a real 256-row training step's gradients, model and EMA tensors.
 
 ## Enable
@@ -27,7 +49,7 @@ python -m pip install triton-windows==3.6.0.post26
 python python/bubble.py train --run runs/bubble --net-kernels fused
 ```
 
-On Linux install `triton` instead. The [Windows wheel](https://github.com/triton-lang/triton-windows) bundles its compiler; no CUDA toolkit or MSVC is needed. Started by hand, the learner, actors and evaluator each take `--net-kernels fused`, and the actors `--cuda-graphs`.
+On Linux install `triton` instead. The [Windows wheel](https://github.com/triton-lang/triton-windows) bundles its compiler; no CUDA toolkit or MSVC is needed. Started by hand, the learner, actors and evaluator each take `--net-kernels fused` and the actors `--cuda-graphs`. The flat engine needs no flag.
 
 ## Reproduce
 

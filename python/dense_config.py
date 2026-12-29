@@ -6,9 +6,11 @@ Run files and launch commands are documented in docs/dense-training.md.
 import argparse
 from dataclasses import dataclass, asdict, field, fields, replace
 import json
+import os
 from pathlib import Path
 import time
 
+from dense_stats import PROTOCOL_DEFAULTS
 from legacy.train import write_json
 
 SCHEMA = 'hexo-dense-run-v1'
@@ -34,6 +36,22 @@ class ModelSettings:
 HYBRID_GAME_GRAPH = 1024
 
 
+# Settings of actors and evaluation that a search tree takes by name (neural_search.NeuralSearch).
+SEARCH = 'q_range_floor', 'gumbel_scale', 'puct', 'urgency', 'threat_nodes'
+
+
+def search_options(settings):
+    """The SEARCH settings that `settings` has, as a tree's keywords."""
+    return {name: getattr(settings, name) for name in SEARCH if hasattr(settings, name)}
+
+
+def check_search(settings):
+    if not 0 <= settings.q_range_floor <= 2:
+        raise ValueError('q_range_floor must lie in [0, 2]')
+    if any(not 0 <= value < float('inf') for value in search_options(settings).values()):
+        raise ValueError(f'{", ".join(SEARCH[1:])} must be finite and nonnegative')
+
+
 @dataclass(frozen=True)
 class ActorSettings:
     games_in_flight: int = 128
@@ -42,10 +60,13 @@ class ActorSettings:
     native_packing: bool = False # native crop packing/output decoding; requires native_feed
     hybrid_scheduler: bool = True # persistent native owners, one model-keyed inference queue; False: neural_search trees
     hybrid_round_barrier: bool = False # explicit root sets, drain only before halving
-    hybrid_producers: int = 4
-    hybrid_model_producers: int = 1 # producers splitting each model's actor slots, within hybrid_producers
-    hybrid_quantum: int = 32
-    hybrid_views: int = 8
+    # Threads that search, and how many of them split one model's games. 0 chooses (producers): half the logical processors,
+    # and half of those threads, so that a new network's games start while the last games of the old one finish. With
+    # historical games it is a quarter, which leaves room for two opponents.
+    hybrid_producers: int = 0
+    hybrid_model_producers: int = 0
+    hybrid_quantum: int = 128
+    hybrid_views: int = 1
     hybrid_depth: int = 8
     hybrid_proof_workers: int = 12 # most CPU proof workers shared by every producer's live games
     hybrid_proof_floor: int = 2 # fewest serving proof workers when the GPU waits for rows (hybrid_selfplay.ProofSizer); at or above hybrid_proof_workers fixes the count
@@ -57,7 +78,7 @@ class ActorSettings:
     full_fraction: float = .25   # KataGo playout-cap randomization share
     full_turns: bool = False     # a turn's second stone repeats its first stone's full or cheap draw
     search_budget_jitter: float = 0. # uniform fractional band around each full/cheap budget; keeps its mean
-    solver_free_fraction: float = 0. # per-game hybrid cohort without frontier proofs or certificate reuse
+    solver_free_fraction: float = 0. # per-game hybrid cohort without threat solver, frontier proofs or certificate reuse
     # Deep-side self-play cohort: in a game drawn with probability deep_fraction (own-model games only), one random
     # side makes every search full, at deep_multiplier times full_sims (same jitter band) with deep_root_samples
     # (0 = root_samples). It plays the attacks the other side misjudges; both sides train.
@@ -70,7 +91,10 @@ class ActorSettings:
     tactics: bool = True         # exact win/must-block classification inside the tree
     search_graph: bool = False   # share transposed turn contexts and proven positions (neural_search graph)
     search_choice: str = 'gumbel'  # final move: Gumbel score or highest improved search policy ('policy')
-    q_range_floor: float = 0.    # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
+    q_range_floor: float = .3    # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
+    puct: float = 1.8            # > 0: PUCT with this constant selects below the root (neural_search)
+    urgency: float = .7          # PUCT's first-play reduction (neural_search)
+    threat_nodes: int = 64       # with tactics, what the threat solver may spend on a new position (neural_search); 0 = no solver
     root_noise: float = 0.       # full searches' noise share of root sampling, [0, 1) (neural_search); 0 = prior
     root_noise_concentration: float = 0.  # 0: uniform noise; > 0: shaped Dirichlet noise of this total concentration
     # Full searches' root sampling temperature (dense_selfplay.root_temperature): root_temperature_early at ply 0,
@@ -164,6 +188,12 @@ class ActorSettings:
     cuda_graphs: bool = False  # reuse bounded CUDA graphs for frozen fused actor models
 
     @property
+    def producers(self):
+        """The threads that search and how many of them split one model's games."""
+        threads = self.hybrid_producers or min(16, max(2, (os.cpu_count() or 2)//2))
+        return threads, self.hybrid_model_producers or max(1, threads//(4 if self.historical_fraction else 2))
+
+    @property
     def graph_nodes(self):
         """Expanded nodes each game graph keeps: game_graph, or HYBRID_GAME_GRAPH for a hybrid actor at 0."""
         return self.game_graph or (HYBRID_GAME_GRAPH if self.hybrid_scheduler else 0)
@@ -178,7 +208,7 @@ class ActorSettings:
                 raise ValueError('deep_multiplier makes the deep search budget or graph cap overflow a native int')
         if self.hybrid_round_barrier and not self.hybrid_scheduler:
             raise ValueError('hybrid_round_barrier requires hybrid_scheduler')
-        if not 1 <= self.hybrid_producers <= 16 or not 4 <= self.hybrid_quantum <= 128 or not 1 <= self.hybrid_views <= 64 or not 1 <= self.hybrid_depth <= 32:
+        if not 0 <= self.hybrid_producers <= 16 or not 4 <= self.hybrid_quantum <= 128 or not 1 <= self.hybrid_views <= 64 or not 1 <= self.hybrid_depth <= 32:
             raise ValueError('Invalid hybrid scheduler producer, quantum, view or depth setting')
         if (not 0 <= self.hybrid_proof_workers <= 16 or not 1 <= self.hybrid_proof_floor <= 16
                 or not 0 < self.hybrid_proof_slice_ms <= 1000 or not 0 < self.hybrid_proof_budget <= 1):
@@ -188,9 +218,10 @@ class ActorSettings:
                      self.solver_deep_nodes,self.solver_leaf_nodes))):
             raise ValueError('hybrid_scheduler uses frontier slices instead of legacy solver budgets, PV checks or '
                              'certificate line rows; set hybrid_scheduler to false for those')
-        if not 1 <= self.hybrid_model_producers <= self.hybrid_producers:
+        producers, share = self.producers
+        if not 1 <= share <= producers:
             raise ValueError('hybrid_model_producers must lie between one and hybrid_producers')
-        if self.hybrid_scheduler and self.historical_fraction and self.hybrid_producers<2*self.hybrid_model_producers:
+        if self.hybrid_scheduler and self.historical_fraction and producers < 2*share:
             raise ValueError('Hybrid historical games require two models of producers within hybrid_producers')
         if self.hybrid_scheduler and (not 1<=self.games_in_flight<=1024 or not 1<=self.leaf_batch<=1024):
             raise ValueError('Hybrid game slots and inference batches must lie in [1, 1024]')
@@ -206,8 +237,7 @@ class ActorSettings:
             raise ValueError('search_budget_jitter must lie in [0, 1)')
         if not 0 <= self.solver_free_fraction <= 1 or self.solver_free_fraction and not self.hybrid_scheduler:
             raise ValueError('solver_free_fraction must lie in [0, 1] and requires hybrid_scheduler')
-        if not 0 <= self.q_range_floor <= 2:
-            raise ValueError('q_range_floor must lie in [0, 2]')
+        check_search(self)
         if not 0 <= self.root_noise < 1:
             raise ValueError('root_noise must lie in [0, 1)')
         if not 0 <= self.root_noise_concentration < float('inf'):
@@ -346,12 +376,18 @@ class EvaluationSettings:
     evidence_share: float = .25   # posterior: most of the pool evidence games may take while a decision is pending
     previous_games: int = 0       # vs the previous rated checkpoint of the variant, only while idle; 0 = never
     sims: int = 64
-    root_samples: int = 16
+    root_samples: int = 8
     max_plies: int = 256
     tactics: bool = True
     search_graph: bool = False    # share transposed turn contexts and proven positions (neural_search graph)
     search_choice: str = 'policy'  # final move: highest improved search policy or Gumbel score
     q_range_floor: float = 0.     # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
+    # The root's Gumbel draws (neural_search): 1 samples its candidates, 0 takes the best, which is stronger but plays the
+    # same game again whenever two checkpoints meet twice in one opening.
+    gumbel_scale: float = 1.
+    puct: float = 1.8             # > 0: PUCT with this constant selects below the root (neural_search)
+    urgency: float = .7           # PUCT's first-play reduction (neural_search)
+    threat_nodes: int = 64        # with tactics, what the threat solver may spend on a new position (neural_search); 0 = no solver
     anchor_every: int = 5         # the champion owes anchor_games more vs Seal per N checkpoints rated during its reign
     anchor_games: int = 100       # champion vs Seal, played before optional work; 0 = never
     anchor_session_games: int = 20  # most Seal anchor games before a pending trial gets its turn
@@ -423,8 +459,7 @@ class EvaluationSettings:
     def __post_init__(self):
         if self.search_choice not in ('gumbel', 'policy'):
             raise ValueError('search_choice must be gumbel or policy')
-        if not 0 <= self.q_range_floor <= 2:
-            raise ValueError('q_range_floor must lie in [0, 2]')
+        check_search(self)
         name = self.external_name
         if self.external_engine and (not name or name == 'seal' or name.rpartition('-')[2].isdigit() or
                                      not name[0].isalpha() or
@@ -450,7 +485,7 @@ class RunConfig:
 
 SECTIONS = dict(model=ModelSettings, actor=ActorSettings, learner=LearnerSettings, evaluation=EvaluationSettings)
 # Settings of earlier versions, ignored when a config or a checkpoint manifest is read.
-RETIRED = dict(evaluation=('round_games', 'model_cache', 'uncertainty_parity'),
+RETIRED = dict(actor=('flat_engine',), evaluation=('round_games', 'model_cache', 'uncertainty_parity'),
                learner=('policy_cache_mb', 'protect_steps', 'replace_interval', 'replace_margin', 'perturb'))
 # Settings older configs and manifests store under another name, read as their current one.
 RENAMED = dict(actor={'native_'+key: 'hybrid_'+key for key in ('scheduler', 'round_barrier', 'producers', 'model_producers',
@@ -483,9 +518,10 @@ def from_dict(data):
 
 
 def section(name, values):
-    """The SECTIONS[name] settings of dict `values`, without its RETIRED keys and with its RENAMED keys current."""
-    if name == 'evaluation' and 'search_choice' not in values:
-        values = dict(values, search_choice='gumbel')
+    """The SECTIONS[name] settings of dict `values`, without its RETIRED keys and with its RENAMED keys current. An
+    evaluation that does not name a PROTOCOL setting keeps the value its reports were played at, not today's default."""
+    if name == 'evaluation':
+        values = PROTOCOL_DEFAULTS | values
     renamed = RENAMED.get(name, {})
     return SECTIONS[name](**{renamed.get(k, k): v for k, v in values.items() if k not in RETIRED.get(name, ())})
 

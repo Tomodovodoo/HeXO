@@ -1,4 +1,5 @@
-/* The exported network (python/export_web.py) under ONNX Runtime Web: WebGPU when the device has it, else WebAssembly. */
+/* Bubble exports (python/export_web.py) run on WebGPU or on CPU through
+ * the packed SIMD kernel and, for other architectures, ONNX Runtime Web. */
 import {encode, features, CHANNELS} from './encode.mjs';
 import {cached, json, moduleUrl, pins} from './assets.mjs';
 import {LIMITS, stall} from './stages.mjs';
@@ -199,11 +200,16 @@ export function session(ort, graph, provider, stages) {
     graphOptimizationLevel: 'all', enableCpuMemArena: true, logSeverityLevel: 3}));
 }
 
-/** The model graphs for `precisions` that the Bubble manifest at `model` (a path under web/engine) pins. */
-export async function modelFiles(precisions, model = 'model/manifest.json') {
+/** The network files a load may read. A SIMD-capable export needs no ONNX
+ * runtime on CPU, including the fallback from a WebGPU session. */
+export async function modelFiles(precisions, model = 'model/manifest.json', provider, fallback = false) {
   const {data, local} = await json(model), folder = model.slice(0, model.lastIndexOf('/') + 1);
-  return {manifest: data, files: precisions.map(precision => {
-    const name = `bubble-${precision}.onnx`, {sha256, bytes} = data.files[name];
+  const simd = Boolean(data.files['bubble-simd.bin']);
+  const cpu = simd ? 'bubble-simd.bin' : 'bubble-fp32.onnx';
+  const names = provider === 'wasm' ? [cpu] : precisions.map(precision => `bubble-${precision}.onnx`);
+  if (fallback && !names.includes(cpu)) names.push(cpu);
+  return {manifest: data, simd, files: names.map(name => {
+    const {sha256, bytes} = data.files[name];
     return {path: folder + name, sha256, bytes, local};
   })};
 }
@@ -214,9 +220,16 @@ export class Network {
    * runtime() for its provider), reporting to `stages`. With two candidate precisions it times a batch of 16 under each
    * and keeps fp16 only when it is at least FASTER times quicker, since fp32 reproduces the server's evaluations.
    */
-  static async create({model = 'model/manifest.json', device, ort, stages}) {
+  static async create({model = 'model/manifest.json', device, ort, stages, native, threads, getRuntime}) {
     stages.enter('download');
-    const {manifest, files} = await modelFiles(device.precisions, model);
+    const {manifest, files, simd} = await modelFiles(device.precisions, model, device.provider);
+    if (simd && device.provider === 'wasm') {
+      const [{SimdNetwork}, bytes] = await Promise.all([import('./simd.mjs'), cached(files[0], stages.file(files[0].path))]);
+      stages.enter('session', 'wasm');
+      return stall('session', () => SimdNetwork.create(native, bytes, threads ?? deviceThreads(), manifest.model_version));
+    }
+    ort ??= await getRuntime();
+    stages.enter('download');
     const graphs = (await Promise.all(files.map(file => cached(file, stages.file(file.path))))).map(rectangularGraph);
     const networks = [];
     for (const [i, precision] of device.precisions.entries()) {

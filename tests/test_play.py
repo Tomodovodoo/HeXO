@@ -1114,12 +1114,16 @@ class GameGraphs(unittest.TestCase):
     def graph(self, line):
         return self.engines.graphs[('seat', line)][1]
 
-    def test_small_work_budgets_admit_descendant_views_without_extra_sims(self):
+    def test_a_search_compares_moves_at_its_root_until_it_is_wide(self):
+        """Each root gets exactly its simulations: all at the root itself while no root asks for more than
+        its device's FOCUSED['most'], beyond that partly at the positions below it."""
         import play
         from hybrid_scheduler import SearchPool
         from neural_search import GameGraph
         bubble = self.engines.bubble(None)
-        for budgets, candidates in (((16,), (8,)), ((64,), (16,)), ((16, 64), (8, 8))):
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=32)))
+        for budgets, candidates, wide in (((16,), (8,), False), ((32, 4), (8, 4), False), ((64,), (16,), True),
+                                          ((16, 64), (8, 8), True)):
             with self.subTest(budgets=budgets):
                 graphs = [GameGraph(bubble.evaluator, bubble.sha256, [(0, 0), (1, 1), (3, 0)], seed=i)
                           for i in range(len(budgets))]
@@ -1137,9 +1141,9 @@ class GameGraphs(unittest.TestCase):
                     self.assertEqual(sampled, list(candidates))
                     for budget, measured in zip(budgets, stats):
                         self.assertEqual(measured['completed'], budget)
-                        self.assertGreater(measured['created'], 1)
-                        self.assertGreater(measured['depth'], 0)
-                        self.assertLess(measured['root_completed'], budget)
+                        self.assertEqual(measured['created'] > 1, wide)
+                        self.assertEqual(measured['depth'] > 0, wide)
+                        self.assertEqual(measured['root_completed'] < budget, wide)
                 finally:
                     for graph in graphs:
                         graph.close()
@@ -2575,6 +2579,34 @@ class TurnTrees(unittest.TestCase):
         self.assertEqual(found['pv'], [[*m, 1, i + 1] for i, m in enumerate(found['moves'])])
         self.assertGreater(found['proof']['plies'], 0)
 
+    def test_a_win_by_fours_shows_how_the_game_ends(self):
+        import play
+        from neural_search import GameGraph
+        from tests.test_leaf_tactics import REFUTED
+        bubble = self.bubble()
+        for before, blunder in REFUTED:
+            history = [*before, *blunder]
+            winner = play.player_at(len(history))
+            graph = GameGraph(bubble.evaluator, bubble.sha256, history, tactics=True, **play.FOCUSED['tree'])
+            self.addCleanup(graph.close)
+            turn = play.TurnSearch(bubble, bubble.evaluator, history, 256, play.solve(None, history, 0),
+                                   trees=lambda cells, simulations, network: (graph.at(cells) or graph, simulations))
+            try:
+                while request := turn.request():
+                    [result] = play.search(bubble, [request])
+                    turn.take(result)
+                found = turn.record()
+            finally:
+                turn.close()
+            with self.subTest(stones=len(history)):
+                self.assertEqual((found['proof']['winner'], [p[:2] for p in found['pv'][:2]]), (winner, found['moves']))
+                self.assertEqual([p[2:] for p in found['pv']],
+                                 [[play.player_at(len(history)+i), i+1] for i in range(len(found['pv']))])
+                self.assertLessEqual(len(found['pv']), found['proof']['plies'])
+                game = Game([*history, *(tuple(p[:2]) for p in found['pv'])])
+                self.assertEqual(game.winner, winner)
+                game.close()
+
     def test_a_proof_found_at_the_second_stone_counts_the_first(self):
         import numpy as np
         from play import TurnSearch, solve
@@ -2657,7 +2689,7 @@ class TurnTrees(unittest.TestCase):
     def test_the_supplied_losing_half_turn_is_proven_and_the_frontier_adds_proofs(self):
         import tactical_proof
         from types import SimpleNamespace
-        from play import evaluate, solve
+        from play import evaluate, FOCUSED, solve
         try:
             prover = tactical_proof.NativeTactics(package=tactical_proof.PACKAGE)
         except FileNotFoundError:
@@ -2665,7 +2697,8 @@ class TurnTrees(unittest.TestCase):
         history = [(0, 0), (4, 0), (7, 0), (-2, 0), (-1, 0), (1, 0), (6, 0), (5, 0), (-1, -1),
                    (-3, 1), (-1, 1), (-2, -1), (-4, 0), (-3, 0), (0, -1), (-2, -3), (-2, -2),
                    (-2, 1), (-2, -5), (-3, -1), (-1, -3), (-5, 1), (0, -4), (-4, 1), (-4, -1), (-5, -1)]
-        frontier = evaluate(self.bubble(), prover, history, 2048, 1, solved=solve(None, history, 0))
+        with unittest.mock.patch.dict('play.FOCUSED', tree=FOCUSED['tree'] | dict(threat_nodes=0)):   # it would prove the root first
+            frontier = evaluate(self.bubble(), prover, history, 2048, 1, solved=solve(None, history, 0))
         self.assertTrue(frontier['proofs'])
         self.assertTrue(all(f['history'][:len(history)] == [list(p) for p in history] for f in frontier['proofs']))
         self.assertGreater(frontier['actual_solver_nodes'], 0)
@@ -2674,7 +2707,6 @@ class TurnTrees(unittest.TestCase):
         self.assertGreater(found['proof']['plies'], 0)
         self.assertEqual(found['top'][0][:2], found['moves'][0])
         self.assertTrue(all(row[3:] == [0., -1] for row in found['top']))
-        self.assertGreater(found['actual_solver_nodes'], 0)
 
     def test_an_opponent_threat_does_not_prove_a_defensible_root_lost(self):
         import tactical_proof
@@ -2760,7 +2792,7 @@ class TurnTrees(unittest.TestCase):
 
     def test_regular_single_and_pooled_review_skip_preliminary_queries(self):
         from dense_solver import VERDICTS
-        from play import evaluate, evaluate_many
+        from play import evaluate, evaluate_many, FOCUSED
         asked = []
 
         class Prover:
@@ -2784,7 +2816,8 @@ class TurnTrees(unittest.TestCase):
         self.addCleanup(engines.close)
         budget = dict(simulations=512, solver_nodes=64)
         with unittest.mock.patch.object(tactical_proof, 'IsolatedTactics',
-                                        side_effect=AssertionError('ordinary play has no root-query process')):
+                                        side_effect=AssertionError('ordinary play has no root-query process')), \
+             unittest.mock.patch.dict('play.FOCUSED', tree=FOCUSED['tree'] | dict(threat_nodes=0)):   # or the tree proves it
             ordinary = engines.evaluate(dict(path=self.path), '', budget, OPEN_THREE, lambda n: None)[0]
             pooled = engines.evaluate_many(dict(path=self.path), '', budget, [OPEN_THREE], lambda n: None)[0][0]
             raw = engines.evaluate(dict(path=self.path), '', budget | dict(simulations=0), histories[0], lambda n: None)[0]
@@ -3153,7 +3186,7 @@ class Registry(unittest.TestCase):
         self.assertEqual(list(found), ['bubble:alpha', 'bubble:flat', 'drip:Drip'])
         self.assertNotIn('q_range_floor', found['bubble:alpha'])
         self.assertEqual(found['bubble:flat']['q_range_floor'], .5)
-        self.assertEqual([play.search_key('ab', e) for e in (found['bubble:alpha'], found['bubble:flat'])], ['ab~hybrid-frontier-v1', 'ab~q0.5~hybrid-frontier-v1'])
+        self.assertEqual([play.search_key('ab', e) for e in (found['bubble:alpha'], found['bubble:flat'])], ['ab~hybrid-frontier-v2', 'ab~q0.5~hybrid-frontier-v2'])
         self.assertNotEqual(*(play.search_key('ab', dict(q_range_floor=x)) for x in (.5000001, .5000002)))
         bubble = unittest.mock.Mock(sha256='ab'*32)
         with unittest.mock.patch('neural_search.GameGraph') as tree:

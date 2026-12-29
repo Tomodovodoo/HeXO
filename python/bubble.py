@@ -39,22 +39,31 @@ def resolve_device(device):
 def commands(run, actors=4, dashboard_port=8766, seal=False, kernels=None, proof=True):
     """The command line of every service for `run`, as argument lists starting with the interpreter; the proof pass
     only when `proof`, since it needs the tactical solver build. `kernels` overrides the run's configured network
-    kernels only when given."""
+    kernels only when given. A run with a strip network (strip_live.py) gets its learner, which takes the GPU in turns
+    with the actors."""
     python = [sys.executable, '-u']
     net = ['--net-kernels', kernels] if kernels else []
     graphs = ['--no-cuda-graphs'] if kernels == 'reference' else []   # CUDA graphs exist only for fused kernels
     evaluator = [*python, str(PYTHON / 'dense_eval.py'), 'loop', '--run', str(run), *net]
     if not seal:
         evaluator += ['--eval-anchor-games', '0', '--no-eval-anchor-on-promotion', '--eval-anchor-target-halfwidth', '0']
+    strip = strip_run(run)
+    learner = ['strip_live.py', '--run', str(run), '--actors', str(actors)] if strip else ['dense_learn.py', '--run', str(run), *net]
     plan = dict(
-        learner=[*python, str(PYTHON / 'dense_learn.py'), '--run', str(run), *net],
-        actors=[*python, str(PYTHON / 'dense_selfplay.py'), '--run', str(run), '--processes', str(actors), *net, *graphs],
+        learner=[*python, str(PYTHON / learner[0]), *learner[1:]],
+        actors=[*python, str(PYTHON / 'dense_selfplay.py'), '--run', str(run), '--processes', str(actors), *net, *graphs,
+                *(['--phase-follow'] if strip else [])],
         evaluator=evaluator,
         proof=[*python, str(PYTHON / 'dense_solve.py'), '--run', str(run)],
         dashboard=[*python, str(PYTHON / 'dashboard.py'), '--run', str(run), '--port', str(dashboard_port)])
     if not proof:
         del plan['proof']
     return plan
+
+
+def strip_run(run):
+    """Whether strip_live.py trains the network of `run`."""
+    return (Path(run) / 'strip' / 'live.json').exists()
 
 
 def tactical_built():
@@ -247,6 +256,8 @@ class Launcher:
             if not tactical and any(budgets):
                 raise RuntimeError(f'{self.run} uses solver budgets but the tactical solver is not built; '
                                    'run python tools/build_tactical.py or set the solver_*_nodes settings to 0')
+        if strip_run(self.run):    # strip_live.py keeps the training state there and exports the first checkpoint
+            return
         # Play-only installs (variant `play`, weights without optimizer state) never count as a learner checkpoint.
         exports = (self.run / 'checkpoints' / self.variant()).glob('*/ema.pt')
         learner_files = ('model.pt', 'optimizer.pt', 'manifest.json')

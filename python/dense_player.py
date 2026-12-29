@@ -6,7 +6,8 @@ import sys
 
 class DensePlayer:
     """An exported dense checkpoint on a batched inference evaluator, its tactical solver when built, and the
-    hybrid search graph `timed_engine.hybrid_turn` keeps across turns."""
+    hybrid search graph `timed_engine.hybrid_turn` keeps across turns. The search's batches run on the flat engine
+    where it computes the network, else on CUDA graphs captured from the `fused` modules."""
 
     def __init__(self, run, device, tactical_package=None, model=None, net_kernels='fused'):
         self.run, self.device = run, device
@@ -61,15 +62,15 @@ class DensePlayer:
         if checkpoint == self.checkpoint:
             return
         import hexnet
+        import hexnet_flat
         from legacy.train import digest
         path = self.model_path or self.run/'checkpoints'/checkpoint/'ema.pt'
         if self.evaluator is not None:
             self.close()
             self.checkpoint = None
         model = hexnet.load_model(path, net_kernels=self.net_kernels)
-        self.evaluator = hexnet.DenseEvaluator(model, self.device, digest(path), max_batch=128,
-                                               cuda_graphs=self.net_kernels == 'fused')
-        self.evaluator.free = []  # Packed forwards own staging until their completion fence.
+        self.evaluator = hexnet.DenseEvaluator(model, self.device, digest(path), max_batch=128, flat=True,
+            cuda_graphs=self.net_kernels == 'fused' and not hexnet_flat.available(model, self.device))
         if self.evaluator.graph is not None:
             self.evaluator.graph.max_batch = 128
         self.checkpoint, self.model_sha256 = checkpoint, digest(path)

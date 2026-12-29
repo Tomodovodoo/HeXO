@@ -13,6 +13,7 @@ import torch
 import export_web
 import hexcrop
 import hexnet
+import hexnet2
 import play
 import tactical_proof
 from neural_search import EvaluationCache, GameGraph, NeuralSearch
@@ -114,14 +115,19 @@ class Export(unittest.TestCase):
 
     def test_graphs_match_the_reference_path(self):
         model = random_model()
-        with tempfile.TemporaryDirectory() as folder:
-            for name, half, tolerance in (('fp32.onnx', False, 1e-4), ('fp16.onnx', True, .1)):
-                export_web.export_onnx(model, Path(folder)/name, half)
-                worst = export_web.parity(model, Path(folder)/name, export_web.histories(every=13), half)
-                self.assertLess(max(worst.values()), tolerance, (name, worst))
-                rectangle = export_web.parity(model, Path(folder)/name, [[[4*i,0] for i in range(15)]],
-                                             half, rectangular=True)
-                self.assertLess(max(rectangle.values()), tolerance, (name, rectangle))
+        strips = hexnet2.keep(hexnet2.convert(model), (0, 2), 4).eval()
+        with torch.no_grad():
+            for parameter in strips.parameters():    # the inputs and the policy context that a HexNet lacks
+                parameter += .01*torch.randn_like(parameter)
+        for net in (model, strips):
+            with tempfile.TemporaryDirectory() as folder:
+                for name, half, tolerance in (('fp32.onnx', False, 1e-4), ('fp16.onnx', True, .1)):
+                    export_web.export_onnx(net, Path(folder)/name, half)
+                    worst = export_web.parity(net, Path(folder)/name, [[], *export_web.histories(every=13)], half)
+                    self.assertLess(max(worst.values()), tolerance, (name, worst))
+                    rectangle = export_web.parity(net, Path(folder)/name, [[[4*i,0] for i in range(15)]],
+                                                 half, rectangular=True)
+                    self.assertLess(max(rectangle.values()), tolerance, (name, rectangle))
 
 
 def page(job):
@@ -807,8 +813,8 @@ console.log(JSON.stringify(out));"""
     def test_frontier_certificate_is_visible_before_the_first_stone_and_after_reload(self):
         from tests.test_tactical_proof import LATE_WIN
         history = [list(p) for p in LATE_WIN] + [[-1, -11]]
-        # One root node leaves the proof to the owner's frontier, whose records the turn returns.
-        found = node(dict(kind='worker-turn', adapter=True, history=history, simulations=512, nodes=1))
+        # One root node and no threat solver leave the proof to the owner's frontier, whose records the turn returns.
+        found = node(dict(kind='worker-turn', adapter=True, history=history, simulations=512, nodes=1, threatNodes=0))
         self.assertEqual(found['proof']['winner'], 0)
         self.assertGreater(len(found['pv']), 5)
         self.assertIn(dict(history=history, winner=0, plies=found['proof']['plies'], pv=found['pv']), found['proofs'])
@@ -1142,6 +1148,25 @@ class Loading(unittest.TestCase):
 
 
 class Bundle(unittest.TestCase):
+    @unittest.skipUnless(BUILT, 'needs node and gumbel.wasm')
+    def test_simd_strip_matches_pytorch_on_active_and_far_cells(self):
+        torch.manual_seed(19)
+        net = hexnet2.HexNet2(hexnet2.Config(blocks=2, pools='1')).eval()
+        with torch.no_grad():
+            for parameter in net.parameters():
+                parameter.add_(.025*torch.randn_like(parameter))  # include the line, pool, context and both heads
+        histories = [[], NINE_STONES, [[0, 0], [1, 0], [0, 1], [6, 0]], [[4*i, 0] for i in range(10)]]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/export_web.SIMD_FILE
+            self.assertTrue(export_web.export_simd(net, path))
+            results = node(dict(kind='simd', file=str(path), histories=histories))
+        with torch.inference_mode():
+            for history, result in zip(histories, results, strict=True):
+                sample = hexcrop.encode(history, rectangular=True)
+                expected = net(torch.from_numpy(sample.planes[None]).float())
+                np.testing.assert_allclose(result['logits'], expected['policy'][0].numpy()[sample.cells], atol=.01, rtol=0)
+                self.assertAlmostEqual(result['q'], np.tanh(expected['value_logit'].item()/2), delta=.002)
+
     def test_worker_cannot_return_more_endpoints_than_requested(self):
         request=dict(history=[[0,0]],attacker='mover',neural_frontier=1)
         endpoint=dict(path=[[1,0]],reason=0)
@@ -1211,10 +1236,12 @@ class Bundle(unittest.TestCase):
         self.assertEqual((answer['proof']['installed'],answer['proof']['active'],answer['waits']),(0,0,0))
 
     def test_browser_worker_native_proofs_return_checked_evidence(self):
-        history = [[0,0],[0,8],[2,8],[1,0],[2,0],[4,8],[6,8]]
-        answer = node(dict(kind='worker-turn',history=history,simulations=4096,nodes=1,ms=2000,solverSlice=128,proofStamps=False))
+        # Two open threes give a short checked win. This tests the worker's
+        # evidence handoff independently of how quickly WASM solves a long line. The tree's threat solver would win first.
+        history = [[0,0],[0,8],[2,8],[1,0],[2,0],[4,8],[6,8],[0,1],[0,2],[8,8],[10,8]]
+        answer = node(dict(kind='worker-turn',history=history,simulations=4096,nodes=1,ms=2000,solverSlice=128,proofStamps=False,threatNodes=0))
         self.assertTrue(answer['proofs'])
-        self.assertTrue(answer['proof'])
+        self.assertEqual((answer['proof']['winner'], answer['proof']['turns']), (0, 2))
         self.assertTrue(answer['solved'])
         self.assertGreater(answer['actual_solver_nodes'], 0)
         self.assertGreater(answer['scheduler'][0]['proof']['installed'], 0)
@@ -1417,14 +1444,12 @@ class Bundle(unittest.TestCase):
         self.assertLess(result['ms'], 1000 + 500)
         self.assertGreater(result['actual_completed'], 256)
 
-    def test_a_refresh_budget_below_one_quantum_still_searches(self):
-        result = node(dict(kind='worker-turn', history=[[0,0]], simulations=2, nodes=0))
-        self.assertEqual(len(result['moves']), 2)
-        self.assertTrue(all(stats['completed'] >= 2 for stats in result['scheduler']))
-        for budget in (16,64):
-            result = node(dict(kind='worker-turn',history=[[0,0]],simulations=budget,nodes=0))
-            self.assertTrue(all(stats['completed']==budget for stats in result['scheduler']))
-            self.assertTrue(all(stats['views']>1 for stats in result['scheduler']))
+    def test_only_large_webgpu_searches_spread_simulations_across_views(self):
+        for budget, provider, wide in ((64, 'wasm', False), (64, 'webgpu', False), (1024, 'webgpu', False), (1025, 'webgpu', True)):
+            result = node(dict(kind='worker-turn', history=[[0,0]], simulations=budget, nodes=0, provider=provider))
+            self.assertEqual(len(result['moves']), 2)
+            self.assertEqual([stats['completed'] for stats in result['scheduler']], [budget]*2)
+            self.assertEqual([stats['views'] > 1 for stats in result['scheduler']], [wide]*2)
 
     def test_native_browser_owner_stops_split_forwards_at_cancellation_or_proof(self):
         for control in (dict(cancel=True, cancelAfter=3), dict(stopAfter=3), dict(prove=True, proveAfter=3)):
@@ -1728,8 +1753,8 @@ class Bundle(unittest.TestCase):
         history = [[0, 0], [4, 0], [7, 0], [-2, 0], [-1, 0], [1, 0], [6, 0], [5, 0], [-1, -1],
                    [-3, 1], [-1, 1], [-2, -1], [-4, 0], [-3, 0], [0, -1], [-2, -3], [-2, -2],
                    [-2, 1], [-2, -5], [-3, -1], [-1, -3], [-5, 1], [0, -4], [-4, 1], [-4, -1], [-5, -1]]
-        # One root node leaves the proof to the owner's frontier.
-        turn = node(dict(kind='worker-turn', history=history, simulations=2048, nodes=1, solverSlice=64))
+        # One root node and no threat solver leave the proof to the owner's frontier.
+        turn = node(dict(kind='worker-turn', history=history, simulations=2048, nodes=1, solverSlice=64, threatNodes=0))
         self.assertEqual((turn['proof']['winner'], turn['value']), (0, 0.))
         self.assertLess(turn['actual_completed'], 2048)
         self.assertGreater(turn['scheduler'][0]['proof']['installed'], 0)
@@ -1739,6 +1764,10 @@ class Bundle(unittest.TestCase):
         record = json.loads((ENGINE/'build.json').read_text(encoding='utf-8'))
         self.assertEqual(record['sources'], build_web.sources())
         self.assertEqual(record['artefacts'], {name: build_web.digest(ENGINE/name) for name in record['artefacts']})
+        strip = json.loads((ENGINE/'strip'/'manifest.json').read_text(encoding='utf-8'))
+        for name, info in strip['files'].items():
+            path = ENGINE/'strip'/name
+            self.assertEqual(info, dict(bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
         for name, digest in record['artefacts'].items():
             if name.endswith('.wasm'):
                 self.assertEqual(digest, hashlib.sha256((ENGINE/name).read_bytes()).hexdigest())
@@ -2072,7 +2101,7 @@ class Bundle(unittest.TestCase):
         self.assertEqual(sum(again['visits']), sum(back['visits'])+32)
 
     def test_search_matches_native(self):
-        """Same seed, position, budget, Q range floor, root noise and evaluations: the same actions, visits and policy
+        """Same seed, position, budget, search settings and evaluations: the same actions, visits and policy
         as the native library, on trees and on a shared game graph whose root moves to the position after the turn
         it chose and back. The fast tier checks one position of each kind; the slow tier adds a third of the
         exported games, four tactical positions and a 512-simulation search."""
@@ -2081,15 +2110,15 @@ class Bundle(unittest.TestCase):
         games = export_web.histories(every=9)
         tactical = list(json.loads((ROOT/'tests'/'fixtures'/'tactical_positions.json').read_text())['positions'].values())[:4]
         cases = []
-        positions = ([(h, 64, None, 0., 0.) for h in games[::3]]+[(h, 128, None, 0., 0.) for h in tactical]
-                     + [(games[5], 512, None, 0., 0.)] if SLOW else [(games[0], 64, None, 0., 0.)])
-        positions += [(games[5], 64, 'gumbel', 0., 0.), (tactical[0], 128, 'gumbel', 0., 0.)]
-        positions += [(games[5], 128, None, .5, 0.), (games[27], 128, 'gumbel', 0., .25)]
-        positions += [(games[5], 128, None, 0., 0., 'lost'), (games[5], 64, None, 0., 0., 'wins')]
-        for history, simulations, choice, floor, noise, *marked in positions:
+        positions = ([(h, 64, None, {}) for h in games[::3]]+[(h, 128, None, {}) for h in tactical]
+                     + [(games[5], 512, None, {})] if SLOW else [(games[0], 64, None, {})])
+        positions += [(games[5], 64, 'gumbel', {}), (tactical[0], 128, 'gumbel', {})]
+        positions += [(games[5], 128, None, dict(q_range_floor=.5)), (games[27], 128, 'gumbel', dict(root_noise=.25)),
+                      (games[5], 128, None, dict(gumbel_scale=0., puct=1.8, urgency=.7))]
+        positions += [(games[5], 128, None, {}, 'lost'), (games[5], 64, None, {}, 'wins')]
+        for history, simulations, choice, settings, *marked in positions:
             recorder, steps, results = Recorder(model), [], []
-            tree = NeuralSearch(recorder, 'test', history, seed=1740, cache=EvaluationCache(), tactics=True,
-                                q_range_floor=floor, root_noise=noise)
+            tree = NeuralSearch(recorder, 'test', history, seed=1740, cache=EvaluationCache(), tactics=True, **settings)
             try:
                 for _ in range(2 if len(history) % 2 else 1):
                     option = dict(choice=choice) if choice else {}
@@ -2114,7 +2143,7 @@ class Bundle(unittest.TestCase):
                     tree.advance(tuple(result['action']))
             finally:
                 tree.close()
-            cases.append((dict(history=history, seed=1740, tactics=True, q_range_floor=floor, root_noise=noise, steps=steps,
+            cases.append((dict(history=history, seed=1740, tactics=True, settings=settings, steps=steps,
                                batches=recorder.batches), results))
         recorder, history, steps, results = Recorder(model), games[5], [], []
         graph = GameGraph(recorder, 'test', history, seed=1740, cache=EvaluationCache(), tactics=True, limit=4096)

@@ -1,11 +1,11 @@
 /* The tactical solver in its own worker, so a cancelled query ends with the worker. Messages: {id, history, options}. */
 import {loadTactical, proofAnswer} from './tactical.mjs';
 
-const solver = loadTactical(new URL('tactical.wasm', import.meta.url).href);
+let solver;
 
 onmessage = async ({data}) => {
   try {
-    const ready = await solver;
+    const ready = await (solver ??= loadTactical(data.compiled ?? new URL('tactical.wasm', import.meta.url).href));
     if (data.prepare) { postMessage({id: data.id, ready: true}); return; }
     if (data.request) {
       const {history, ...options} = data.request;

@@ -5,7 +5,10 @@ export function random(seed) {
 }
 const shuffle = (items, rng) => { const out = [...items]; for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); [out[i], out[j]] = [out[j], out[i]]; } return out; };
 export class OpeningBook {
-  constructor(data) { this.data = data; this.nodes = data.nodes; }
+  constructor(data) {
+    this.data = data; this.nodes = data.nodes;
+    this.onPolicy = this.nodes.filter(n => !n.off_policy).length;
+  }
   pool(mode, count = 8) {
     if (!['narrow', 'wide', 'all'].includes(mode)) throw Error('Unknown opening book range');
     const nodes = this.nodes.filter(n => mode === 'all' || !n.off_policy).sort((a, b) => a.key.localeCompare(b.key));

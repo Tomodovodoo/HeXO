@@ -1,6 +1,6 @@
 # Training
 
-The learner (`python/dense_learn.py`) trains HexNet on the actors' game shards. Every setting is a field of the dataclasses in `python/dense_config.py`, saved in the run's `config.json`; a flag on the command line overrides it for that process only. Start a run with `python python/bubble.py train`, as in the README.
+The learner (`python/dense_learn.py`) trains HexNet on the actors' game shards. Every setting is a field of the dataclasses in `python/dense_config.py`, saved in the run's `config.json`; a flag on the command line overrides it for that process only. Start a run with `python python/bubble.py train`, as in the README. A run whose network is a [strip network](strip-networks.md) trains with `python/strip_live.py` instead, which `bubble.py train` picks by itself; this page describes HexNet's learner.
 
 ## A short CPU run
 
@@ -116,6 +116,21 @@ Game forks follow KataGo. `--fork-early-fraction` forks that share of finished g
 ## Actor search
 
 Actors search on the hybrid scheduler ([search-scheduler-design.md](search-scheduler-design.md)) unless `--no-hybrid-scheduler` is given: native game graphs that keep up to `HYBRID_GAME_GRAPH` (1024) expanded nodes per game, one model-keyed inference queue, and `hybrid_proof_workers` (12) CPU proof workers that may take `hybrid_proof_budget` (0.1) of each graph owner's time, their proof loops reusing the solver's stamps of earlier certificates (`hybrid_proof_stamps`, on; `--no-hybrid-proof-stamps` turns it off). `hybrid_proof_workers` is the most that serve: every 5 s the actor's `ProofSizer` (python/hybrid_selfplay.py) reads how long inference had a free batch slot and no ready row (starvation) and how long rows waited behind full flights (backlog). Starvation over 20% of the window parks a quarter of the serving workers, down to `hybrid_proof_floor` (2). Only starvation under 5% with backlog for at least half the window, or at least 128 ready rows at its end, wakes one. After a change the count holds for 10 s; a change that reverses the last one within a minute of its hold ending doubles the hold, up to 160 s. Parked workers keep their solver tables, so waking one is cheap. A floor at or above `hybrid_proof_workers` fixes the count. The machine's processor busy share is reported but does not steer. The actor status shows the serving count, its changes, the current hold and the last window under `hybrid_scheduler.proof_workers`. The older per-query solver budgets (`solver_*_nodes`), `pv_check` and `proven_line_rows` belong to the Python-coordinated search of `python/neural_search.py` and are refused unless `hybrid_scheduler` is off. An actor without the tactical solver build runs with no proof workers and logs a warning event.
+
+`hybrid_producers` threads search, by default half as many as the machine has logical processors and at most 16. The games of one network are split over half of them (`hybrid_model_producers`), so that a new network's games start while the last games of the old one finish. With historical games it is a quarter, which leaves room for two opponents. The [threat solver](threat-solver.md) makes these threads the limit. With the six-block [strip network](strip-networks.md), 256 simulations and an RTX 3070 Ti, on a PC busy with other work, an actor made 221 placements a second with 8 threads and 309 with 12, the games split over all of them. Without the solver it made 534 with 8.
+
+All of a position's simulations go to the position itself (`hybrid_views` 1), in slices of 128 (`hybrid_quantum`) in which its halving compares the candidates. A simulation knows the results of nearly all before it, and many end at positions that need no evaluation. PUCT selects below the root (`puct`, `urgency`) and a floor under the Q range (`q_range_floor`) keeps the targets honest ([neural-search.md](neural-search.md)). Actors used to spread the simulations over eight views, the position and positions below it, in slices of 32, without PUCT and without a floor. A `config.json` that names the old values keeps them until the actors get `--hybrid-views 1 --hybrid-quantum 128`; settings it does not name take today's defaults.
+
+A search of 8,192 simulations judged the policy targets of 393 self-play positions of network 565000, each the mean of three searches with 256 simulations. The value given up is how much more the best move is worth than the target's average move, on the scale from -1 to 1. The surprise is the target's cross-entropy with the best move, in nats. In brackets, the difference from the old search with its 95 percent interval:
+
+| Target | Evaluations a search | Value given up | Surprise |
+|---|---:|---:|---:|
+| The network's policy | | 0.109 | 2.65 |
+| Old search | 227 | 0.082 | 2.71 |
+| Default search without the floor | 171 | 0.061 | 2.84 (+0.13 ± 0.25) |
+| Default search | 171 | 0.062 (-0.019 ± 0.005) | 2.48 (-0.22 ± 0.13) |
+
+Without the floor a target can put nearly all its weight on one move although the moves' values hardly differ, and so rule out the best one. A small network on the CPU played 170 Elo [147, 194] stronger with the default search than with the old one, both drawing root candidates as self-play does (256 simulations, 500 pairs). Alone, the floor changed its strength by -9 ± 20 Elo and 16 candidates instead of 8 by -14 ± 20 (400 pairs). With nearly these settings, [the flat engine](gpu-kernels.md) and network 565000, but before the threat solver, an actor made 241 placements a second on an RTX 3070 Ti, against 128 with the old search.
 
 ## Kernels
 

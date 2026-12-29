@@ -138,10 +138,6 @@ class Evaluator(hexnet.DenseEvaluator):
     Host staging: each handle owns one set of pinned buffers (an input and an output buffer per crop size, grown
     to the largest group seen) that collect returns to `free`, so the pipelined Engine cycles two sets."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.free = []
-
     @torch.inference_mode()
     def submit_leaves(self, leaves):
         return self.submit(hexcrop.encode_leaves(native, leaves, allow_span=True, rectangular=True))
@@ -231,17 +227,15 @@ class Model:
 
     def __init__(self, net, sha, checkpoint, device, max_batch, cache_positions, cuda_graphs=False):
         self.sha, self.checkpoint, self.config = sha, checkpoint, net.config
-        self.evaluator = Evaluator(net, device, sha, max_batch, cuda_graphs=cuda_graphs)
+        self.evaluator = Evaluator(net, device, sha, max_batch, cuda_graphs=cuda_graphs, flat=True)
         self.cache = EvaluationCache(cache_positions)
 
-    def tree(self, history, seed, tactics, graph=False, q_range_floor=0., limit=0):
-        """A search tree from `history`: a GameGraph keeping at most `limit` expanded nodes when `limit` > 0, else a
-        NeuralSearch (a transposition graph with `graph`)."""
+    def tree(self, history, seed, tactics, graph=False, limit=0, **options):
+        """A search tree from `history` with NeuralSearch's `options`: a GameGraph keeping at most `limit` expanded
+        nodes when `limit` > 0, else a NeuralSearch (a transposition graph with `graph`)."""
         if limit:
-            return GameGraph(self.evaluator, self.sha, history, seed, self.cache, tactics, q_range_floor=q_range_floor,
-                             limit=limit)
-        return NeuralSearch(self.evaluator, self.sha, history, seed, self.cache, tactics, graph=graph,
-                            q_range_floor=q_range_floor)
+            return GameGraph(self.evaluator, self.sha, history, seed, self.cache, tactics, limit=limit, **options)
+        return NeuralSearch(self.evaluator, self.sha, history, seed, self.cache, tactics, graph=graph, **options)
 
 
 def load(run, config, initial=None, source=None):
@@ -438,7 +432,7 @@ class Engine:
         needed = {model for model, _, _, _ in self.inflight}
         for slot in [*self.slots, *(entry[0] for entry in self.closing)]:
             needed.add(slot.model)
-            needed.update(getattr(slot, 'trees', {}))
+            needed.update(getattr(slot, 'sides', ()))
         for model in list(self.feeds):
             if model not in needed:
                 feed = self.feeds[model]
@@ -671,7 +665,7 @@ class Engine:
             finished = set(map(id, done))
             if self.native_feed:
                 for slot in done:
-                    for tree in getattr(slot, 'trees', {None: slot.tree}).values():
+                    for tree in slot.trees.values() if hasattr(slot, 'trees') else (slot.tree,):
                         for feed in self.feeds.values():
                             feed.detach(tree)
             for key in finished:
@@ -750,8 +744,9 @@ class SelfPlayGame:
         graph = settings.graph_nodes if hybrid else settings.game_graph
         if self.deep_side is not None:
             graph = int(graph*settings.deep_multiplier)  # the deep side's turns would evict mid-search at the usual cap
+        options = dense_config.search_options(settings) | (dict(threat_nodes=0) if self.solver_free else {})
         self.trees = {model: model.tree([tuple(m) for m in forced], seed+k, settings.tactics, settings.search_graph,
-                                        settings.q_range_floor, graph)
+                                        graph, **options)
                       for k, model in enumerate(dict.fromkeys(sides))}
         if settings.hybrid_round_barrier:
             for tree in self.trees.values():

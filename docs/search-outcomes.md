@@ -3,8 +3,9 @@
 How Bubble's placement search (`src/gumbel.cpp`) represents, propagates and reuses proven game results, and what it
 takes from chess and Go engines. HeXO differs from those games in three ways that shape every rule below: a turn is
 two placements by the same player (the opening turn is one), so consecutive plies often share a mover; an exact
-one-turn tactics oracle (`classify`) proves immediate wins and forced blocks for every legal placement at once; and an
-external certificate solver (`tools/tactical`) proves continuous-threat wins against every defence.
+one-turn tactics oracle (`classify`) proves immediate wins and forced blocks for every legal placement at once; and two
+solvers prove continuous-threat wins against every defence: one inside the tree, at every new position
+([threat-solver.md](threat-solver.md)), and an external one with certificates (`tools/tactical`).
 
 ## What other engines do
 
@@ -24,8 +25,8 @@ within which the winner can complete six from this position against any defence,
 (edge distance = 1 + child distance). Terminal nodes have distance 0. `classify` distances are exact: a completing
 edge is 1, a first stone of a two-cell completion is 2, and a forced loss adds the opponent's fastest uncovered
 completion after the mover's best remaining cover. Certificates give an upper bound from `proof_turns`: the first
-turn's placements plus `4 * (proof_turns - 1)` from the certificate's root. A `bound` flag marks distances that are
-only upper bounds and travels with them.
+turn's placements plus `4 * (proof_turns - 1)` from the certificate's root. The solver in the tree reports an upper bound
+as well. A `bound` flag marks distances that are only upper bounds and travels with them.
 
 **Propagation.** A node is won when any edge is won for its mover, with the least winning distance: the shortest
 guaranteed win. It is lost when every legal edge is lost, with the largest distance. The same-mover case needs nothing
@@ -33,10 +34,11 @@ special because winners are absolute. Upper bounds cannot rank losses by themsel
 hide a faster loss. So a lost node keeps as candidates every loss whose distance reaches the largest lower bound
 among its losses. An exact distance is its own lower bound. A bounded loss that `classify` did not mark is not a
 one-turn loss, so it resists at least the mover's remaining placements, the opponent's turn, the mover's next turn and
-one more opponent stone: `remaining + 5`. Without tactics a bound's lower bound is 1.
+one more opponent stone: `remaining + 5`, or its bound if that is smaller. Without tactics a bound's lower bound is 1.
 
-**Selection.** Proven-lost edges are ineligible while an alternative exists; a won node offers only its shortest
-winning edges; an exact node or edge ends the descent without inference; an exact root stops the search. Completed Q
+**Selection.** Proven-lost edges are ineligible while an alternative exists, and so are the *spare* first stones, which
+start no turn that another edge does not start too ([threat-solver.md](threat-solver.md)); a won node offers only its
+shortest winning edges; an exact node or edge ends the descent without inference; an exact root stops the search. Completed Q
 is taken over eligible edges only.
 
 **Final move and targets.** A won root plays a shortest guaranteed win. A lost root plays among the losses that may
