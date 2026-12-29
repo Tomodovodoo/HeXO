@@ -44,17 +44,17 @@ LINE = 128    # replay's code bit of the six that ended the game
 
 @dataclass
 class Part:
-    """A share of every batch: trainable positions of the sources matching `source`, with (True), without (False) or with
-    and without (None) a search policy. `policy`, `placed`, `teacher` and `value` scale the losses against the search policy,
-    the stone that was played, the teacher and the values for its rows; `surprise` is the part of the sampling weight that
-    follows the search's surprise instead of being uniform. `newest` limits the part to the positions stored last; 0 takes
-    all.
+    """A share of every batch: trainable positions of the sources matching `source`, those with the policy of a full search
+    (True), with that of a quick one ('quick'), without any (False) or all (None). `policy`, `placed`, `teacher` and `value`
+    scale the losses against the search policy, the stone that was played, the teacher and the values for its rows;
+    `surprise` is the part of the sampling weight that follows the search's surprise instead of being uniform. `newest`
+    limits the part to the positions stored last; 0 takes all.
 
     A Gumbel search plays a sample of its policy, so the stones of a stronger player teach like one-hot searches: noisy,
     but there are as many positions with nothing else to learn a policy from."""
     source: str
     share: float
-    searched: bool | None = True
+    searched: bool | str | None = True
     policy: float = 1.
     placed: float = 0.
     value: float = 1.

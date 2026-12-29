@@ -30,7 +30,8 @@ ARRAYS = dict(    # name: (dtype, trailing shape, what one element belongs to)
     surprise=('<f4', (), 'ply'), trust=('<f4', (), 'ply'), offset=('<i8', (), 'ply'),
     cell=('<i2', (2,), 'entry'), prob=('<f4', (), 'entry'))
 FENCES = ('start', 'offset')    # one element more than their owners
-ROW, FULL, WON, LOST = 1, 2, 4, 8    # ply flags: trainable, full search, proven result for the side to move
+ROW, FULL, WON, LOST, QUICK = 1, 2, 4, 8, 16    # ply flags: trainable, full search, proven result for the side to move, a
+                                                # policy of a quick search
 HEADS = ('policy', 'partner', 'reply')
 HORIZONS = (4., 12., 36.)    # mean look-ahead of the temporal value averages in placements
 REQUEST = np.dtype([('ply', '<i8'), ('game', '<i4'), ('symmetry', '<i4')])
@@ -227,7 +228,8 @@ def import_run(writer, source, run, names=None, policies=None, report=lambda tex
 
 def import_six(writer, source, files):
     """Append games of Six's own self-play tool: JSON lines of moves, winner ('X' placed first, 'O' or null) and rows
-    {at, value, policy [[q, r, p], ...], kl} for the fully searched placements, values for the side to move."""
+    {at, value, policy [[q, r, p], ...], kl} for the fully searched placements, values for the side to move. A changed tool
+    also writes `quick`, the rows of the other searches, and `proven`, [at, 1 or -1] where its solver knew the result."""
     from dense_data import holdout_key
     for file in files:
         games = [g for line in Path(file).read_text(encoding='utf-8').splitlines() if line.endswith('}') and (g := json.loads(line))['radius'] == 8]
@@ -239,16 +241,20 @@ def import_six(writer, source, files):
         entries = [[] for _ in range(plies)]
         for g, first in zip(games, start.tolist()):
             flags[first+max(1, g['opening']):first+len(g['moves'])] = ROW
-            for row in g['rows']:
-                at = first+row['at']
-                root[at], surprise[at], entries[at] = row['value'], row.get('kl', np.nan), row['policy']
-                flags[at] |= FULL
+            for name, kind in (('rows', FULL), ('quick', QUICK)):
+                for row in g.get(name, ()):
+                    at = first+row['at']
+                    root[at], surprise[at], entries[at] = row['value'], row.get('kl', np.nan), row['policy']
+                    flags[at] |= kind
+            for at, result in g.get('proven', ()):
+                root[first+at] = result
+                flags[first+at] |= WON if result > 0 else LOST
         flat = np.array([e for row in entries for e in row], np.float64).reshape(-1, 3)
         size = np.array([len(row) for row in entries])
         total = np.add.reduceat(flat[:, 2], (size.cumsum()-size)[size > 0]) if len(flat) else np.zeros(0)
         writer.add(source, start=start, winner=[{'X': 0, 'O': 1}.get(g['winner'], -1) for g in games],
                    key=np.array([holdout_key(dict(moves=g['moves'])) for g in games], np.uint64), moves=[m for g in games for m in g['moves']],
-                   root=root, flags=flags, sims=np.where(size > 0, 200, 0), surprise=surprise, trust=np.ones(plies, np.float32),
+                   root=root, flags=flags, sims=np.select([flags & FULL > 0, flags & QUICK > 0], [200, 32]), surprise=surprise, trust=np.ones(plies, np.float32),
                    offset=np.concatenate(([0], size.cumsum())), cell=flat[:, :2], prob=flat[:, 2]/np.repeat(total, size[size > 0]))
         writer.log['shards'] += 1
         writer.log['rows'] += int((flags & ROW > 0).sum())
@@ -274,11 +280,13 @@ class Store:
         return np.searchsorted(self.start, ply, side='right').astype(np.int32)-1
 
     def rows(self, source=None, *, policy=None, validation=None, fraction=.02, widest=96):
-        """Trainable plies, ascending: of one source, with (True) or without (False) a policy, and in or outside the share
-        `fraction` of games held out by their key. Positions whose stones span more than `widest` cells are left out."""
+        """Trainable plies, ascending: of one source, with (True) or without (False) a policy or with one of a quick search
+        ('quick'), and in or outside the share `fraction` of games held out by their key. Positions whose stones span more
+        than `widest` cells are left out."""
         keep = (self.flags & ROW) > 0
         if policy is not None:
-            keep &= (np.diff(self.offset) > 0) == policy
+            has, quick = np.diff(self.offset) > 0, (self.flags & QUICK) > 0
+            keep &= has & quick if policy == 'quick' else has & ~quick if policy else ~has
         game = np.ones(len(self.winner), bool)
         if source is not None:
             game &= self.source == self.meta['sources'].index(source)

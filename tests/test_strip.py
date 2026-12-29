@@ -1,5 +1,6 @@
 """hexstrip, hexnet2, strip_engine, replay and strip_learn on small random networks and games; the kernel checks need CUDA."""
 import ctypes as C
+import json
 import math
 from pathlib import Path
 import tempfile
@@ -260,6 +261,27 @@ class Data(unittest.TestCase):
                         self.assertAlmostEqual(float(target['value'][k+1]), total/known, delta=3e-3/known)
                 seen += 1
         self.assertEqual(seen, len(rows))
+
+    def test_games_of_sixs_tool(self):
+        moves = [[0, 0], [1, 0], [2, 0], [0, 1], [0, 2], [3, 0], [4, 0], [0, 3]]
+        game = dict(radius=8, opening=3, moves=moves, winner='O', rows=[dict(at=3, value=.5, kl=.2, policy=[[0, 1, .6], [0, 2, .2]])],
+                    quick=[dict(at=4, value=-.1, kl=.1, policy=[[0, 2, 1.]])], proven=[[5, 1], [7, -1]])
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder)/'games-0.jsonl'
+            file.write_text(json.dumps(game)+'\n'+json.dumps(dict(game, winner=None, quick=[], proven=[]))+'\n'+'{"radius":8,"mo')
+            writer = replay.Writer(Path(folder)/'store')
+            replay.import_six(writer, 'six', [file])
+            writer.close()
+            store = replay.Store(Path(folder)/'store')
+            self.assertEqual(store.winner.tolist(), [1, -1])
+            for policy, rows in ((True, [3, 11]), ('quick', [4]), (False, [5, 6, 7, 12, 13, 14, 15]), (None, [3, 4, 5, 6, 7, 11, 12, 13, 14, 15])):
+                self.assertEqual(store.rows('six', policy=policy).tolist(), rows)
+            np.testing.assert_allclose(store.prob, [.75, .25, 1, .75, .25])
+            np.testing.assert_allclose(store.root[3:8], [.5, -.1, 1, np.nan, -1])
+            self.assertEqual(store.sims[3:6].tolist(), [200, 32, 0])
+            result = {int(b.index[j]): float(t['value'][0]) for b in store.render(np.arange(3, 8), np.zeros(5, int)) for j, t in enumerate(b.targets)}
+            self.assertEqual([result[i] for i in range(5)], [0, 0, 1, 1, 0])    # O wins, and is to move before stones 5 and 6
+            del store
 
     def test_tight_symmetries_include_the_evaluators(self):
         rows = self.store.rows()[::5]
