@@ -279,6 +279,16 @@ int main(){
    double maximum=-std::numeric_limits<double>::infinity(),mass=0;int visits=0;
    for(int i=0;i<int(full.size());++i){const auto& e=n.state(i);visits+=e.visits+e.pending;if(e.eligible)maximum=std::max(maximum,full[i]+n.logit(i));}
    for(int i=0;i<int(full.size());++i)if(n.state(i).eligible)mass+=std::exp(full[i]+n.logit(i)-maximum);
+   // The improved policy's value from the listed actions and the cold ones' summary is that over every legal move, also for
+   // a visit scale and a range floor of its own.
+   for(auto [count,least]:{std::pair{-1.,-1.},{40.,.5}}){
+    int most=0;const auto q=t.completed_q(n,most);double low=2,high=-2,top=-std::numeric_limits<double>::infinity(),weight=0,value=0;
+    for(int i=0;i<97;++i)if(n.state(i).eligible){low=std::min(low,q[i]);high=std::max(high,q[i]);}
+    auto score=[&](int i){return (q[i]-low)/std::max(least<0?std::max(floor,1e-8):least,high-low)*(50+(count<0?most:count))*.1+n.logit(i);};
+    for(int i=0;i<97;++i)if(n.state(i).eligible)top=std::max(top,score(i));
+    for(int i=0;i<97;++i)if(n.state(i).eligible){const double w=std::exp(score(i)-top);weight+=w;value+=w*q[i];}
+    assert(std::abs(t.policy_value(n,t.selection_q(n,count,least))-value/weight)<=1e-6);
+   }
    std::vector<double> scores(full.size(),-std::numeric_limits<double>::infinity());double best=-std::numeric_limits<double>::infinity();
    for(int i=0;i<int(full.size());++i){const auto& e=n.state(i);if(!e.eligible || (e.child && e.child->pending))continue;scores[i]=std::exp(full[i]+n.logit(i)-maximum)/mass-double(e.visits+e.pending)/(1+visits);best=std::max(best,scores[i]);}
    int chosen=t.select_improved(n,sparse);assert(chosen>=0 && std::isfinite(scores[chosen]) && best-scores[chosen]<=1e-6);   // the cold mass is summed in single precision

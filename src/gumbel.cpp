@@ -812,9 +812,7 @@ struct Tree : Settings {
   if(node.expanded && node.exact_winner<0 && !node.policy_credits.empty()){
    uint64_t maximum=0;
    for(auto [i,credits]:node.policy_credits)if(i<node.size() && node.state(i).eligible)maximum=std::max(maximum,credits);
-   int ignored=0;auto values=completed_q(node,ignored); // Copy before the rescale reuses work.
-   auto weights=policy_current(node,double(maximum),node.policy_floor,false);
-   node.policy_q=std::inner_product(values.begin(),values.end(),weights.begin(),0.);
+   node.policy_q=policy_value(node,selection_q(node,double(maximum),node.policy_floor));
   }
  }
  // After a backup changed `from`, bring its parents other than `skip` (its parent on the backup path) and their
@@ -928,22 +926,22 @@ struct Tree : Settings {
  // losses and the non-winning edges of a won node set neither the mixed value, the visit scale nor the range.
  // The rescale divides by max(1e-8, range_floor, hi - lo), so a spread below range_floor is not stretched to the full scale.
  // Entries of ineligible edges are returned on the same scale but every caller discards them.
- std::vector<double>& transformed(Node& node,double comparison_max=-1,double policy_floor=-1) {
+ std::vector<double>& transformed(Node& node,double comparison_max=-1) {
   int maximum=0;auto& q=completed_q(node,maximum);double lo=1e300,hi=-1e300;
   for(int i=0;i<node.size();++i)if(node.state(i).eligible){lo=std::min(lo,q[i]);hi=std::max(hi,q[i]);}
   if(lo>hi)lo=hi=0;
-  double range=std::max(std::max(1e-8,policy_floor<0?range_floor:policy_floor),hi-lo);
+  double range=std::max(std::max(1e-8,range_floor),hi-lo);
   double maximum_count=comparison_max<0?maximum:comparison_max;
   for(auto& x:q)x=(x-lo)/range*(50+maximum_count)*0.1;
   return q;
  }
- std::vector<double> policy_current(Node& node,double comparison_max=-1,double policy_floor=-1,bool defence_bonus=true){
-  auto weights=transformed(node,comparison_max,policy_floor);double maximum=-1e300,total=0;
-  for(int i=0;i<node.size();++i){weights[i]=node.state(i).eligible?weights[i]+node.logit(i)+(defence_bonus?bonus(node.action(i)):0.):-std::numeric_limits<double>::infinity();maximum=std::max(maximum,weights[i]);}
+ std::vector<double> policy(Node& node,double comparison_max=-1){
+  if(shared)current(node);
+  auto weights=transformed(node,comparison_max);double maximum=-1e300,total=0;
+  for(int i=0;i<node.size();++i){weights[i]=node.state(i).eligible?weights[i]+node.logit(i)+bonus(node.action(i)):-std::numeric_limits<double>::infinity();maximum=std::max(maximum,weights[i]);}
   for(auto& w:weights){w=fastmath::exp(w-maximum);total+=w;}
   for(auto& w:weights)w/=total;return weights;
  }
- std::vector<double> policy(Node& node,double comparison_max=-1){if(shared)current(node);return policy_current(node,comparison_max);}
  // Native owners export an improved policy distinct from the root comparison's
  // visit distribution. Keep the latter's mean/counts and publish the policy value
  // separately so ancestors do not punish a root for exploring poor options.
@@ -963,12 +961,28 @@ struct Tree : Settings {
   double operator[](int i)const {return (*this)(node->state(i));}
   double unknown()const {return scaled(mixed);}
  };
- SelectionQ selection_q(Node& node){
+ // The scale of transformed(), for `policy_floor` in place of range_floor unless negative.
+ SelectionQ selection_q(Node& node,double comparison_max=-1,double policy_floor=-1){
   node.selection_index();int maximum=0;const double mixed=mixed_value(node,maximum);double lo=1e300,hi=-1e300;
   if(node.cold_edges)lo=hi=mixed;
   node.each_listed([&](int,const EdgeState& e){if(e.eligible){double q=known(e)?value(node,e):mixed;lo=std::min(lo,q);hi=std::max(hi,q);}});
   if(lo>hi)lo=hi=0;
-  return {this,&node,mixed,lo,std::max(std::max(1e-8,range_floor),hi-lo),(50+maximum)*.1};
+  return {this,&node,mixed,lo,std::max(std::max(1e-8,policy_floor<0?range_floor:policy_floor),hi-lo),(50+(comparison_max<0?maximum:comparison_max))*.1};
+ }
+ // The improved policy without the root's bonuses: an action's probability is e^(scaled Q + logit - top) / total.
+ struct Improved {double top,total,cold;};   // `cold` is the cold actions' part of the total
+ Improved improved(Node& node,const SelectionQ& q){
+  node.cold_summary();const double cold=node.cold_best>=0?q.unknown()+node.logit(node.cold_best):-std::numeric_limits<double>::infinity();
+  Improved p{cold,0,0};node.each_listed([&](int i,const EdgeState& e){if(e.eligible)p.top=std::max(p.top,q(e)+node.logit(i));});
+  if(node.cold_best>=0)p.total=p.cold=node.cold_mass*fastmath::exp(cold-p.top);
+  node.each_listed([&](int i,const EdgeState& e){if(e.eligible)p.total+=fastmath::exp(q(e)+node.logit(i)-p.top);});
+  return p;
+ }
+ // The mean completed Q of the improved policy.
+ double policy_value(Node& node,const SelectionQ& q){
+  const auto p=improved(node,q);double sum=p.cold*q.mixed;
+  node.each_listed([&](int i,const EdgeState& e){if(e.eligible)sum+=fastmath::exp(q(e)+node.logit(i)-p.top)*(known(e)?value(node,e):q.mixed);});
+  return sum/p.total;
  }
  // The action a visit takes below the root: that of the improved policy whose share of the visits lags most behind its
  // probability, or PUCT's. An action whose child awaits its evaluation is passed over.
@@ -988,14 +1002,11 @@ struct Tree : Settings {
   return chosen;
  }
  int select_improved(Node& node,const SelectionQ& q){
-  node.cold_summary();int visits=0;double maxlog=node.cold_best>=0?q.unknown()+node.logit(node.cold_best):-std::numeric_limits<double>::infinity();
-  node.each_listed([&](int i,const EdgeState& e){visits+=e.visits+e.pending;if(e.eligible)maxlog=std::max(maxlog,q(e)+node.logit(i));});
-  if(!std::isfinite(maxlog))return -1;
-  double total=node.cold_best>=0?node.cold_mass*fastmath::exp(q.unknown()+node.logit(node.cold_best)-maxlog):0;
-  node.each_listed([&](int i,const EdgeState& e){if(e.eligible)total+=fastmath::exp(q(e)+node.logit(i)-maxlog);});
-  int chosen=node.cold_best;double best=chosen>=0?fastmath::exp(q.unknown()+node.logit(chosen)-maxlog)/total:-std::numeric_limits<double>::infinity();
+  const auto p=improved(node,q);if(!std::isfinite(p.top))return -1;
+  int visits=0;node.each_listed([&](int,const EdgeState& e){visits+=e.visits+e.pending;});
+  int chosen=node.cold_best;double best=chosen>=0?fastmath::exp(q.unknown()+node.logit(chosen)-p.top)/p.total:-std::numeric_limits<double>::infinity();
   node.each_listed([&](int i,const EdgeState& e){if(!e.eligible || (e.child && e.child->pending))return;
-   double score=fastmath::exp(q(e)+node.logit(i)-maxlog)/total-double(e.visits+e.pending)/(1+visits);
+   double score=fastmath::exp(q(e)+node.logit(i)-p.top)/p.total-double(e.visits+e.pending)/(1+visits);
    if(score>best || (score==best && (chosen<0 || i<chosen))){best=score;chosen=i;}
   });
   return chosen;
