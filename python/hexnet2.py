@@ -11,9 +11,9 @@ What changes against hexnet.HexNet:
     search values, the squared error to expect of the shortest, where stones will stand after 6 and 20 placements, and
     the winning line.
 
-`convert` turns a HexNet into the HexNet2 with margin 8 that computes the same function, and `grow` widens and deepens a
-HexNet2 without changing its outputs: new channels and blocks start with zero outgoing weights. The module follows
-HexNet's evaluator interface (forward, set_kernels, config), so hexnet.DenseEvaluator, ActorGraph and hexnet.load_model
+`convert` turns a HexNet into the HexNet2 with margin 8 that computes the same function, `revert` turns one trained as
+`plain` back, and `grow` widens and deepens a HexNet2 without changing its outputs: new channels and blocks start with zero
+outgoing weights. The module follows HexNet's evaluator interface (forward, set_kernels, config), so hexnet.DenseEvaluator, ActorGraph and hexnet.load_model
 accept it.
 """
 from dataclasses import asdict, dataclass
@@ -313,6 +313,57 @@ def convert(source):
     head(model.value, VALUES, 'short', 'short_value')
     model.value.bias[VALUES.index('doubt')] = -4.
     return model
+
+
+def plain(model):
+    """Train only what a HexNet has, so that `revert` keeps working: no policy context and no inputs besides its own."""
+    from hexnet import FEATURES
+    model.policy_context.weight.requires_grad_(False)
+    own = torch.arange(INPUTS, device=model.stem.device) < FEATURES
+    model.stem.register_hook(lambda grad: grad*own)
+    return model
+
+
+@torch.no_grad()
+def revert(model):
+    """The other way of `convert`: the HexNet that computes the policy, far and value logits of a HexNet2 with margin 8, for
+    evaluators that know no other network. Its training heads take the nearest ones of `model`."""
+    from hexnet import FEATURES, HexNet, HexNetConfig
+    c = model.config
+    every = min(c.pooled, default=c.blocks)+1
+    if (c.margin != HALO or c.attended or c.pooled != {i for i in range(c.blocks) if (i+1) % every == 0}
+            or model.stem[..., FEATURES:].any() or model.policy_context.weight.any()):
+        raise ValueError(f'No HexNet computes this network: {c}')
+    net = HexNet(HexNetConfig(c.blocks, c.channels, every, 2*REACH+1, c.value_hidden, c.policy_hidden), 'masked')
+    taps = tuple(torch.tensor(TAPS).T+1)
+
+    def norm(target, source):
+        target.weight.copy_(source.gain), target.bias.copy_(source.shift), target.running_mean.copy_(source.mean)
+        target.running_var.copy_(source.inverse**-2-target.eps)
+
+    def conv(target, weight):
+        target.weight.zero_()
+        target.weight[:, :, taps[0], taps[1]] = weight.transpose(1, 2).to(target.weight)
+    conv(net.stem, model.stem[..., :FEATURES])
+    for target, source in zip(net.blocks, model.blocks):
+        norm(target.norm1, source.norm1), norm(target.norm2, source.norm2)
+        conv(target.conv1, source.conv1), conv(target.conv2, source.conv2)
+        target.line.weight.copy_(source.taps)
+        if source.pool is not None:
+            target.pool.weight.copy_(source.pool.weight), target.pool.bias.copy_(source.pool.bias)
+    norm(net.norm, model.norm)
+    for target, source in ((net.policy_hidden, model.policy_hidden), (net.value_hidden, model.value_hidden)):
+        target.weight.copy_(source.weight.view_as(target.weight)), target.bias.copy_(source.bias)
+
+    def head(target, source, rows, first=0):
+        for i, row in enumerate(rows, first):
+            target.weight[i], target.bias[i] = source.weight[row].view_as(target.weight[i]), source.bias[row]
+    head(net.policy, model.spatial, [0]), head(net.far, model.far, [0]), head(net.value, model.value, [0])
+    head(net.aux_spatial, model.spatial, [SPATIAL.index(k) for k in ('reply', 'own_6', 'own_20')])
+    head(net.short_value, model.value, [VALUES.index('short')])
+    net.future_masked.weight.zero_(), net.future_masked.bias.zero_()
+    head(net.future_masked, model.spatial, [SPATIAL.index(k) for k in ('own_20', 'opponent_20')], 1)
+    return net
 
 
 @torch.no_grad()

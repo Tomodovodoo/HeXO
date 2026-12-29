@@ -101,6 +101,7 @@ class Settings:
     validation: int = 4096        # held-out positions per part
     check: int = 2000             # steps between validations within a cycle; the averages of each stay in RUN/averages
     seed: int = 1
+    plain: bool = False           # train only what a HexNet has: hexnet2.revert then gives one with the same outputs
     # Loss weights per position.
     policy: float = 1.
     partner: float = .15
@@ -415,7 +416,7 @@ class Muon:
     orthogonal update is scaled to a root mean square of 0.2*lr per element, so both rates have the same meaning."""
 
     def __init__(self, model, momentum=.95):
-        named = dict(model.named_parameters())
+        named = {name: p for name, p in model.named_parameters() if p.requires_grad}
         self.matrices = {}
         for name, p in named.items():
             if (name.split('.')[-1] in ('conv1', 'conv2', 'query', 'key', 'value', 'out')
@@ -466,6 +467,8 @@ class Learner:
         state = torch.load(self.run/'state.pt', map_location='cpu', weights_only=True)
         kernels = 'fused' if self.device.type == 'cuda' else 'reference'
         self.model = hexnet2.from_checkpoint(state['model'], self.device, kernels)
+        if self.s.plain:
+            hexnet2.plain(self.model)
         self.average = hexnet2.from_checkpoint(state['average'], self.device, kernels).requires_grad_(False)
         taught = any(p.get('teacher') for p in self.s.parts)
         self.teacher = hexnet2.from_checkpoint(torch.load(self.run/'teacher.pt', map_location='cpu', weights_only=True), self.device,
@@ -514,7 +517,7 @@ class Learner:
                 a = totals.setdefault(name, [0., 0.])
                 a[0], a[1] = a[0]+total, a[1]+weight
         for p in self.model.parameters():    # a head without targets in this batch
-            if p.grad is None:
+            if p.grad is None and p.requires_grad:
                 p.grad = torch.zeros_like(p)
         norm = float(torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.s.clip))
         if math.isfinite(norm):

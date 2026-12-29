@@ -95,6 +95,12 @@ class Network(unittest.TestCase):
         torch.testing.assert_close(logits[crop], want['policy'].view_as(crop)[crop], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(got['value'][:, 0], want['value_logit'], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(got['far'][:, 0], want['far'], atol=1e-4, rtol=1e-4)
+        back = hexnet2.revert(converted)
+        self.assertEqual(back.state_dict().keys(), net.state_dict().keys())
+        for name, value in back.state_dict().items():
+            if name.split('.')[0] not in ('aux_spatial', 'future_masked') and not name.endswith('tracked'):
+                hexagon = net.stem.hex if name.endswith(('stem.weight', 'conv1.weight', 'conv2.weight')) else 1
+                torch.testing.assert_close(value, net.state_dict()[name]*hexagon, atol=1e-5, rtol=1e-4, msg=name)
         mixed = hexnet2.convert(net)
         with torch.no_grad():
             mixed.spatial.bias[4], mixed.far.bias[4] = 3., 5.
