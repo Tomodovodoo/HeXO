@@ -326,6 +326,7 @@ class HexcropTests(unittest.TestCase):
                               cells//sample.size*canvases[row]+cells%sample.size)
             np.testing.assert_allclose(logits[offsets[row]:offsets[row+1]],expected,rtol=1e-7)
             np.testing.assert_allclose(values[offsets[row]:offsets[row+1]],np.tanh(.2),atol=1e-8)
+        self.assertFalse(rows.doubts().any())
 
     def test_crops_hold_the_planes_and_decode_without_a_canvas(self):
         import ctypes as C
@@ -1269,6 +1270,7 @@ class FusedCudaTests(unittest.TestCase):
             for (logits, values), wanted in zip(packed_outputs(rows), exact.evaluate(histories)):
                 np.testing.assert_allclose(logits, wanted['logits'], atol=tolerance)
                 np.testing.assert_allclose(values, wanted['q'], atol=tolerance)
+            self.assertFalse(rows.doubts().any())    # HexNet does not give one
         # Crops of one cell, a few hundred and several thousand cells share a pass.
         mixed = [[], [(0, 0)], line_history(9, 4), [], line_history(3), *POSITIONS[4:40]]
         flights = [evaluator.flat.submit(packed_rows(self, h)) for h in (mixed, mixed[:1], mixed[::-1])]

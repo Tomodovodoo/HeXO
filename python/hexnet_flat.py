@@ -13,7 +13,7 @@ import weakref
 import numpy as np
 import torch
 import hexcuda
-from hexnet2 import HALO, HexNet2
+from hexnet2 import HALO, VALUES, HexNet2
 from neural_search import native, bind, ptr, checked
 
 SOURCE = Path(__file__).with_suffix('.cu')
@@ -25,6 +25,7 @@ LINE_RUN, LINE_THREADS = 9, 128
 OPTIONS = f'-DTILES={ROWS},{TILES},{ROW_WARPS},{WARPS}', f'-DLINE_RUN={LINE_RUN}'
 SHAPE = 16*ROWS*ROW_WARPS, 32*ROW_WARPS*WARPS, LINE_RUN, LINE_THREADS
 ALIGN = 256
+NO_DOUBT = -1e9    # gumbel_feed.hpp
 
 bind('hxf_arena', C.c_int64, C.c_int, C.c_int)
 bind('hxf_new', ptr, C.c_char_p, C.c_uint64, ptr, C.c_int, C.c_uint64, C.c_int, C.c_int, ptr, C.c_int)
@@ -104,9 +105,9 @@ def pack_weights(model):
         weight = get(layer).transpose(1, 2, 0).reshape(7*inputs, -1) if strips else hex_taps(get(layer.weight), inputs)
         return fragments(weight, TILES)
 
-    def first(layer):
-        """The weights and the bias of a layer's first output: HexNet2's other heads are for training."""
-        return get(layer.weight).reshape(len(layer.bias), -1)[0], get(layer.bias)[:1]
+    def head(layer, row=0):
+        """The weights and the bias of one of a layer's outputs: most of HexNet2's others are for training."""
+        return get(layer.weight).reshape(len(layer.bias), -1)[row], get(layer.bias)[row:row+1]
     parts = {'stem': conv(model.stem, INPUTS)}
     for i, block in enumerate(model.blocks):
         parts[f'{i}.norm1'] = norm_affine(block.norm1).astype(np.float16)
@@ -118,10 +119,12 @@ def pack_weights(model):
         parts[f'{i}.conv2'] = conv(block.conv2)
     parts['norm'] = norm_affine(model.norm).astype(np.float16)
     parts['policy'] = fragments(get(model.policy_hidden.weight).reshape(hidden, CHANNELS).T, hidden//8)
-    parts['policy_tail'] = np.concatenate((get(model.policy_hidden.bias), *first(model.spatial if strips else model.policy)))
-    parts['value'] = np.concatenate((*first(model.far), np.zeros(3, np.float32),
+    parts['policy_tail'] = np.concatenate((get(model.policy_hidden.bias), *head(model.spatial if strips else model.policy)))
+    win, win_bias = head(model.value)
+    doubt, doubt_bias = head(model.value, VALUES.index('doubt')) if strips else (np.zeros_like(win), np.float32([NO_DOUBT]))
+    parts['value'] = np.concatenate((*head(model.far), np.zeros(3, np.float32),
                                      get(model.value_hidden.weight).ravel(), get(model.value_hidden.bias),
-                                     *first(model.value), np.zeros(3, np.float32),
+                                     win, doubt, win_bias, doubt_bias, np.zeros(2, np.float32),
                                      get(model.policy_context.weight).ravel() if strips else np.zeros(0, np.float32)))
     offsets, size = {}, 0
     for name, value in parts.items():

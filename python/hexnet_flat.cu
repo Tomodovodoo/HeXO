@@ -350,17 +350,17 @@ extern "C" __global__ void pool(const uint4* in,const float4* weights,const Posi
  if(threadIdx.x<GROUPS)biases[blockIdx.x*GROUPS+threadIdx.x]=reinterpret_cast<uint4*>(result)[threadIdx.x];
 }
 
-// The far logit and win logit of each position from the trunk's normalized pooled mean and max, and with HEXNET2 the bias
-// of each hidden channel of its policy [positions][POLICY_HIDDEN]. weights, binary32: far [192], far bias and three unused;
-// hidden [VALUE_HIDDEN][192], hidden biases [VALUE_HIDDEN]; value [VALUE_HIDDEN], value bias and three unused; context
-// [POLICY_HIDDEN][192].
-extern "C" __global__ void value_head(const uint4* in,const uint4* norm,const float* weights,const Position* positions,float* far,float* win,float* contexts){
+// The far logit of each position and the logits of its win and doubt [positions][2] from the trunk's normalized pooled mean
+// and max, and with HEXNET2 the bias of each hidden channel of its policy [positions][POLICY_HIDDEN]. weights, binary32:
+// far [192], far bias and three unused; hidden [VALUE_HIDDEN][192], hidden biases [VALUE_HIDDEN]; win and doubt
+// [2][VALUE_HIDDEN], their biases and two unused; context [POLICY_HIDDEN][192].
+extern "C" __global__ void value_head(const uint4* in,const uint4* norm,const float* weights,const Position* positions,float* far,float* values,float* contexts){
  constexpr int HIDDEN=VALUE_HIDDEN,CONTEXT=HEXNET2?POLICY_HIDDEN:0,OUTPUTS=HIDDEN+1+CONTEXT,PARTS=2*OUTPUTS<=POOL_ROWS*GROUPS?2:1;
  static_assert(OUTPUTS<=POOL_ROWS*GROUPS && HIDDEN%4==0,"a thread computes at most one output");
  __shared__ float hidden[OUTPUTS][PARTS];
  const float4* value=reinterpret_cast<const float4*>(pooled<true>(in,norm,positions));
  const int output=threadIdx.x/PARTS,slot=threadIdx.x%PARTS;   // output HIDDEN is the far logit, those after it the context
- const float* matrix=weights+2*CHANNELS+4,*biases=matrix+HIDDEN*2*CHANNELS,*last=biases+HIDDEN,*context=last+HIDDEN+4;
+ const float* matrix=weights+2*CHANNELS+4,*biases=matrix+HIDDEN*2*CHANNELS,*win=biases+HIDDEN,*doubt=win+HIDDEN,*last=doubt+HIDDEN,*context=last+4;
  if(output<OUTPUTS){
   float sum=0;const float4* row=reinterpret_cast<const float4*>(output<HIDDEN?matrix+output*2*CHANNELS:output==HIDDEN?weights:context+(output-HIDDEN-1)*2*CHANNELS);
   #pragma unroll 4
@@ -370,9 +370,9 @@ extern "C" __global__ void value_head(const uint4* in,const uint4* norm,const fl
  __syncthreads();
  auto total=[&](int i){float sum=hidden[i][0];for(int part=1;part<PARTS;++part)sum+=hidden[i][part];return sum;};
  if(threadIdx.x==0){
-  float sum=last[HIDDEN];
-  for(int i=0;i<HIDDEN;++i)sum+=max(0.f,total(i)+biases[i])*last[i];
-  win[blockIdx.x]=sum;far[blockIdx.x]=total(HIDDEN)+weights[2*CHANNELS];
+  float sum=last[0],error=last[1];
+  for(int i=0;i<HIDDEN;++i){const float unit=max(0.f,total(i)+biases[i]);sum+=unit*win[i];error+=unit*doubt[i];}
+  values[2*blockIdx.x]=sum;values[2*blockIdx.x+1]=error;far[blockIdx.x]=total(HIDDEN)+weights[2*CHANNELS];
  }
  if(threadIdx.x<CONTEXT)contexts[blockIdx.x*CONTEXT+threadIdx.x]=total(HIDDEN+1+threadIdx.x);
 }

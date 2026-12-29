@@ -18,9 +18,10 @@ template<class T> using ContextMap=std::unordered_map<ContextPtr,T,ContextHash,C
 
 // One evaluation, shared by every request, node, cache and queue that needs it: a logit per legal move in sorted order
 // and the mover's value. `actions` and `values` are set only when a caller listed its moves with a value each, which
-// the request then checks against its own. No logits: the position has no evaluation.
+// the request then checks against its own. No logits: the position has no evaluation. `doubt` is the squared error that the
+// network expects of its value as a win probability, 0 from one that does not say.
 struct Prediction {
- std::vector<float> logits;double value=0;std::vector<int64_t> actions;std::vector<double> values;
+ std::vector<float> logits;double value=0;std::vector<int64_t> actions;std::vector<double> values;double doubt=0;
  // Of complete(): the largest logit and the sum of e^(logit-top), the best move of every `block` moves with the sum of
  // e^(logit-best's) over them, and the value, or the policy's mean of `values`.
  static constexpr int block=32;
@@ -50,6 +51,10 @@ std::pair<int,int> canvas(const Crop& crop,bool rectangular);
 // Renders a crop's cells (gumbel::draw) as hexcrop's eight planes: the crop in the middle of its canvas, the canvas in
 // the first corner of planes of `area` cells with rows `stride` apart, zero elsewhere.
 void render(const uint8_t* cells,const Crop& crop,int remaining,int height,int width,uint8_t* planes,size_t area,int stride);
+// Stores a batch row's evaluation from finite logits: the policy of every cell of its crop, without the outer `inset` on
+// every side, the policy of all legal cells beyond them together, the win and the doubt. Throws on a completed row.
+constexpr float NO_DOUBT=-1e9f;   // as a logit, the doubt of a network without that output: exactly 0
+void decode(void* batch,int row,int inset,const float* policy,float far,float win,float doubt=NO_DOUBT);
 // A decoded batch's evaluations by row, without logits for a position that could not be encoded.
 const std::vector<feeding::PredictionPtr>& predictions(const void* batch);
 }

@@ -274,15 +274,20 @@ struct Batch {
    }
   }
  }
+ void complete(int id,std::shared_ptr<feeding::Prediction> p,float win_logit,float doubt_logit){
+  p->value=std::tanh(double(win_logit)/2);
+  p->doubt=std::max(double(doubt_logit),0.)+std::log1p(std::exp(-std::abs(double(doubt_logit))));   // softplus
+  p->complete();predictions[id]=std::move(p);
+ }
  // Finite predictions of a row that has none: policy[0] is that of the crop's first cell, and its rows are `stride`
  // apart.
- void decode_row(int id,const float* policy,int stride,float far_logit,float win_logit){
+ void decode_row(int id,const float* policy,int stride,float far_logit,float win_logit,float doubt_logit=NO_DOUBT){
   const auto& row=rows[id];const float far=far_logit-(row.outside?std::log(float(row.outside)):0.f);
   auto prediction=std::make_shared<feeding::Prediction>();prediction->logits.resize(size_t(row.moves));
   float* out=prediction->logits.data();const int32_t* index=row.index.get();const int width=row.crop.width;
   if(stride==width)for(int j=0;j<row.moves;++j){const int cell=index[j];out[j]=cell<0?far:policy[cell];}
   else for(int j=0;j<row.moves;++j){const int cell=index[j];out[j]=cell<0?far:policy[int64_t(cell/width)*stride+cell%width];}
-  prediction->value=std::tanh(double(win_logit)/2);prediction->complete();predictions[id]=std::move(prediction);
+  complete(id,std::move(prediction),win_logit,doubt_logit);
  }
  void decode(int index,int start,int count,const float* output,int64_t capacity){auto& g=group(index);int stride=g.side*g.width+2;
   if(start<0 || count<1 || start>int(g.rows.size())-count || !output || capacity<int64_t(count)*stride)
@@ -304,14 +309,14 @@ struct Batch {
  // The crop's first cell in a row's place on its group's canvas.
  int corner(const Group& g,int id)const {const auto& row=rows[id];return row.top()*g.width+row.left();}
  // `policy` holds the crop's cells row by row without the outer `inset` on every side, for engines that need no canvas.
- void decode_crop(int id,int inset,const float* policy,float far_logit,float win_logit){
+ void decode_crop(int id,int inset,const float* policy,float far_logit,float win_logit,float doubt_logit){
   if(predictions[id])throw std::runtime_error("Duplicate packed row completion");
-  if(!inset){decode_row(id,policy,rows[id].crop.width,far_logit,win_logit);return;}
-  const Board b=board(id,inset);decode_board(b,policy,b.width,far_logit,win_logit);
+  if(!inset){decode_row(id,policy,rows[id].crop.width,far_logit,win_logit,doubt_logit);return;}
+  const Board b=board(id,inset);decode_board(b,policy,b.width,far_logit,win_logit,doubt_logit);
  }
  // The prediction of a row that has none from the policy on its board, whose rows are `stride` apart. The legal cells
  // outside share the far logit equally.
- void decode_board(const Board& b,const float* policy,int stride,float far_logit,float win_logit){
+ void decode_board(const Board& b,const float* policy,int stride,float far_logit,float win_logit,float doubt_logit){
   const auto& row=rows[b.row];auto prediction=std::make_shared<feeding::Prediction>();prediction->logits.resize(size_t(row.moves));
   float* out=prediction->logits.data();const uint32_t width=uint32_t(row.crop.width);std::vector<int> outside;
   for(int j=0;j<row.moves;++j){
@@ -320,7 +325,7 @@ struct Batch {
    else outside.push_back(j);
   }
   if(!outside.empty()){const float rest=far_logit-std::log(float(outside.size()));for(int j:outside)out[j]=rest;}
-  prediction->value=std::tanh(double(win_logit)/2);prediction->complete();predictions[b.row]=std::move(prediction);
+  complete(b.row,std::move(prediction),win_logit,doubt_logit);
  }
  // A crop is the box of all legal cells; the board lies `inset` cells inside it.
  Board board(int id,int inset)const {
@@ -377,12 +382,13 @@ struct Batch {
   if(!runs){std::memset(tiles,0,4*sizeof(int32_t));++runs;}    // an empty run keeps the grids positive
   return runs;
  }
- void read(int index,const float* policy,const float* far,const float* value){
-  auto& s=strip(index);if(!policy || !far || !value)throw std::runtime_error("Missing strip predictions");
+ // `values` holds two logits for every board: the win and the doubt.
+ void read(int index,const float* policy,const float* far,const float* values){
+  auto& s=strip(index);if(!policy || !far || !values)throw std::runtime_error("Missing strip predictions");
   int64_t at=0;
   for(int k=0;k<int(s.boards.size());++k){
    const auto& b=s.boards[k];if(predictions[b.row])throw std::runtime_error("Duplicate packed row completion");
-   decode_board(b,policy+at,s.width,far[k],value[k]);at+=int64_t(b.height+1)*s.width;
+   decode_board(b,policy+at,s.width,far[k],values[2*k],values[2*k+1]);at+=int64_t(b.height+1)*s.width;
   }
  }
  // The evaluations by row, without logits for a position that could not be encoded.
@@ -405,6 +411,7 @@ struct Batch {
  }
 };
 const std::vector<feeding::PredictionPtr>& predictions(const void* batch){return static_cast<const Batch*>(batch)->completed();}
+void decode(void* batch,int row,int inset,const float* policy,float far,float win,float doubt){static_cast<Batch*>(batch)->decode_crop(row,inset,policy,far,win,doubt);}
 }
 
 extern "C" {
@@ -449,10 +456,11 @@ HX_API int hxgp_rows(void* p){return int(static_cast<packing::Batch*>(p)->rows.s
 HX_API const uint8_t* hxgp_crop(void* p,int row,int* out){const auto& r=static_cast<const packing::Batch*>(p)->rows[row];
  if(!r.height)return nullptr;
  out[0]=r.crop.height;out[1]=r.crop.width;out[2]=r.remaining;return r.cells;}
-HX_API int hxgp_board_decode(void* p,int row,int inset,const float* policy,float far,float value){try{static_cast<packing::Batch*>(p)->decode_crop(row,inset,policy,far,value);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+HX_API int hxgp_board_decode(void* p,int row,int inset,const float* policy,float far,float value){try{packing::decode(p,row,inset,policy,far,value);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxgp_crop_decode(void* p,int row,const float* policy,float far,float value){return hxgp_board_decode(p,row,0,policy,far,value);}
 // Strips of the batch: hxgp_strips plans them and writes {width, rows, boards} of at most `size`; draw fills one's arrays and
-// returns its number of tiles; read takes one's predictions. As above, planning and drawing end with the first submission.
+// returns its number of tiles; read takes one's predictions, `values` holding every board's win and doubt logits. As above,
+// planning and drawing end with the first submission.
 HX_API int hxgp_strips(void* p,int inset,int step,int64_t capacity,int64_t launch,int32_t* out,int size){try{
  auto& b=*static_cast<packing::Batch*>(p);const int n=b.cut(inset,step,capacity,launch);
  if(n>size || (n && !out))throw std::runtime_error("Too many strips");
@@ -460,7 +468,7 @@ HX_API int hxgp_strips(void* p,int inset,int step,int64_t capacity,int64_t launc
  return n;
 }catch(const std::exception& e){gumbel::error=e.what();return -1;}}
 HX_API int hxgp_strip_draw(void* p,int index,int band,uint8_t* codes,uint8_t* mask,int32_t* first,float* count,int32_t* owner,int32_t* tiles){try{return static_cast<packing::Batch*>(p)->draw(index,band,codes,mask,first,count,owner,tiles);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
-HX_API int hxgp_strip_read(void* p,int index,const float* policy,const float* far,const float* value){try{static_cast<packing::Batch*>(p)->read(index,policy,far,value);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+HX_API int hxgp_strip_read(void* p,int index,const float* policy,const float* far,const float* values){try{static_cast<packing::Batch*>(p)->read(index,policy,far,values);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 // Launch a sequence of CUDA kernels on a stream: `launch` is the driver's cuLaunchKernel, whose context is current. One of a
 // step's two grid sides is fixed, the other is sizes[measure]/unit rounded up. Returns the driver's error code.
 struct Step { void* function;void** parameters;int32_t fixed,axis,measure,unit,block,reserved; };
@@ -473,4 +481,6 @@ HX_API int hxgp_launch(void* launch,void* stream,const Step* steps,int count,con
 }
 // Borrowed output buffers remain valid until hxgp_free. No tree is accessed by decoding.
 HX_API int hxgp_outputs(void* p,void** out){try{static_cast<packing::Batch*>(p)->outputs(out);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+// The doubt of every row (feeding::Prediction).
+HX_API int hxgp_doubts(void* p,double* out){try{for(const auto& row:packing::predictions(p))*out++=row->doubt;return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 }

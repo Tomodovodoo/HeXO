@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 import hexnet
-from hexnet2 import HALO
+from hexnet2 import HALO, VALUES
 import hexstrip
 from hexstrip import INPUTS, Layout, Strip
 from neural_search import native, bind, ptr, checked
@@ -29,6 +29,7 @@ BOARDS = 4096     # of one batch
 STEP = 4          # strip widths are multiples of it
 FIXED = 4096      # what a forward costs besides its cells, in cells
 PER_CELLS, PER_BOARDS, PER_TILES = range(3)    # what the varying side of a launch's grid counts
+USED = [VALUES.index('value'), VALUES.index('doubt')]    # what the search takes of the values
 
 
 class Step(C.Structure):
@@ -83,7 +84,7 @@ class StripEngine:
                                  ('owner', 4*height), ('tiles', 16*(height//(band or height)+boards+1))):
                 places[name], size = size, size+(length+63)//64*64
             strips.append((width, height, boards, band, places, results))
-            results += height*width+2*boards
+            results += height*width+(1+len(USED))*boards
         cuda = self.device.type == 'cuda'
         host = hexnet.staging_buffer(staging, 'strips', size, (), torch.uint8, cuda)
         answer = hexnet.staging_buffer(staging, 'answers', results, (), torch.float32, cuda)
@@ -111,7 +112,7 @@ class StripEngine:
                     part = lambda name, length: self.input[places[name]:][:length]
                     out = model.heads(Strip(Layout(np.diff(first)//width, width, self.device), part('codes', n),
                                                  part('count', 4*boards).view(torch.float32)), policy_only=True)
-                    self.output[at:at+n+2*boards] = torch.cat((out['spatial'][:, 0], out['far'][:, 0], out['value'][:, 0]))
+                    self.output[at:at+n+(1+len(USED))*boards] = torch.cat((out['spatial'][:, 0], out['far'][:, 0], out['value'][:, USED].flatten()))
             answer.copy_(self.output[:results], non_blocking=True)
 
         def decoder(index, n, boards, at):
@@ -179,7 +180,7 @@ class StripEngine:
         dense(self.pooled, (torch.cat((model.policy_context.weight, model.value_hidden.weight)),
                             torch.cat((model.policy_hidden.bias, model.value_hidden.bias))), self.hidden, 2*c)
         dense(self.pooled, (model.far.weight[:1], model.far.bias[:1]), arrays['far'], 2*c)
-        dense(self.hidden[:, h:], (model.value.weight[:1], model.value.bias[:1]), arrays['value'], h+v, relu=1)
+        dense(self.hidden[:, h:], (model.value.weight[USED], model.value.bias[USED]), arrays['value'], h+v, relu=1)
         add(hexstrip.kernel('policy', C=c, H=h, FROM=h+v), 128, PER_CELLS, 64, self.x, *norm, hexstrip.pack(model.policy_hidden.weight[:, None]),
             self.hidden, arrays['owner'], model.spatial.weight[0].contiguous(), model.spatial.bias[:1], arrays['policy'], n, across)
         return (Step*len(steps))(*steps), alive

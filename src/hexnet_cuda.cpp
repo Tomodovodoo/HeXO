@@ -8,6 +8,7 @@
 // The driver library is resolved at run time: building needs no CUDA toolkit, and hosts without a GPU only fail when
 // they construct an engine.
 #include "hexo.hpp"
+#include "gumbel_feed.hpp"
 #include "thread_error.hpp"
 #include <algorithm>
 #include <chrono>
@@ -25,7 +26,6 @@
 
 extern "C" int hxgp_rows(void*);
 extern "C" const uint8_t* hxgp_crop(void*,int,int*);
-extern "C" int hxgp_board_decode(void*,int,int,const float*,float,float);
 
 namespace flat {
 using Address=unsigned long long;   // CUdeviceptr
@@ -92,6 +92,8 @@ private:
 };
 
 constexpr int CHANNEL_BYTES=96*2,GROUPS=12,FEATURE_BYTES=32*2,CONTEXT_BYTES=4*128,REACH=5,ALIGN=256;   // hexnet_flat.cu's layout, a context of at most 128
+// Bytes of a pass's logits: the policy of every cell, the far logit of every position, then each one's win and doubt.
+constexpr int64_t logits(int64_t cells,int64_t positions){return 4*(cells+3*positions);}
 constexpr int64_t aligned(int64_t bytes){return (bytes+ALIGN-1)/ALIGN*ALIGN;}
 struct Position { uint32_t offset,height,width,remaining; };   // hexnet_flat.cu's table entry
 // The kernels' block shapes, as hexnet_flat.py compiled them, and how many cells of a batch's crops the network leaves out
@@ -108,7 +110,7 @@ struct Arena {
   geo=take(4*cell_limit);features=take(FEATURE_BYTES*cell_limit);
   trunk=take(CHANNEL_BYTES*cell_limit);inner=take(CHANNEL_BYTES*cell_limit);lines=take(CHANNEL_BYTES*cell_limit);
   biases=take(CHANNEL_BYTES*position_limit);contexts=take(CONTEXT_BYTES*position_limit);
-  output=take(4*(cell_limit+2*position_limit));   // policy per cell, then far and win per position
+  output=take(logits(cell_limit,position_limit));
   bytes=at;
  }
 };
@@ -157,7 +159,7 @@ class Engine {
   const int tiles=blocks_of(shape.conv_cells),lines=GROUPS*blocks_of(shape.run*shape.line_threads),step=stride(pass.width);
   const Address table=base+arena.table,input=table+(count+1)*sizeof(Position),geo=base+arena.geo,features=base+arena.features;
   const Address x=base+arena.trunk,y=base+arena.inner,z=base+arena.lines,biases=base+arena.biases,output=base+arena.output;
-  const Address far_logits=output+4*Address(n),win_logits=far_logits+4*Address(count),contexts=base+arena.contexts,none=0;
+  const Address far_logits=output+4*Address(n),value_logits=far_logits+4*Address(count),contexts=base+arena.contexts,none=0;
   const int narrow=conv_bytes(FEATURE_BYTES/16,pass.width),wide=conv_bytes(GROUPS,pass.width),slab=line_bytes(pass.width);
   launch(EXPAND,blocks_of(256),256,0,input,table,count,geo,features);
   launch(STEM,tiles,shape.conv_threads,narrow,features,stem,none,geo,x,n,step);
@@ -167,7 +169,7 @@ class Engine {
    launch(block.pooled?LINE_BIAS:LINE,lines,shape.line_threads,slab,y,block.line,biases,geo,z,n,reach(pass.width));
    launch(CONV_ADD,tiles,shape.conv_threads,wide,z,block.conv2,block.norm2,geo,x,n,step);
   }
-  launch(VALUE,count,384,0,x,norm,value,table,far_logits,win_logits,contexts);
+  launch(VALUE,count,384,0,x,norm,value,table,far_logits,value_logits,contexts);
   launch(POLICY,blocks_of(128),256,0,x,norm,policy,policy_tail,geo,contexts,output,n);
  }
 
@@ -189,7 +191,7 @@ class Engine {
   flight.rows.clear();flight.cells.clear();flight.strides.clear();flight.positions.clear();flight.passes.clear();
   int64_t input=0,output=0;
   auto seal=[&]{if(!flight.passes.empty()){auto& p=flight.passes.back();
-   input+=aligned((p.count+1)*int64_t(sizeof(Position))+p.cells);output+=aligned(4*(int64_t(p.cells)+2*p.count));}};
+   input+=aligned((p.count+1)*int64_t(sizeof(Position))+p.cells);output+=aligned(logits(p.cells,p.count));}};
   for(int row=0,count=hxgp_rows(batch);row<count;++row){
    int extent[3];const auto* crop=hxgp_crop(batch,row,extent);if(!crop)continue;
    const int inset=shape.inset;int height=extent[0]-2*inset,width=extent[1]-2*inset;if(height<1 || width<1)height=width=0;
@@ -249,7 +251,7 @@ public:
   if(!layout(flight,batch))return -1;
   size_t input=0,output=0;
   if(!flight.passes.empty()){const auto& last=flight.passes.back();
-   input=size_t(last.input+(last.count+1)*int64_t(sizeof(Position))+last.cells);output=size_t(last.output+4*(int64_t(last.cells)+2*last.count));}
+   input=size_t(last.input+(last.count+1)*int64_t(sizeof(Position))+last.cells);output=size_t(last.output+logits(last.cells,last.count));}
   reserve(flight.input,flight.input_bytes,input);reserve(flight.output,flight.output_bytes,output);
   flight.batch=batch;flight.busy=true;
   try {
@@ -263,7 +265,7 @@ public:
      if(size<size_t(shape.run))std::memset(bytes+at.offset+size,0,shape.run-size);}
     cuda.check(cuda.upload(base+arena.table,table,(pass.count+1)*sizeof(Position)+pass.cells,stream));
     run(pass);
-    cuda.check(cuda.download(flight.output+pass.output,base+arena.output,4*(size_t(pass.cells)+2*size_t(pass.count)),stream));
+    cuda.check(cuda.download(flight.output+pass.output,base+arena.output,size_t(logits(pass.cells,pass.count)),stream));
     cells+=pass.cells;
    }
    cuda.check(cuda.record_event(flight.event,stream));
@@ -291,12 +293,12 @@ public:
   const auto landed=Clock::now();
   struct Free { Engine& engine;Flight& flight;~Free(){std::lock_guard<std::mutex> lock(engine.mutex);flight.batch=nullptr;flight.busy=false;} } free{*this,flight};
   if(decode)for(const auto& pass:flight.passes){
-   const auto* policy=reinterpret_cast<const float*>(flight.output+pass.output),*far_logits=policy+pass.cells,*win_logits=far_logits+pass.count;
+   const auto* policy=reinterpret_cast<const float*>(flight.output+pass.output),*far_logits=policy+pass.cells,*value_logits=far_logits+pass.count;
    int bad=0;
-   for(int i=0;i<pass.cells+2*pass.count;++i){uint32_t bits;std::memcpy(&bits,policy+i,4);bad|=(bits&0x7f800000u)==0x7f800000u;}
+   for(int64_t i=0;i<logits(pass.cells,pass.count)/4;++i){uint32_t bits;std::memcpy(&bits,policy+i,4);bad|=(bits&0x7f800000u)==0x7f800000u;}
    if(bad)throw std::runtime_error("Nonfinite dense model predictions");
    for(int i=0;i<pass.count;++i)
-    if(!hxgp_board_decode(flight.batch,flight.rows[pass.first+i],shape.inset,policy+flight.positions[pass.first+i].offset,far_logits[i],win_logits[i]))throw std::runtime_error(gumbel::error);
+    packing::decode(flight.batch,flight.rows[pass.first+i],shape.inset,policy+flight.positions[pass.first+i].offset,far_logits[i],value_logits[2*i],value_logits[2*i+1]);
   }
   const auto done=Clock::now();std::lock_guard<std::mutex> lock(mutex);
   wait_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(landed-began).count();

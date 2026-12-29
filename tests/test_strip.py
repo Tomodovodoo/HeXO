@@ -153,13 +153,17 @@ class Network(unittest.TestCase):
                 self.addCleanup(rows.close)
                 flight = native_dense.submit(evaluator, rows)
                 self.assertEqual(isinstance(flight, native_dense.Forward), net is small)
-                outputs = flight.collect().outputs()
+                outputs, doubts = flight.collect().outputs(), rows.doubts()
             offsets = np.ctypeslib.as_array(C.cast(outputs[0], C.POINTER(C.c_int64)), shape=(len(trees)+1,))
             logits, values = (np.ctypeslib.as_array(C.cast(outputs[i], C.POINTER(C.c_double)), shape=(int(offsets[-1]),)) for i in (2, 3))
             want = hexnet.DenseEvaluator(net.set_kernels('reference'), 'cpu').evaluate(histories)
-            for a, b, w in zip(offsets, offsets[1:], want):
+            for a, b, w, h, doubt in zip(offsets, offsets[1:], want, histories, doubts):
                 np.testing.assert_allclose(logits[a:b], w['logits'], rtol=0, atol=tolerance)
                 np.testing.assert_allclose(values[a:b], w['q'], rtol=0, atol=tolerance)
+                with torch.no_grad():
+                    strip, _, _ = net.strip(torch.from_numpy(hexcrop.encode(h, rectangular=True).planes)[None])
+                    self.assertAlmostEqual(doubt, float(F.softplus(net.heads(strip)['value'][0, 4])), delta=tolerance/10)
+            self.assertGreater(np.ptp(doubts), tolerance/2)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
     def test_kernels_match_the_reference(self):
