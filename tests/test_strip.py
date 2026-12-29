@@ -43,6 +43,11 @@ def full_strip(planes):
     return hexstrip.Strip(hexstrip.Layout([h]*b, w), codes.to(torch.uint8).flatten())
 
 
+def random_heads(b):
+    return dict(spatial=torch.randn(len(b.strip), len(hexnet2.SPATIAL)), far=torch.randn(b.samples, len(hexnet2.POLICIES)),
+                value=torch.randn(b.samples, len(hexnet2.VALUES)))
+
+
 def random_hexnet():
     torch.manual_seed(0)
     net = hexnet.HexNet(hexnet.HexNetConfig(blocks=3, channels=32, value_hidden=16, head_channels=8), 'masked').eval()
@@ -89,6 +94,13 @@ class Network(unittest.TestCase):
         torch.testing.assert_close(logits[crop], want['policy'].view_as(crop)[crop], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(got['value'][:, 0], want['value_logit'], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(got['far'][:, 0], want['far'], atol=1e-4, rtol=1e-4)
+        mixed = hexnet2.convert(net)
+        with torch.no_grad():
+            mixed.spatial.bias[4], mixed.far.bias[4] = 3., 5.
+            out = hexnet2.hopeful(mixed, .5).heads(strip)
+            a, b = (mixed.spatial.bias[i]-converted.spatial.bias[0] for i in (0, 4))
+        torch.testing.assert_close(out['spatial'][:, 0]-got['spatial'][:, 0], torch.full((len(strip),), float(a)), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(a, b/2)
         grown = hexnet2.grow(converted, strip, 64, 5, pools=(4,), attention=(2,), policy_hidden=16, value_hidden=32)
         with torch.no_grad():
             larger, inside = grown.heads(strip), strip.mask.bool()
@@ -306,8 +318,7 @@ class Data(unittest.TestCase):
             self.assertAlmostEqual(float(b.lesson[1][j]), 1-float(want.sum()), places=4)
             if weights[i, 2]:
                 self.assertAlmostEqual(float(b.lesson[2][j]), float(out['value_logit'][0].sigmoid()), places=4)
-        out = {k: v.requires_grad_() for k, v in dict(spatial=torch.randn(len(b.strip), len(hexnet2.SPATIAL)), far=torch.randn(b.samples, 4),
-                                                      value=torch.randn(b.samples, 4)).items()}
+        out = random_heads(b)
         _, stats = strip_learn.objective(out, b, strip_learn.Settings(''))
         self.assertTrue(all(float(stats[k][0]) > 0 and float(stats[k][1]) == b.taught.sum() for k in ('teacher', 'teacher_soft', 'teacher_value')))
         loss, first = 0., 0
@@ -342,33 +353,37 @@ class Data(unittest.TestCase):
         torch.manual_seed(0)
         for boards in self.store.render(rows, np.zeros(len(rows), int), min_cells=0):
             b, (policy, value, _) = strip_learn.Batch(boards, weights, 'cpu'), weights[boards.index].T
-            out = dict(spatial=torch.randn(len(b.strip), len(hexnet2.SPATIAL)), far=torch.randn(b.samples, 4), value=torch.randn(b.samples, 4))
+            out = random_heads(b)
             _, stats = strip_learn.objective(out, b, settings)
             want, first = dict.fromkeys(stats, 0.), 0
             for j, height in enumerate(boards.heights):
                 cells = slice(first, first := first+height*boards.width)
                 code, when, logits = b.strip.codes[cells], b.when[cells], out['spatial'][cells]
                 legal = (code & 4) > 0
+                doubt, excess = F.softplus(out['value'][j, 4]), float(b.value[j, 1]-out['value'][j, 1].sigmoid())
+                want['doubt'] += float(F.huber_loss(doubt, torch.tensor(excess**2), delta=.4)*b.value_weight[j, 1]*value[j])
+                hope = float(((excess/(doubt+1e-3).sqrt()-1.5)*3).sigmoid()*b.value_weight[j, 1])
                 for head, name in enumerate(replay.HEADS):
                     m = boards.entry_head == 3*j+head
-                    for column, power, weight, key in ((head, 1, policy[j] if head == 0 else 1, name),)+(((3, .25, policy[j], 'soft'),) if head == 0 else ()):
+                    others = ((3, .25, policy[j], 'soft'), (4, 1, policy[j]*hope, 'optimistic')) if head == 0 else ()
+                    for column, power, weight, key in ((head, 1, policy[j] if head == 0 else 1, name), *others):
                         target = torch.zeros(len(code)).index_add(0, b.entry_cell[m]-cells.start, b.entry_prob[m])[legal]**power
                         target = torch.cat((target, b.far[j, head:head+1]**power))
                         if b.weight[j, head]:
                             whole = torch.cat((logits[legal, column], out['far'][j, column:column+1]))
                             want[key] += float(weight*F.cross_entropy(whole[None], target[None]/target.sum()))
-                bce = F.binary_cross_entropy_with_logits(out['value'][j], b.value[j], reduction='none')*b.value_weight[j]*value[j]
+                bce = F.binary_cross_entropy_with_logits(out['value'][j, :4], b.value[j], reduction='none')*b.value_weight[j]*value[j]
                 want['value'] += float(bce[0])
                 want['averages'] += float(bce[1:].sum())
                 mine = torch.tensor([player_at(int(b.remaining[j] == 2)+int(w)-1) == player_at(int(b.remaining[j] == 2)) for w in when])
                 empty = (code & 11) == 8
                 for k, (horizon, own) in enumerate(((6, True), (6, False), (20, True), (20, False))):
                     target = ((when > 0) & (when <= horizon) & (mine == own)).float()
-                    want['occupancy'] += float(b.known[j, k//2]*F.binary_cross_entropy_with_logits(logits[empty, 4+k], target[empty], reduction='sum'))/100
+                    want['occupancy'] += float(b.known[j, k//2]*F.binary_cross_entropy_with_logits(logits[empty, 5+k], target[empty], reduction='sum'))/100
                 for k, side in enumerate((1, -1)):
                     target = (((code & 128) > 0) & bool(b.known[j, 2] == side)).float()
                     crop = (code & 8) > 0
-                    want['line'] += float(abs(b.known[j, 2])*F.binary_cross_entropy_with_logits(logits[crop, 8+k], target[crop], reduction='sum'))/100
+                    want['line'] += float(abs(b.known[j, 2])*F.binary_cross_entropy_with_logits(logits[crop, 9+k], target[crop], reduction='sum'))/100
             for name, (total, _) in stats.items():
                 self.assertAlmostEqual(float(total), want[name], delta=1e-3*max(1, abs(want[name])), msg=name)
 

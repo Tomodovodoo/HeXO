@@ -87,14 +87,17 @@ class Settings:
     max_cells: int = 110000       # of one strip: bounds the memory of its activations
     held_out: float = .02         # share of games kept for validation
     validation: int = 4096        # held-out positions per part
+    check: int = 2000             # steps between validations within a cycle; the averages of each stay in RUN/averages
     seed: int = 1
     # Loss weights per position.
     policy: float = 1.
     partner: float = .15
     reply: float = .15
-    soft: float = 2.
+    soft: float = 8.              # KataGo's; its gradients are far smaller than those of the policy
+    optimistic: float = 1.
     value: float = 1.
     averages: float = .4          # each of the three temporal value averages
+    doubt: float = 2.
     occupancy: float = .5         # per position the cell losses of four maps, summed over empty cells and divided by 100
     line: float = .5
     teacher_value: float = 1.
@@ -296,17 +299,20 @@ def objective(out, b, s):
     top = far.detach().index_reduce(0, sample, logits.detach(), 'amax').clamp_min(-1e9)
     total = (far-top).exp().index_add(0, sample, (logits-top[sample]).exp())
     normaliser = top+total.log()
-    head = b.entry_head % 3
     heads = len(replay.HEADS)
+    owner, head = b.entry_head//heads, b.entry_head % heads
     gathered = torch.zeros(b.samples*heads, device=spatial.device).index_add(0, b.entry_head, spatial[b.entry_cell, head]*b.entry_prob)
     outside = torch.where(b.far > 0, far[:, :heads].clamp_min(-1e9), 0)*b.far
     entropy = normaliser[:, :heads]-gathered.view(-1, heads)-outside    # cross entropies [samples, HEADS]
-    first = head == 0
-    softened = torch.where(first, b.entry_prob, 0)**.25
-    far_soft = b.far[:, 0]**.25
-    mass = far_soft.index_add(0, b.entry_head//heads, softened).clamp_min(1e-9)
-    soft = normaliser[:, 3]-(torch.zeros_like(mass).index_add(0, b.entry_head//heads, spatial[b.entry_cell, 3]*softened)
-                             + torch.where(far_soft > 0, far[:, 3].clamp_min(-1e9), 0)*far_soft)/mass
+
+    def against_search(column, prob, rest):
+        """Cross entropies of another policy with one on the entries of the search's policy and on the cells outside."""
+        inside = torch.zeros_like(rest).index_add(0, owner, spatial[b.entry_cell, column]*prob)
+        return normaliser[:, column]-inside-torch.where(rest > 0, far[:, column].clamp_min(-1e9), 0)*rest
+    searched, beyond = torch.where(head == 0, b.entry_prob, 0), b.far[:, 0]
+    mass = (beyond**.25).index_add(0, owner, searched**.25).clamp_min(1e-9)
+    soft = against_search(POLICIES.index('soft'), searched**.25/mass[owner], beyond**.25/mass)
+    optimistic = against_search(POLICIES.index('optimistic'), searched, beyond)
     own = b.weight[:, 0]*b.policy_scale
 
     # The divergences of the policy, the soft one and the value from the teacher's, softened as the stored searches are.
@@ -326,9 +332,14 @@ def objective(out, b, s):
             entropy_of_target = torch.special.entr(rest).index_add(0, sample, torch.special.entr(target))
             lessons[name] = cross-entropy_of_target, b.taught, s.soft if column else s.policy
 
-    # Values
-    value = F.binary_cross_entropy_with_logits(out['value'].float(), b.value, reduction='none')
+    # Values. The error to expect of the shortest average, and from it KataGo's optimistic policy: that of the positions
+    # whose next search values beat the prediction by more than about 1.5 expected errors.
+    values, doubt = out['value'].float().split((4, 1), 1)
+    value = F.binary_cross_entropy_with_logits(values, b.value, reduction='none')
     value_weight = b.value_weight*b.value_scale[:, None]
+    excess, doubt = b.value[:, 1]-values[:, 1].detach().sigmoid(), F.softplus(doubt[:, 0])
+    error = F.huber_loss(doubt, excess**2, reduction='none', delta=.4)
+    hope = ((excess/(doubt.detach()+1e-3).sqrt()-1.5)*3).sigmoid()*b.value_weight[:, 1]
 
     # Where stones will stand, on cells empty now; the cells of the six that ended the game, on all cells.
     when, left = b.when.int(), b.remaining[sample]
@@ -347,6 +358,7 @@ def objective(out, b, s):
 
     parts = dict(policy=(entropy[:, 0], own, s.policy), partner=(entropy[:, 1], b.weight[:, 1], s.partner),
                  reply=(entropy[:, 2], b.weight[:, 2], s.reply), soft=(soft, own, s.soft),
+                 optimistic=(optimistic, own*hope, s.optimistic), doubt=(error, value_weight[:, 1], s.doubt),
                  value=(value[:, 0], value_weight[:, 0], s.value),
                  averages=(value[:, 1:], value_weight[:, 1:], s.averages),
                  occupancy=(occupancy, horizon, s.occupancy), line=(lines, winner.abs()[:, None].expand(-1, 2), s.line))
@@ -515,15 +527,20 @@ class Learner:
                     seen, skipped, waited, sums, t = 0, 0, 0., {}, time.time()
                 if self.at % save_every == 0:
                     self.save()
+                if (self.at-self.begin) % s.check == 0 and self.at < self.begin+s.steps:
+                    self.export('averages', store)
         finally:
             feed.close()
         if self.at >= self.begin+s.steps:
-            folder = self.run/'checkpoints'
-            folder.mkdir(exist_ok=True)
-            hexnet2.save_model(folder/f'{self.at}.pt', self.average)
-            self.log(validation=self.validate(store))
+            self.export('checkpoints', store)
             self.begin = self.at
         self.save()
+
+    def export(self, folder, store):
+        """Write the averaged weights to RUN/folder/<step>.pt and log how they do on held-out games."""
+        (self.run/folder).mkdir(exist_ok=True)
+        hexnet2.save_model(self.run/folder/f'{self.at}.pt', self.average)
+        self.log(validation=self.validate(store))
 
     @torch.no_grad()
     def validate(self, store, model=None):

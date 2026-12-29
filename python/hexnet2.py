@@ -6,9 +6,10 @@ What changes against hexnet.HexNet:
   * Batch norms are replaced by Affine, a batch norm frozen to given statistics, so training and inference compute the
     same function and the samples of a batch do not interact.
   * hexstrip runs trunk and gradients as fused bf16 kernels over a strip of boards of any height.
-  * Four move distributions (this stone, the partner stone of the same turn, the opponent's reply, a softened copy of
-    this stone), four values (the result, then temporal averages of later search values), where stones will stand
-    after 6 and 20 placements, and the winning line.
+  * Five move distributions (this stone, the partner stone of the same turn, the opponent's reply, a softened copy of
+    this stone, this stone where the next turns went better than expected), the result, three temporal averages of later
+    search values, the squared error to expect of the shortest, where stones will stand after 6 and 20 placements, and
+    the winning line.
 
 `convert` turns a HexNet into the HexNet2 with margin 8 that computes the same function, and `grow` widens and deepens a
 HexNet2 without changing its outputs: new channels and blocks start with zero outgoing weights. The module follows
@@ -26,8 +27,8 @@ import hexstrip
 from hexstrip import INPUTS, REACH, TAPS, Layout, Strip
 
 SCHEMA = 'hexo-strip-policy-value-v1'
-POLICIES = ('policy', 'partner', 'reply', 'soft')
-VALUES = ('value', 'short', 'middle', 'long')
+POLICIES = ('policy', 'partner', 'reply', 'soft', 'optimistic')
+VALUES = ('value', 'short', 'middle', 'long', 'doubt')    # win logits, but softplus(doubt) is the squared error of `short`
 MAPS = ('own_6', 'opponent_6', 'own_20', 'opponent_20', 'own_line', 'opponent_line')
 SPATIAL = POLICIES+MAPS
 HALO = 8        # hexcrop's legal radius: planes hold the box of all legal cells
@@ -198,8 +199,8 @@ class HexNet2(nn.Module):
 
     def heads(self, strip, policy_only=False):
         """dict of fp32 outputs: spatial [N, SPATIAL] logits (junk on padding), far [samples, POLICIES] logit of all legal
-        cells outside the board together, value [samples, VALUES] win logits of the side to move. policy_only computes
-        the first column of spatial alone."""
+        cells outside the board together, value [samples, VALUES] of the side to move. policy_only computes the first
+        column of spatial alone."""
         x = hexstrip.activate(strip, self.trunk(strip), *self.norm())
         pooled = hexstrip.pooled(strip, x)
         hidden = F.linear(x, self.policy_hidden.weight.to(x.dtype), self.policy_hidden.bias.to(x.dtype))
@@ -300,16 +301,17 @@ def convert(source):
             layer.weight[names.index(name)] = weight*scale
             layer.bias[names.index(name)] = bias*scale+offset
     model.spatial.bias[len(POLICIES):] = -4.
-    for name, scale in (('policy', 1.), ('partner', 1.), ('reply', 1.), ('soft', .25)):
+    for name, scale in (('policy', 1.), ('partner', 1.), ('reply', 1.), ('soft', .25), ('optimistic', 1.)):
         head(model.spatial, SPATIAL, name, 'policy', scale=scale)
         head(model.far, POLICIES, name, 'far', scale=scale)
     head(model.spatial, SPATIAL, 'reply', 'aux_spatial')
     for side, row in (('own', 1), ('opponent', 2)):    # classes empty, own, opponent after 20 placements
         head(model.spatial, SPATIAL, side+'_20', 'future_masked', row, 0)
         head(model.spatial, SPATIAL, side+'_6', 'future_masked', row, 0, offset=-1.)
-    for name in VALUES:
+    for name in VALUES[:4]:
         head(model.value, VALUES, name, 'value')
     head(model.value, VALUES, 'short', 'short_value')
+    model.value.bias[VALUES.index('doubt')] = -4.
     return model
 
 
@@ -385,6 +387,16 @@ def calibrate(model, strip, kept, attended, final):
             measure(layer.norm, x, attended[i])
             x = hexstrip.attention_reference(strip, x, *layer.parameters_in_order())
     measure(model.norm, x, final)
+
+
+@torch.no_grad()
+def hopeful(model, share):
+    """`model` with `share` of the optimistic policy's logits in its first, the one that searches use; in place."""
+    i = POLICIES.index('optimistic')
+    for layer in (model.spatial, model.far):
+        for p in (layer.weight, layer.bias):
+            p[0] += share*(p[i]-p[0])
+    return model.eval()
 
 
 def checkpoint(model):
