@@ -758,7 +758,7 @@ inline std::vector<Cell> winning_turn(owner::Owner& owner,Cell first){
  auto& t=*owner.views[0].tree;auto& root=*t.root;const int side=t.board.player;
  if(root.exact_winner!=side)return {};
  if(const int i=root.find(first);i<0 || root.state(i).exact_winner!=side)return {};
- Board after=t.board;if(!after.legal(first))return {};after.make(first);
+ auto& after=t.board;if(!after.legal(first))return {};Restore restore(after);after.make(first);
  if(after.winner>=0 || after.player!=side)return {first};
  if(after.remaining!=1)return {};
  for(auto& completion:after.completions(side,1))if(completion.size()==1 && after.legal(completion[0]))return {first,completion[0]};

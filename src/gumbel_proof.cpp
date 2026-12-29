@@ -98,7 +98,7 @@ struct Frontier {
   auto task=std::make_shared<Task>();task->key=key;task->node=node;task->history=history;task->generation=generation;
    task->impact=impact;task->change=task->observed_change=change;task->born=++next;task->facts=revision;
    // Stamped solvers search quiet defender zones, so only unstamped loops close them.
-   if(!stamps && quiet<0){Board board;for(Cell c:history)board.make(c);quiet=!board.completions(board.player,board.remaining).empty() || board.completions(1-board.player).empty();}
+   if(!stamps && quiet<0){gumbel::RulesBoard board;for(Cell c:history)board.make(c);quiet=!board.completions(board.player,board.remaining).empty() || board.completions(1-board.player).empty();}
    if(!stamps && quiet)task->closed=task->fixed=2;
    tasks.emplace(key,std::move(task));
  }
@@ -418,13 +418,13 @@ struct Loop {
  size_t neural(Endpoint& job){
   if(job.neural.empty())return 0;
   auto start=Clock::now();auto& o=*pool.games[job.game];
-  Board base;for(Cell c:job.history){if(!base.legal(c))throw std::runtime_error("Invalid frontier root");base.make(c);}
+  gumbel::RulesBoard board;for(Cell c:job.history){if(!board.legal(c))throw std::runtime_error("Invalid frontier root");board.make(c);}
   size_t cursor=0,paths=0,added=0;
   while(cursor<job.neural.size()){
    if(job.neural.size()-cursor<2 || ++paths>size_t(endpoint_limit))throw std::runtime_error("Malformed neural frontier");
    int64_t count=job.neural[cursor++],reason=job.neural[cursor++];
    if(count<1 || count>64 || reason<0 || reason>1 || job.neural.size()-cursor<size_t(2*count))throw std::runtime_error("Malformed neural path");
-   Board board=base;auto history=job.history;bool valid=board.winner<0;
+   Restore restore(board);auto history=job.history;bool valid=board.winner<0;
    for(int i=0;i<count;++i){Cell c{job.neural[cursor],job.neural[cursor+1]};cursor+=2;
     if(!valid || c.q<-1000000 || c.q>1000000 || c.r<-1000000 || c.r>1000000 || !board.legal(c)){valid=false;continue;}
     board.make(c);history.push_back(c);if(board.winner>=0)valid=false;
@@ -469,11 +469,12 @@ struct Loop {
    Tree view(0,o.game);view.shared=view.graph=view.scheduler_owned=true;view.root_at(job.history);
    if(verdict==1){
     if(job.move_count<1 || job.move_count>remaining)throw std::runtime_error("Incomplete winning witness");
-    Board after=view.board;for(int i=0;i<job.move_count;++i){Cell c{job.moves[2*i],job.moves[2*i+1]};if(!after.legal(c))throw std::runtime_error("Illegal winning witness");after.make(c);}
-    if(after.winner<0 && after.player==player)throw std::runtime_error("Incomplete winning turn");
+    auto& board=view.board;
+    {Restore restore(board);for(int i=0;i<job.move_count;++i){Cell c{job.moves[2*i],job.moves[2*i+1]};if(!board.legal(c))throw std::runtime_error("Illegal winning witness");board.make(c);}
+     if(board.winner<0 && board.player==player)throw std::runtime_error("Incomplete winning turn");}
     int distance=job.move_count+4*(int(job.info[2])-1);Cell first{job.moves[0],job.moves[1]};
-    if(job.move_count==2){Board second=view.board;second.make(first);publish(view,second,{player,player,distance-1,int(second.cells.size()),true,{{Cell{job.moves[2],job.moves[3]},player,distance-1,true}}});}
-    publish(view,view.board,{player,player,distance,int(job.history.size()),true,{{first,player,distance,true}}});view.proof_root();
+    if(job.move_count==2){Restore restore(board);board.make(first);publish(view,board,{player,player,distance-1,int(board.cells.size()),true,{{Cell{job.moves[2],job.moves[3]},player,distance-1,true}}});}
+    publish(view,board,{player,player,distance,int(job.history.size()),true,{{first,player,distance,true}}});view.proof_root();
    }else if(!hxg_prove_loss(&view,1-player,4*int(job.info[2])+2))throw std::runtime_error(gumbel::error);
    view.trim_archive();f.remember(job.history,*view.root);f.tasks.erase(task.key);++installed;
    if(!job.result.empty()){records.push_back("{\"id\":"+std::to_string(job.id)+",\"game\":"+std::to_string(job.game)+",\"generation\":"+std::to_string(job.generation)+",\"request\":"+job.context+",\"result\":"+job.result+'}');if(records.size()>512)records.pop_front();}

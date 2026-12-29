@@ -39,13 +39,14 @@ inline bool tighten(int winner,int distance,bool bound,int& w,int& d,bool& b) {
  w=winner;d=distance;b=bound;return true;
 }
 Cell cell(Move m){return {m.q,m.r};}
-std::shared_ptr<const Moves> shared_moves(const std::vector<Cell>& legal){
- auto moves=std::make_shared<Moves>();moves->reserve(legal.size());
- for(auto c:legal){
-  if(c.q!=int16_t(c.q) || c.r!=int16_t(c.r))throw std::runtime_error("Position coordinates out of range");
-  moves->push_back({int16_t(c.q),int16_t(c.r)});
- }
- return moves;
+struct RulesBoard : Board {RulesBoard(){plain=true;}};
+// The board of a tree also keeps the windows near the origin in the flat table.
+struct TreeBoard : RulesBoard {TreeBoard(){windows.flatten();}};
+std::shared_ptr<const Moves> shared_moves(const Board& board){
+ return std::make_shared<const Moves>(board.legal_moves([]{},[](int64_t q,int64_t r){
+  if(q!=int16_t(q) || r!=int16_t(r))throw std::runtime_error("Position coordinates out of range");
+  return Move{int16_t(q),int16_t(r)};
+ }));
 }
 // 128-bit order-independent keys: `position` (stones by colour, mover, remaining placements) decides the game value;
 // `context` adds the network's turn inputs (the stone placed earlier in this turn, the opponent's previous turn), the
@@ -434,7 +435,7 @@ struct Settings {
  int round_overlap=0;          // a new halving round may start while at most this many root requests are pending (0: none)
 };
 struct Tree : Settings {
- Board board;std::shared_ptr<Node> root;std::map<int,Path> requests;
+ TreeBoard board;std::shared_ptr<Node> root;std::map<int,Path> requests;
  // Graph search (opt-in): nodes shared by turn-context key, proven outcomes shared by
  // position key. Tree search gives every edge its own child and keeps both tables empty.
  std::shared_ptr<GameStore> state;
@@ -1097,7 +1098,7 @@ struct Tree : Settings {
   }
   // Leaf data classify needs, taken while the tree's board stands at the leaf.
  void capture(Path& path) {
-  path.legal=shared_moves(board.legal_moves());path.player=board.player;path.remaining=board.remaining;
+  path.legal=shared_moves(board);path.player=board.player;path.remaining=board.remaining;
   if(!tactics)return;
   path.own=board.completions(board.player,board.remaining);path.threats=board.completions(1-board.player);
   auto illegal=[&](const auto& c){return !std::all_of(c.begin(),c.end(),[&](Cell p){return board.legal(p);});};
@@ -1368,7 +1369,7 @@ struct Tree : Settings {
   if(!shared || root->expanded || root->exact_winner<0 || board.winner>=0)return;
   auto o=outcomes.find(root->position);
   if(o==outcomes.end() || (o->second.winner==root->player && !o->second.witnessed()))return;
-  root->expand(shared_moves(board.legal_moves()));root->remaining=board.remaining;root_prepared=false;
+  root->expand(shared_moves(board));root->remaining=board.remaining;root_prepared=false;
   root->value=root->q=root->exact_winner==root->player?1:-1;
   apply(o->second,*root);settle(*root);learn(*root);revise(*root);
  }
@@ -1455,7 +1456,7 @@ struct Tree : Settings {
    }
    auto child=std::make_shared<Node>(state->memory);child->player=player;child->remaining=1;child->exact_winner=player;child->distance=distance-1;child->bound=true;
    if(state->archive)child->history=std::make_shared<HistoryLink>(node->history,witness);
-   child->expand(shared_moves(position.legal_moves()));child->presume({-1,-1,false,false});
+   child->expand(shared_moves(position));child->presume({-1,-1,false,false});
    if(const int i=child->find({moves[2],moves[3]});i>=0)child->verdict(i,{player,distance-1,true,true});
    if(graph){auto [p,c]=keys(position);child->position=p;child->context=c;child->stones=int(position.cells.size());child->n=1;child->q=1;child->parents.push_back(node->weak_from_this());nodes[c]=child;positions[p].push_back(child);if(shared){index_child(child,position);store[c]=child;}learn(*child);}
    if(const int i=node->find(witness);i>=0)node->work(i).child=std::move(child);

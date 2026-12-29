@@ -9,10 +9,13 @@
 static std::shared_ptr<feeding::Prediction> evaluation(std::vector<float> logits){
  auto p=std::make_shared<feeding::Prediction>();p->logits=std::move(logits);p->complete();return p;
 }
+static std::shared_ptr<const gumbel::Moves> listed(const std::vector<Cell>& cells){
+ auto moves=std::make_shared<gumbel::Moves>();for(auto c:cells)moves->push_back({int16_t(c.q),int16_t(c.r)});return moves;
+}
 // Expands a node with these legal moves, given in order, and an evaluation that is its value so far; without logits the
 // moves are equally likely.
 static void expand(gumbel::Node& n,const std::vector<Cell>& moves,std::vector<float> logits={}){
- logits.resize(moves.size());auto p=evaluation(std::move(logits));p->mean=n.value;n.expand(gumbel::shared_moves(moves),p);
+ logits.resize(moves.size());auto p=evaluation(std::move(logits));p->mean=n.value;n.expand(listed(moves),p);
 }
 static std::vector<Cell> row(int count){std::vector<Cell> out;for(int i=0;i<count;++i)out.push_back({i,0});return out;}
 // Completes a request with a logit and a value for every legal move, 0 unless given.
@@ -59,6 +62,23 @@ int main(){
    assert(!board.go(illegal) && gumbel::keys(board)==gumbel::keys(replay) && board.history.size()==history.size());
    lines.push_back(history);
   }
+ }
+ // A tree's board leaves out the evaluation and keeps the windows near the origin in a flat table. Its rules, threats and
+ // legal moves stay those of a full board, across the table's edge and back.
+ {std::mt19937_64 rng(43);int threats=0,far=0;
+  for(int game=0;game<30;++game){Board full;gumbel::TreeBoard plain;
+   for(int step=0;step<150 && full.winner<0;++step){
+    if(step%9==8)for(int back=int(rng()%6);back-- && full.history.size()>1;){full.undo();plain.undo();}
+    // Next to the last stone, so that lines grow, and in most games ever further along one axis.
+    auto near=full.legal_moves();if(!full.history.empty()){const Cell last=full.history.back().c;const int drift=game%3;
+     std::erase_if(near,[&](Cell c){return std::max({std::abs(c.q-last.q),std::abs(c.r-last.r),std::abs(c.q+c.r-last.q-last.r)})>2 || (drift==1 && c.q<last.q) || (drift==2 && c.r>last.r);});}
+    if(near.empty())break;
+    const Cell c=near[rng()%near.size()];full.make(c);plain.make(c);far+=std::max(std::abs(c.q),std::abs(c.r))>40;
+    assert(plain.winner==full.winner && plain.player==full.player && plain.remaining==full.remaining && plain.legal_moves()==full.legal_moves());
+    for(int side:{0,1})for(int stones:{1,2}){const auto found=full.completions(side,stones);assert(plain.completions(side,stones)==found);threats+=!found.empty();}
+   }
+  }
+  assert(threats>100 && far>100);
  }
  // Discarding a child graph must not discard the second stone of a retained
  // winning turn. Orphan proof records do not keep their own descendants alive.
@@ -320,7 +340,7 @@ int main(){
  // late, outstanding backups after an ancestor has already become exact.
  for(int depth=1;depth<=3;++depth)for(int players=0;players<(1<<(depth+1));++players){
   int leaves=1<<depth,states=1;for(int i=0;i<leaves;++i)states*=3;
-  const auto moves=gumbel::shared_moves(row(2));
+  const auto moves=listed(row(2));
   for(int assignment=0;assignment<states;++assignment){
    gumbel::Tree t(0);std::vector<gumbel::Node*> level{t.root.get()};std::vector<std::vector<std::pair<gumbel::Node*,int>>> paths(1);
    for(int d=0;d<depth;++d){std::vector<gumbel::Node*> next;std::vector<std::vector<std::pair<gumbel::Node*,int>>> next_paths;
@@ -365,7 +385,7 @@ int main(){
  // Graph search: both orders of each turn meet in one node; another turn partition of the same stones is another
  // context but inherits the proven outcome of the position.
  {gumbel::Tree t(0);t.graph=true;
-  auto play=[&](std::vector<Cell> moves){t.board=Board{};for(auto c:moves)t.board.make(c);return t.child_here();};
+  auto play=[&](std::vector<Cell> moves){t.board=gumbel::TreeBoard{};for(auto c:moves)t.board.make(c);return t.child_here();};
   auto first=play({{0,0},{1,0},{2,0},{0,1},{0,2},{3,0},{4,0}});
   auto live=play({{0,0},{1,0},{3,0},{0,1},{0,2},{2,0},{4,0}});
   first->exact_winner=1;first->distance=3;t.learn(*first);
@@ -392,7 +412,7 @@ int main(){
   for(int i=0;i<u.root->size();++i)assert(u.root->state(i).eligible==(u.root->action(i)==Cell{5,0}));}
  // A second equally short win proven in one expanded context reaches an expanded peer, though the outcome is unchanged.
  {gumbel::Tree t(0);t.graph=true;
-  auto make=[&](std::vector<Cell> moves){t.board=Board{};for(auto c:moves)t.board.make(c);auto n=t.child_here();expand(*n,{{9,0},{9,1},{9,2}});return n;};
+  auto make=[&](std::vector<Cell> moves){t.board=gumbel::TreeBoard{};for(auto c:moves)t.board.make(c);auto n=t.child_here();expand(*n,{{9,0},{9,1},{9,2}});return n;};
   auto one=make({{0,0},{1,0},{2,0},{0,1},{0,2},{3,0},{4,0}}),two=make({{0,0},{1,0},{3,0},{0,1},{0,2},{2,0},{4,0}});
   for(int i:{0,1}){one->verdict(i,{0,2});t.settle(*one);t.learn(*one);}
   assert(two->exact_winner==0 && two->state(0).eligible && two->state(1).eligible && !two->state(2).eligible);}

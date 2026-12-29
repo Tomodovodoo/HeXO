@@ -137,6 +137,12 @@ struct WindowTable {
         }
         slots[hole]={};--count;
     }
+    // Keeps the windows near the origin in the flat table from now on.
+    void flatten() {
+        const auto old=std::move(slots);slots=std::vector<Slot>(128);count=0;
+        dense.resize(dense_size);dense_used.resize(dense_size/64);
+        for(const auto& s:old) if(s.hash) get(s.key())=s.data;
+    }
 };
 // Search restores the board before this guard reinstates the original sparse
 // layout. Only current line counts are stored; no search values survive.
@@ -146,13 +152,7 @@ struct DenseWindows {
     size_t count=0;
     bool enabled=false;
     DenseWindows(WindowTable& table,bool use):table(table),enabled(use && table.dense.empty()) {
-        if(!enabled) return;
-        WindowTable next;
-        next.dense.resize(WindowTable::dense_size);next.dense_used.resize(WindowTable::dense_size/64);
-        for(const auto& slot:table.slots) if(slot.hash) next.get(slot.key())=slot.data;
-        saved=std::move(table.slots);count=table.count;
-        table.slots=std::move(next.slots);table.count=next.count;
-        table.dense=std::move(next.dense);table.dense_used=std::move(next.dense_used);
+        if(enabled) {saved=table.slots;count=table.count;table.flatten();}
     }
     ~DenseWindows() {
         if(!enabled) return;
@@ -320,6 +320,8 @@ struct Board {
     std::array<int64_t,64> pool{};
     std::array<int64_t,2> stone_counts{};
     CandidateCache* candidates=nullptr;
+    // Set on an empty board, for the rules and completions() alone: the evaluation's sums stay zero.
+    bool plain=false;
     static int count_gain(Counts n,int p) {
         return count_score(n).gain[p];
     }
@@ -429,7 +431,22 @@ struct Board {
         return false;
     }
     uint64_t hash() const { return stones_hash ^ mix(100+player*3+remaining) ^ mix(200+winner); }
+    // The windows' counts, the threats and the winner after side p gains or loses a stone at c.
+    void recount(Cell c,int p,int delta) {
+        for(int d=0;d<3;++d) for(int k=0;k<6;++k) {
+            const Window w{{c.q-axes[d].q*k,c.r-axes[d].r*k},d};
+            auto& data=windows.get(w.start.q,w.start.r,d);
+            const int before=data.counts[p],after=before+delta,other=data.counts[1-p];
+            data.counts[p]=uint8_t(after);data.pattern=uint16_t(data.pattern+delta*(p+1)*powers[k]);data.empty^=uint8_t(1<<k);
+            auto threat=[&](int side,bool is) {if(is) threats[side].insert(w);else threats[side].erase(w);};
+            if(!other && (before>=4)!=(after>=4)) threat(p,after>=4);
+            if(other>=4 && !before!=!after) threat(1-p,!after);
+            if(after>=6) winner=p;
+            if(!after && !other) windows.erase(w);
+        }
+    }
     void update(Cell c,int p,int delta) {
+        if(plain) {recount(c,p,delta);return;}
         // Changes to the cached candidate values of one axis, by offset -5..5
         // from c. Up to five windows reach each cell; each record is written once.
         struct Pending {
@@ -571,20 +588,22 @@ struct Board {
         auto v=std::clamp<int64_t>(evaluation+learned_score+residual,-500000,500000);
         return int(p==0?v:-v);
     }
-    template<class Check> std::vector<Cell> legal_moves(Check check) const {
+    // The legal moves in sorted order, each as `move(q, r)`.
+    template<class Check,class Make> auto legal_moves(Check check,Make move) const {
+        std::vector<decltype(move(int64_t(0),int64_t(0)))> result;
         check();
-        if(winner>=0) return {};
-        if(cells.empty()) return {{0,0}};
+        if(winner>=0) return result;
+        if(history.empty()) {result.push_back(move(0,0));return result;}
         constexpr int64_t limit=1000000000000LL;
         int64_t q0=limit,q1=-limit,r0=limit,r1=-limit;
-        for(auto [c,_]:cells) {check();q0=std::min(q0,c.q);q1=std::max(q1,c.q);r0=std::min(r0,c.r);r1=std::max(r1,c.r);}
+        for(const auto& stone:history) {const Cell c=stone.c;check();q0=std::min(q0,c.q);q1=std::max(q1,c.q);r0=std::min(r0,c.r);r1=std::max(r1,c.r);}
         const int64_t width=q1-q0+17,height=r1-r0+17;
         if(width<=int64_t(1)<<22 && height<=int64_t(1)<<22 && width*height<=int64_t(1)<<22) {
             // A bit per cell of the stones' box plus radius 8, in rows of whole words by q: the sorted order.
             const size_t words=size_t(height+63)/64;
             std::vector<uint64_t> open(size_t(width)*words);
-            for(auto [c,_]:cells) {
-                check();
+            for(const auto& stone:history) {
+                const Cell c=stone.c;check();
                 for(int q=-8;q<=8;++q) {
                     const int low=std::max(-8,-q-8),length=std::min(8,-q+8)-low+1;
                     const size_t from=size_t(c.r-r0+8+low),shift=from%64;
@@ -593,14 +612,17 @@ struct Board {
                     row[0]|=run<<shift;if(shift+length>64) row[1]|=run>>(64-shift);
                 }
             }
-            for(auto [c,_]:cells) {const auto r=size_t(c.r-r0+8);open[size_t(c.q-q0+8)*words+r/64]&=~(uint64_t(1)<<(r%64));}
+            for(const auto& stone:history) {const auto r=size_t(stone.c.r-r0+8);open[size_t(stone.c.q-q0+8)*words+r/64]&=~(uint64_t(1)<<(r%64));}
             size_t count=0;for(auto word:open) count+=size_t(std::popcount(word));
-            std::vector<Cell> result;result.reserve(count);
+            result.reserve(count);
             for(int64_t i=0;i<width;++i) {
-                check();
-                for(size_t w=0;w<words;++w) for(auto bits=open[size_t(i)*words+w];bits;bits&=bits-1) {
-                    const Cell p{q0-8+i,r0-8+int64_t(64*w)+std::countr_zero(bits)};
-                    if(std::abs(p.q)<=limit && std::abs(p.r)<=limit) result.push_back(p);
+                check();const int64_t q=q0-8+i;if(std::abs(q)>limit) continue;
+                for(size_t w=0;w<words;++w) for(auto bits=open[size_t(i)*words+w];bits;) {
+                    // Runs of neighbouring cells: adding its lowest bit carries through the first one.
+                    const int from=std::countr_zero(bits),length=std::countr_one(bits>>from);
+                    int64_t r=r0-8+int64_t(64*w)+from;const int64_t end=std::min(r+length,limit+1);
+                    for(r=std::max(r,-limit);r<end;++r) result.push_back(move(q,r));
+                    bits&=bits+(uint64_t(1)<<from);
                 }
             }
             return result;
@@ -613,13 +635,15 @@ struct Board {
                 if(at(p)<0 && std::abs(p.q)<=1000000000000LL && std::abs(p.r)<=1000000000000LL) out.insert(p);
             }
         }
-        std::vector<Cell> result;result.reserve(out.size());
+        std::vector<Cell> found;found.reserve(out.size());
         size_t work=0;
-        for(auto cell:out) {if(!(++work&255)) check();result.push_back(cell);}
-        std::sort(result.begin(),result.end(),[&](Cell a,Cell z){if(!(++work&255)) check();return a<z;});
-        check();
+        for(auto cell:out) {if(!(++work&255)) check();found.push_back(cell);}
+        std::sort(found.begin(),found.end(),[&](Cell a,Cell z){if(!(++work&255)) check();return a<z;});
+        check();result.reserve(found.size());
+        for(auto cell:found) result.push_back(move(cell.q,cell.r));
         return result;
     }
+    template<class Check> std::vector<Cell> legal_moves(Check check) const {return legal_moves(check,[](int64_t q,int64_t r){return Cell{q,r};});}
     std::vector<Cell> legal_moves() const {return legal_moves([]{});}
     std::vector<Cell> empty(Window w) const {
         std::vector<Cell> result;

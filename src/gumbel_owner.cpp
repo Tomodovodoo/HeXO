@@ -404,7 +404,7 @@ struct Pool {
  }
  void retarget(int index,const int64_t* cells,int count,uint64_t work,double ms){
   if(index<0 || index>=int(games.size()) || count<0 || (count && !cells) || !std::isfinite(ms) || ms<0 || (!work && !ms))throw std::runtime_error("Invalid retarget");
-  std::vector<Cell> history;history.reserve(count);Board checked;
+  std::vector<Cell> history;history.reserve(count);gumbel::RulesBoard checked;
   for(int i=0;i<count;++i){Cell cell{cells[2*i],cells[2*i+1]};if(!checked.legal(cell))throw std::runtime_error("Illegal retarget history");checked.make(cell);history.push_back(cell);}
   if(proof_retarget)proof_retarget(proof_owner,index);
   auto& o=*games[index];o.stop();o.views.resize(1);auto& root=o.views[0];
