@@ -39,6 +39,7 @@ import dense_eval
 import dense_learn
 import dense_posterior
 import dense_selfplay
+import dense_stats
 from neural_search import NeuralSearch
 from tests import PATIENCE, resident_bytes, slow
 
@@ -244,7 +245,7 @@ class HexcropTests(unittest.TestCase):
         def copy_predictions(x, target):
             target.copy_(x[:, :2].sum((1, 2, 3))[:, None]*.25)
 
-        evaluator = SimpleNamespace(free=[], cuda=False, device='cpu', graph=None, max_batch=128,
+        evaluator = SimpleNamespace(free=[], cuda=False, device='cpu', graph=None, flat=None, max_batch=128,
                                     memory_format=torch.contiguous_format, copy_predictions=copy_predictions)
         with unittest.mock.patch.object(rows, 'pack', wraps=rows.pack) as pack:
             outputs = native_dense.submit(evaluator, rows).collect().outputs()
@@ -1208,6 +1209,20 @@ def pointwise_model(config):
     return model
 
 
+class FlatEngineTests(unittest.TestCase):
+    def test_networks_and_devices_without_its_kernels_use_the_modules(self):
+        import hexnet_flat
+        wide, narrow = hexnet.HexNet(hexnet.HexNetConfig(blocks=1)), hexnet.HexNet(TINY)
+        self.assertEqual((hexnet_flat.supports(wide), hexnet_flat.supports(narrow)), (True, False))
+        self.assertIsNone(hexnet.DenseEvaluator(wide, 'cpu', flat=True).flat)
+        with unittest.mock.patch.object(hexnet_flat, 'kernels', side_effect=RuntimeError('no compiler')) as kernels, \
+             unittest.mock.patch.object(torch.cuda, 'get_device_capability', return_value=(8, 6)):
+            self.assertFalse(hexnet_flat.available(narrow, 'cuda'))
+            kernels.assert_not_called()
+            with self.assertWarnsRegex(RuntimeWarning, 'no compiler'):
+                self.assertFalse(hexnet_flat.available(wide, 'cuda'))
+
+
 @unittest.skipUnless(os.environ.get('HEXO_TEST_CUDA') == '1', 'explicit, bounded GPU run only')
 class FusedCudaTests(unittest.TestCase):
     @classmethod
@@ -2004,9 +2019,16 @@ class DenseConfigTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ['config.json'])
         with self.assertRaises(ValueError):
             dense_config.from_dict(dict(asdict(config), schema='other'))
-        historical = asdict(config)
-        historical['evaluation'].pop('search_choice')
-        self.assertEqual(dense_config.from_dict(historical).evaluation.search_choice, 'gumbel')
+        # A run from before a setting existed rates its checkpoints as it always did, and its actors take today's search.
+        historical, defaults = asdict(config), dense_stats.PROTOCOL_DEFAULTS
+        for name in defaults:
+            historical['evaluation'].pop(name)
+        for name in dense_config.SEARCH:
+            historical['actor'].pop(name, None)
+        historical['actor']['flat_engine'] = False
+        loaded = dense_config.from_dict(historical)
+        self.assertEqual({name: getattr(loaded.evaluation, name) for name in defaults}, defaults)
+        self.assertEqual(loaded.actor, config.actor)
         # ModelSettings and HexNetConfig must stay field-for-field identical.
         self.assertEqual(asdict(dense_config.ModelSettings()), asdict(hexnet.HexNetConfig()))
 
@@ -2029,7 +2051,6 @@ class DenseConfigTests(unittest.TestCase):
         self.assertEqual(dense_config.override(base, floor_args).q_range_floor, .5)
         self.assertEqual(dense_selfplay.actor_flags(floor_args), ['--q-range-floor', '0.5'])
         for settings in (dense_config.ActorSettings, dense_config.EvaluationSettings):
-            self.assertEqual(settings().q_range_floor, 0.)
             self.assertEqual(settings(q_range_floor=2.).q_range_floor, 2.)
             for bad in (-.1, 2.5, float('nan')):
                 with self.assertRaisesRegex(ValueError, r'q_range_floor must lie in \[0, 2\]'):
@@ -4808,12 +4829,12 @@ class EvaluatorSearchTests(unittest.TestCase):
                 for tree in second.trees.values():
                     tree.close()
 
-    def test_natively_packed_matches_play_legal_games_to_the_end(self):
+    def test_matches_play_legal_games_to_the_end(self):
         models = [dense_selfplay.Model(self.model, name, 'test', 'cpu', 64, 256) for name in ('left', 'right')]
         opening = [(0, 0), (1, 0), (-1, 0)]
         games = [dense_eval.MatchGame(models if k % 2 else models[::-1], opening, k, 6, 3, True, 12, dict(index=k), graphs=True)
                  for k in range(3)]
-        records = dense_eval.play(games, 64, packed=True)
+        records = dense_eval.play(games, 64)
         self.assertEqual([record['index'] for record in records], [0, 1, 2])
         for record in records:
             self.assertEqual(record['moves'][:3], [list(move) for move in opening])
@@ -4823,13 +4844,6 @@ class EvaluatorSearchTests(unittest.TestCase):
                 game.play(*move)
             self.assertEqual(len(record['moves']), 12)
             game.close()
-
-    def test_flat_engine_override_leaves_the_kernels_of_the_run(self):
-        config = dense_config.RunConfig(actor=dense_config.ActorSettings(net_kernels='fused', cuda_graphs=True))
-        for flat in (True, False):
-            actor = dense_eval.kernel_config(config, None, flat).actor
-            self.assertEqual((actor.flat_engine, actor.net_kernels, actor.cuda_graphs), (flat, 'fused', True))
-        self.assertEqual(dense_eval.kernel_config(config, None), config)
 
     def test_model_move_error_in_seal_match_escapes(self):
         def fail(move):
@@ -6351,7 +6365,7 @@ class EngineTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 tree = NeuralSearch(None, 'test', [(0,0)])
                 feed = NativeFeed(8)
-                evaluator = SimpleNamespace(cuda=True, free=[], graph=SimpleNamespace(supports=lambda canvas: False),
+                evaluator = SimpleNamespace(cuda=True, free=[], flat=None, graph=SimpleNamespace(supports=lambda canvas: False),
                                             packing_adaptive=False, max_batch=8,
                                             device=torch.device('cpu'), memory_format=torch.contiguous_format,
                                             predict=unittest.mock.Mock(side_effect=predict))
@@ -8735,7 +8749,7 @@ class PacerTests(unittest.TestCase):
             pool = dense_eval.Pool(1)
             event = unittest.mock.Mock()
             event.synchronize.side_effect = finish_gpu
-            handle = (None, None, event, None)
+            handle = SimpleNamespace(event=event)
             pool.engine.inflight = [(None, None, None, handle)]
             now[0] += .12
             pacer.played(200., now[0])

@@ -663,7 +663,7 @@ class DenseEvaluator:
     evaluate(histories) returns, in input order, dicts with 'actions' int64 [N, 2]
     in native legal order, 'logits' float32 [N], 'q' float32 [N] (V(s) broadcast),
     'player', 'remaining' and 'model_version'. With `flat`, batches packed by the native search queues
-    (native_dense.submit) run on hexnet_flat's kernels.
+    (native_dense.submit) run on hexnet_flat's kernels where those compute the network.
     """
     def __init__(self, model, device='cuda', model_version=None, max_batch=512, cuda_graphs=False, flat=False):
         model = copy.deepcopy(model).requires_grad_(False)
@@ -679,9 +679,10 @@ class DenseEvaluator:
         if cuda_graphs and self.cuda:
             self.graph = graph_class()(self.model)
         self.flat = None
-        if flat and self.cuda:
-            from hexnet_flat import Engine
-            self.flat = Engine(self.model, self.device)
+        if flat:
+            import hexnet_flat
+            if hexnet_flat.available(self.model, self.device):
+                self.flat = hexnet_flat.Engine(self.model, self.device)
 
     def predict(self, planes):
         with torch.autocast(self.device.type, torch.bfloat16, enabled=self.cuda):

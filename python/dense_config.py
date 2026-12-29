@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import time
 
+from dense_stats import PROTOCOL_DEFAULTS
 from legacy.train import write_json
 
 SCHEMA = 'hexo-dense-run-v1'
@@ -39,9 +40,8 @@ SEARCH = 'q_range_floor', 'gumbel_scale', 'puct', 'urgency'
 
 
 def search_options(settings):
-    """The SEARCH settings that differ from their defaults, as a tree's keywords."""
-    return {f.name: getattr(settings, f.name) for f in fields(settings)
-            if f.name in SEARCH and getattr(settings, f.name) != f.default}
+    """The SEARCH settings that `settings` has, as a tree's keywords."""
+    return {name: getattr(settings, name) for name in SEARCH if hasattr(settings, name)}
 
 
 def check_search(settings):
@@ -61,8 +61,8 @@ class ActorSettings:
     hybrid_round_barrier: bool = False # explicit root sets, drain only before halving
     hybrid_producers: int = 4
     hybrid_model_producers: int = 1 # producers splitting each model's actor slots, within hybrid_producers
-    hybrid_quantum: int = 32
-    hybrid_views: int = 8
+    hybrid_quantum: int = 128
+    hybrid_views: int = 1
     hybrid_depth: int = 8
     hybrid_proof_workers: int = 12 # most CPU proof workers shared by every producer's live games
     hybrid_proof_floor: int = 2 # fewest serving proof workers when the GPU waits for rows (hybrid_selfplay.ProofSizer); at or above hybrid_proof_workers fixes the count
@@ -87,9 +87,9 @@ class ActorSettings:
     tactics: bool = True         # exact win/must-block classification inside the tree
     search_graph: bool = False   # share transposed turn contexts and proven positions (neural_search graph)
     search_choice: str = 'gumbel'  # final move: Gumbel score or highest improved search policy ('policy')
-    q_range_floor: float = 0.    # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
-    puct: float = 0.             # > 0: PUCT with this constant selects below the root (neural_search)
-    urgency: float = 0.          # PUCT's first-play reduction (neural_search)
+    q_range_floor: float = .3    # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
+    puct: float = 1.8            # > 0: PUCT with this constant selects below the root (neural_search)
+    urgency: float = .7          # PUCT's first-play reduction (neural_search)
     root_noise: float = 0.       # full searches' noise share of root sampling, [0, 1) (neural_search); 0 = prior
     root_noise_concentration: float = 0.  # 0: uniform noise; > 0: shaped Dirichlet noise of this total concentration
     # Full searches' root sampling temperature (dense_selfplay.root_temperature): root_temperature_early at ply 0,
@@ -181,7 +181,6 @@ class ActorSettings:
     fork_min_choices: int = 3
     net_kernels: str = 'reference'  # opt-in Triton features, normalization and inference LineConv
     cuda_graphs: bool = False  # reuse bounded CUDA graphs for frozen fused actor models
-    flat_engine: bool = False  # packed search batches run on hexnet_flat's CUDA kernels instead of the network's modules
 
     @property
     def graph_nodes(self):
@@ -365,15 +364,17 @@ class EvaluationSettings:
     evidence_share: float = .25   # posterior: most of the pool evidence games may take while a decision is pending
     previous_games: int = 0       # vs the previous rated checkpoint of the variant, only while idle; 0 = never
     sims: int = 64
-    root_samples: int = 16
+    root_samples: int = 8
     max_plies: int = 256
     tactics: bool = True
     search_graph: bool = False    # share transposed turn contexts and proven positions (neural_search graph)
     search_choice: str = 'policy'  # final move: highest improved search policy or Gumbel score
     q_range_floor: float = 0.     # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
-    gumbel_scale: float = 1.      # the root's Gumbel draws: 1 samples its candidates, 0 takes the best (neural_search)
-    puct: float = 0.              # > 0: PUCT with this constant selects below the root (neural_search)
-    urgency: float = 0.           # PUCT's first-play reduction (neural_search)
+    # The root's Gumbel draws (neural_search): 1 samples its candidates, 0 takes the best, which is stronger but plays the
+    # same game again whenever two checkpoints meet twice in one opening.
+    gumbel_scale: float = 1.
+    puct: float = 1.8             # > 0: PUCT with this constant selects below the root (neural_search)
+    urgency: float = .7           # PUCT's first-play reduction (neural_search)
     anchor_every: int = 5         # the champion owes anchor_games more vs Seal per N checkpoints rated during its reign
     anchor_games: int = 100       # champion vs Seal, played before optional work; 0 = never
     anchor_session_games: int = 20  # most Seal anchor games before a pending trial gets its turn
@@ -471,7 +472,7 @@ class RunConfig:
 
 SECTIONS = dict(model=ModelSettings, actor=ActorSettings, learner=LearnerSettings, evaluation=EvaluationSettings)
 # Settings of earlier versions, ignored when a config or a checkpoint manifest is read.
-RETIRED = dict(evaluation=('round_games', 'model_cache', 'uncertainty_parity'),
+RETIRED = dict(actor=('flat_engine',), evaluation=('round_games', 'model_cache', 'uncertainty_parity'),
                learner=('policy_cache_mb', 'protect_steps', 'replace_interval', 'replace_margin', 'perturb'))
 # Settings older configs and manifests store under another name, read as their current one.
 RENAMED = dict(actor={'native_'+key: 'hybrid_'+key for key in ('scheduler', 'round_barrier', 'producers', 'model_producers',
@@ -504,9 +505,10 @@ def from_dict(data):
 
 
 def section(name, values):
-    """The SECTIONS[name] settings of dict `values`, without its RETIRED keys and with its RENAMED keys current."""
-    if name == 'evaluation' and 'search_choice' not in values:
-        values = dict(values, search_choice='gumbel')
+    """The SECTIONS[name] settings of dict `values`, without its RETIRED keys and with its RENAMED keys current. An
+    evaluation that does not name a PROTOCOL setting keeps the value its reports were played at, not today's default."""
+    if name == 'evaluation':
+        values = PROTOCOL_DEFAULTS | values
     renamed = RENAMED.get(name, {})
     return SECTIONS[name](**{renamed.get(k, k): v for k, v in values.items() if k not in RETIRED.get(name, ())})
 

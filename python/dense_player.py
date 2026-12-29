@@ -69,9 +69,8 @@ class DensePlayer:
             self.close()
             self.checkpoint = None
         model = hexnet.load_model(path, net_kernels=self.net_kernels)
-        flat = hexnet_flat.available(model, self.device)
-        self.evaluator = hexnet.DenseEvaluator(model, self.device, digest(path), max_batch=128, flat=flat,
-                                               cuda_graphs=self.net_kernels == 'fused' and not flat)
+        self.evaluator = hexnet.DenseEvaluator(model, self.device, digest(path), max_batch=128, flat=True,
+            cuda_graphs=self.net_kernels == 'fused' and not hexnet_flat.available(model, self.device))
         if self.evaluator.graph is not None:
             self.evaluator.graph.max_batch = 128
         self.checkpoint, self.model_sha256 = checkpoint, digest(path)
