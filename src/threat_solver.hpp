@@ -197,9 +197,6 @@ struct Report {
   bool threatened = false;
   int refuted = 0;
   std::vector<Cell> keep;
-  // No win turned up for either side, and both ran out of attacks before the budget did. More of it
-  // would hardly help.
-  bool dry = false;
   std::uint32_t nodes = 0;
 };
 
@@ -345,7 +342,9 @@ class Solver {
   std::uint16_t age_ = 1;
   std::uint32_t spent_ = 0, allowed_ = 0;
   int idle_ = Idle::few;  // how many of those to list
-  Cells won_;  // attacks, hashed, that won somewhere in this analysis: siblings try them first
+  // Attacks, hashed, that won somewhere, which later positions try first. The set starts afresh once it holds this many.
+  static constexpr int remembered = 256;
+  Cells won_;
   std::vector<Zone> clauses_;
   std::array<Id, 2> tried_{none, none};  // the defence on trial, already on the board
 

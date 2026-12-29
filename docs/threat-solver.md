@@ -19,8 +19,7 @@ const auto report = solver.analyse(player, remaining, {64, 64, 128});
 - `unknown` with `threatened`: the opponent wins if the player ignores the threat, and `keep` lists the cells that can
   stop it. With one stone left, a placement anywhere else loses within `refuted` placements. With two stones left, a
   turn without any stone in `keep` does.
-- `unknown` without it: the solver found nothing within its budget. If `dry` is set, both sides ran out of attacks first
-  and a larger budget would hardly help.
+- `unknown` without it: the solver found nothing within its budget.
 
 The budget counts nodes, which are positions judged at sight and lists of attacks. `attack` is for the player's own
 win. `threat` is for the opponent's win if the player passes, and again after each defence that is tried. `defence` is
@@ -74,6 +73,9 @@ An attack with a free stone gets the 4 best cells for it at first. If the budget
 moves on to the 64 best once the short list runs dry or has used 4,096 nodes. Each length has its own table entries,
 because "no attacks left" depends on it.
 
+An attack that has won anywhere in the game so far is tried early where it comes up again, until the solver remembers 256
+of them and starts afresh.
+
 Before it reports a win, the solver plays it out from the board. It counts the fours again after every attack and
 follows every answer. The table only suggests the attacks. A key collision or an entry from another position can
 therefore lose a win, but it cannot invent one.
@@ -100,7 +102,7 @@ proof in microseconds and lets them guide the defence.
 `NeuralSearch(..., tactics=True, threat_nodes=n)` gives each game a solver (`Tree::study` in `src/gumbel.cpp`), which all
 searches of the game share. The first visit to a position asks only the network. When the search comes back, and before it
 chooses a move there, the position goes to the solver, unless somebody can win it within the turn. A third of the positions
-are never visited again. The solver gets n nodes for the opponent's win, n for trying defences and 4n for the mover's own
+are never visited again. The solver gets n nodes for the opponent's win, n for trying defences and 2n for the mover's own
 win. A stone never helps the other side, so when the position before had a win for neither, only the side that just placed a
 stone is asked again.
 
@@ -117,8 +119,9 @@ time. At 256 simulations this takes 37% of the search thread's time off each eva
   placed in either order. So the stone that answers the threat goes first, and the other first stones are *spare*: search
   passes them over, because each turn they start either loses or is also started by a cell of `keep`. Once every cell of
   `keep` is lost, the spare moves are too, and so is the position.
-- **The root** gets this budget for every fourth simulation, up to 64 times, and before the network sees it. A won root needs
-  neither the network nor simulations. A lost one asks the network which move to play.
+- **The root** gets this budget for every fourth simulation, up to 64 times and twice as much of it for the mover's own win,
+  before the network sees it. A won root needs neither the network nor simulations. A lost one asks the network which move
+  to play.
 
 A game's solver keeps a table of 512 positions, 32 KB with its lists of attacks. In self-play many games take turns on a
 thread, and larger tables push each other out of the processor's cache: 4,096 positions found no more wins and cost 12% more
@@ -158,11 +161,14 @@ got 64 nodes for each side's win and 128 for defences.
 | 256 | +342 ± 49 | 200 | -23% |
 | 2,048, as on the play page | +413 ± 82 | 100 | -30% |
 
-The parts of the budget are not worth the same. At 256 simulations with the small network, all but the last two rows with
-the solver at every first visit:
+The parts of the budget are not worth the same. At 256 simulations with the small network, all but the first three and the
+last two rows with the solver at every first visit:
 
 | Change | Elo | Search time |
 | --- | ---: | ---: |
+| 128 instead of 256 for the mover's own win below the root | -1 ± 16 | -6% |
+| No search for the mover's own win after the first stone of a turn that had none | -35 ± 16 | -9% |
+| Giving a search up when its proof number is far too large for the nodes left | -17 ± 16 | -4% |
 | 128 nodes instead of 64 for the mover's own win | +34 ± 29 | +5% |
 | 256 instead of 128 for the mover's own win | +5 ± 22 | +5% |
 | 128 instead of 64 for the opponent's win | -9 ± 29 | +14% |

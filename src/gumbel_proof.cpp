@@ -317,7 +317,7 @@ struct Loop {
     // For a single slot only a task ahead of the best so far needs the look at its position's nodes; the others
     // count as eligible.
     if(!candidates.single || !candidates.only.task || (explore?age:score)>candidates.score(0,explore)){
-     bool pending=node->pending;if(auto peers=o.game->positions.find(task->key);peers!=o.game->positions.end())for(auto& weak:peers->second)if(auto peer=weak.lock())pending|=peer->pending;
+     bool pending=node->pending;o.game->each_peer(task->key,[&](const gumbel::Node& peer){pending|=peer.pending;});
      if(pending){++c[Excluded];continue;}
      if(candidates.single)candidates.only={task,score,age};else candidates.choices.push_back({task,score,age});
     }
@@ -402,7 +402,7 @@ struct Loop {
   auto key=gumbel::keys(board).first;
   if(auto old=view.outcomes.find(key);old!=view.outcomes.end() && old->second.winner!=outcome.winner)throw std::runtime_error("Conflicting verified graph proof");
   view.record(key,outcome);
-  if(auto peers=view.positions.find(key);peers!=view.positions.end())for(auto& weak:std::vector(peers->second))if(auto node=weak.lock())if(view.apply(view.outcomes.at(key),*node))view.revise(*node);
+  view.state->each_peer(key,[&](gumbel::Node& node){if(view.apply(view.outcomes.at(key),node))view.revise(node);});
  }
  void endpoint_record(uint64_t id,size_t game,uint64_t generation,size_t added,const std::string& context,const std::string& result,const char* state){
   endpoint_records.push_back("{\"id\":"+std::to_string(id)+",\"game\":"+std::to_string(game)+",\"generation\":"+std::to_string(generation)+",\"frontier_candidates\":"+std::to_string(added)+",\"admission\":\""+state+"\",\"request\":"+context+",\"result\":"+(result.empty()?"null":result)+'}');
@@ -657,7 +657,8 @@ void Service::run(size_t i)noexcept{
   worker.service+=job->elapsed;loop.service_ms+=job->elapsed;++loop.finished;loop.completed(job);worker.active.reset();loop.answered.notify_all();
   // Do not acquire the broker's mutex while holding the proof mutex. Retain
   // only its independent signal so detach/free cannot invalidate this wake.
-  auto signal=job->wake_owner?loop.listener:nullptr;lock.unlock();if(signal)signal->notify();
+  // The job goes back to its loop here, whose thread alone may free the graph's node that it pins.
+  auto signal=job->wake_owner?loop.listener:nullptr;job.reset();lock.unlock();if(signal)signal->notify();
  }
 }
 #endif

@@ -11,7 +11,7 @@ struct TreeBoard {
   std::array<int64_t,4> box{};                 // of all stones so far: the least and the greatest q, then r
   hexo::threat::Board::Summary before;
  };
- std::vector<Placed> history;int player=0,remaining=1,winner=-1;
+ std::vector<Placed> history;std::vector<Cell> cells;int player=0,remaining=1,winner=-1;   // `cells`: the placements alone
  // The player whose stone lies at c, -1 for none.
  int at(Cell c)const {for(const auto& u:history)if(u.c==c)return u.player;return -1;}
  bool legal(Cell c)const {
@@ -22,7 +22,7 @@ struct TreeBoard {
   return near;
  }
  void make(Cell c){
-  auto& u=history.emplace_back();u.c=c;u.player=player;u.remaining=remaining;u.winner=winner;u.box={c.q,c.q,c.r,c.r};
+  cells.push_back(c);auto& u=history.emplace_back();u.c=c;u.player=player;u.remaining=remaining;u.winner=winner;u.box={c.q,c.q,c.r,c.r};
   if(history.size()>1){const auto& b=history[history.size()-2].box;u.box={std::min(c.q,b[0]),std::max(c.q,b[1]),std::min(c.r,b[2]),std::max(c.r,b[3])};}
   u.down=!apart && std::max(u.box[1]-u.box[0],u.box[3]-u.box[2])<=hexo::threat::reach;
   if(u.down){u.before=torus.at;torus.put(id(c),player);}else ++apart;
@@ -32,13 +32,13 @@ struct TreeBoard {
  void undo(){
   const auto& u=history.back();player=u.player;remaining=u.remaining;winner=u.winner;
   if(u.down)torus.take(id(u.c),player,u.before);else --apart;
-  history.pop_back();
+  history.pop_back();cells.pop_back();
  }
  // Moves to the position after `moves`, undoing and placing only what differs from this one. False, with the board where it
  // was, when one of them is not legal in its place.
  bool go(const std::vector<Cell>& moves){
-  size_t common=0;while(common<moves.size() && common<history.size() && history[common].c==moves[common])++common;
-  std::vector<Cell> undone;for(size_t i=common;i<history.size();++i)undone.push_back(history[i].c);
+  size_t common=0;while(common<moves.size() && common<cells.size() && cells[common]==moves[common])++common;
+  const std::vector<Cell> undone(cells.begin()+ptrdiff_t(common),cells.end());
   auto back=[&]{while(history.size()>common)undo();};
   back();
   for(size_t i=common;i<moves.size();++i){

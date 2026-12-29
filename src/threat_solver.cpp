@@ -203,6 +203,7 @@ void Solver::clear() {
 void Solver::clear_table() {
   std::fill(table_.begin(), table_.end(), Entry{});
   pool_.clear();
+  won_ = {};
 }
 
 // Centres the 59 usable rows and columns on the stones.
@@ -875,7 +876,7 @@ Report Solver::attack(int player, int remaining, std::uint32_t nodes) {
   spent_ = 0;
   if (outside_) return out;
   frame();
-  won_ = {};
+  if (won_.size() > remembered) won_ = {};
   Proof proof;
   if (nodes && settle(player, remaining, nodes, proof)) {
     out.verdict = Verdict::win;
@@ -936,7 +937,6 @@ Report Solver::analyse(int player, int remaining, const Budget& budget) {
   for (const Four f : own.all())
     if (remaining == 2 || f.x == f.y) return out;
   const int other = !player;
-  won_ = {};
   clauses_.clear();
   int worst = 0;  // placements after the mover's turn
   int width = Idle::few;  // a turn is refuted the way the threat was found
@@ -953,10 +953,7 @@ Report Solver::analyse(int player, int remaining, const Budget& budget) {
     }
     worst = 2;
   } else {
-    if (!settle(other, 2, budget.threat, proof)) {
-      out.dry = out.nodes < budget.attack && spent_ - out.nodes < budget.threat;
-      return out.nodes = spent_, out;
-    }
+    if (!settle(other, 2, budget.threat, proof)) return out.nodes = spent_, out;
     worst = proof.plies, width = idle_;
     clauses_.push_back(proof.zone);
   }

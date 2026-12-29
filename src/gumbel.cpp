@@ -7,6 +7,7 @@
 #include "gumbel_board.hpp"
 #include "gumbel_scouts.hpp"
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <memory_resource>
 #include <utility>
@@ -37,9 +38,9 @@ struct Outcome {
 };
 // Tightens a proof (winner, distance, bound) to a new one when that is new, contradicts it, or is tighter; true when
 // it changed.
-inline bool tighten(int winner,int distance,bool bound,int& w,int& d,bool& b) {
+template<class Winner> bool tighten(int winner,int distance,bool bound,Winner& w,int& d,bool& b) {
  if(w>=0 && w==winner && (distance>d || (distance==d && (bound || !b))))return false;
- w=winner;d=distance;b=bound;return true;
+ w=Winner(winner);d=distance;b=bound;return true;
 }
 Cell cell(Move m){return {m.q,m.r};}
 std::shared_ptr<const Moves> shared_moves(const TreeBoard& board){
@@ -47,10 +48,9 @@ std::shared_ptr<const Moves> shared_moves(const TreeBoard& board){
  if(!board.history.empty())for(int64_t x:board.history.back().box)if(std::abs(x)>most)throw std::runtime_error("Position coordinates out of range");
  return std::make_shared<const Moves>(board.legal_moves([](int64_t q,int64_t r){return Move{int16_t(q),int16_t(r)};}));
 }
-// 128-bit order-independent keys: `position` (stones by colour, mover, remaining placements) decides the game value;
-// `context` adds the network's turn inputs (the stone placed earlier in this turn, the opponent's previous turn), the
-// same identity as dense_selfplay.position_key.
-struct Key { uint64_t a=0,b=0;bool operator==(const Key&)const=default; };
+// A position has two keys: `position` (stones by colour, mover, remaining placements) decides the game value; `context`
+// adds the network's turn inputs (the stone placed earlier in this turn, the opponent's previous turn), the same identity
+// as dense_selfplay.position_key.
 struct KeyHash { size_t operator()(const Key& k)const {return size_t(k.a^mix(k.b));} };
 // The x that `mix` turned into y.
 constexpr uint64_t unmix(uint64_t y) {
@@ -101,11 +101,7 @@ std::pair<Key,Key> keys(const std::vector<Cell>& history) {
  Key stones;for(size_t i=0;i<history.size();++i){auto s=stone_key(history[i],i);stones.a+=s.a;stones.b+=s.b;}
  return prefix_key(history,history.size(),stones);
 }
-// The keys of a board's position.
-template<class Any> auto keys(const Any& board)->decltype(board.history,std::pair<Key,Key>{}) {
- std::vector<Cell> history;history.reserve(board.history.size());for(const auto& u:board.history)history.push_back(u.c);
- return keys(history);
-}
+std::pair<Key,Key> keys(const TreeBoard& board){return keys(board.cells);}
 // keys() of every prefix of `history`, the empty one first, in one pass.
 std::vector<std::pair<Key,Key>> prefix_keys(const std::vector<Cell>& history) {
  std::vector<std::pair<Key,Key>> out;out.reserve(history.size()+1);Key stones;
@@ -131,11 +127,39 @@ struct EdgeState : Verdict {
  // Neither work nor a verdict: selection knows such an action by its prior alone.
  bool cold()const {return shared() && eligible && exact_winner<0;}
 };
-// `bytes` of every game's edge memory in this process.
+// The nodes of a game's graph by key: each under its context, its position and, in a shared graph, the position before
+// every stone that may have been its last. Open addressing, at most three quarters full. A tag is half of a key, so a
+// reader checks the whole key at the node.
+class Index {
+ struct Slot {uint64_t tag=0;Node* node=nullptr;};
+ std::vector<Slot> slots=std::vector<Slot>(256);size_t count=0;
+ size_t next(size_t i)const {return (i+1)&(slots.size()-1);}
+ void put(const Slot& s){size_t i=s.tag&(slots.size()-1);while(slots[i].node)i=next(i);slots[i]=s;}
+public:
+ enum Kind : uint64_t {Context=0,Position=0x9e3779b97f4a7c15ULL,Before=0xc2b2ae3d27d4eb4fULL};
+ static uint64_t tag(Kind kind,const Key& key){return key.a^kind;}
+ size_t size()const {return count;}
+ void insert(uint64_t tag,Node* node){
+  if(4*++count>3*slots.size()){const auto old=std::exchange(slots,std::vector<Slot>(2*slots.size()));for(const Slot& s:old)if(s.node)put(s);}
+  put({tag,node});
+ }
+ void erase(uint64_t tag,const Node* node){
+  const size_t mask=slots.size()-1;size_t hole=tag&mask;
+  while(slots[hole].node!=node || slots[hole].tag!=tag)hole=next(hole);
+  // What follows closes the gap, except for entries whose own place lies behind it.
+  for(size_t i=next(hole);slots[i].node;i=next(i))if(((i-slots[i].tag)&mask)>=((i-hole)&mask)){slots[hole]=slots[i];hole=i;}
+  slots[hole]={};--count;
+ }
+ // Calls f for each node with this tag until it returns true.
+ template<class F> void each(uint64_t tag,F f)const {
+  for(size_t i=tag&(slots.size()-1);slots[i].node;i=next(i))if(slots[i].tag==tag && f(*slots[i].node))return;
+ }
+};
+// `bytes` of every game's memory in this process.
 inline std::atomic<int64_t> edge_bytes{0};
-// Memory of one game's graph, for the one thread at a time that writes it. `bytes` counts what its nodes keep alive:
-// their states and slots, and the moves and evaluations they share with others. A node retains the memory because it
-// can outlive the GameStore's indices.
+// Memory of one game's graph, for the one thread at a time that writes it, and the index of its nodes. `bytes` counts the
+// nodes and what they keep alive: their states and slots, and the moves and evaluations they share with others. A node
+// retains the memory because it can outlive the GameStore.
 struct EdgeMemory {
  struct Counted : std::pmr::memory_resource {
   std::atomic<int64_t> bytes=0;
@@ -146,42 +170,52 @@ struct EdgeMemory {
  } counted;
  // libc++ (the browser build) pools a block only up to a quarter of largest_required_pool_block and keeps larger ones
  // on a list it scans on every deallocation, which made freeing a browser graph quadratic in its edge states. Asking
- // for four times the largest block keeps every block pooled there; libstdc++ pools them either way.
- std::pmr::unsynchronized_pool_resource pool{{1024,4*sizeof(EdgeState)},&counted};
+ // for four times the largest block, that of a node, keeps every block pooled there; libstdc++ pools them either way.
+ std::pmr::unsynchronized_pool_resource pool{{1024,4*1024},&counted};
+ Index index;
 };
 // Cold actions share the unknown completed Q. Each small block retains its
 // logit-relative mass and best action; removing a dominant prior cannot cancel
 // the remaining mass or hide logits whose original exponent underflowed.
 struct ColdBlock {float mass=0;int best=-1;bool dirty=false;};
-// An exact winner comes with a distance: the placements within which that winner completes six from this position
-// (an edge counts its own placement) against any defence, combined by min at the winner's choices and max at the
-// loser's. It is exact for terminal and tactical results; `bound` marks an upper bound, which certificates give.
-// With graph search a node also keeps its visits `n`, its utility `q` for its mover (the MCGS value) and its parents, the
-// nodes that have it for a child. An edge that loses its child and a node that dies take themselves off that list.
-// In a shared graph `dirty` marks a value that a descendant's statistics have changed since it was computed, `used`
-// the last search step that touched the node, `context` its key in the store, and `carried` and `carried_sum` the
-// visits and value sum (for its mover) an evicted node of its context had when it left the store, less its own
-// network value, which the node's expansion supplies again. A `blind` node was expanded without an evaluation of its own:
-// its value is its moves' alone. The threat solver has had `studied` times the least budget for a node, and has found neither
-// a win nor a threat in a `calm` one.
 // An archived node must describe its coloured set after an ancestor disappears.
 // Shared immutable history links cost one allocation per new searched position,
 // only when archival is enabled; no Board or full history is copied per leaf.
 struct HistoryLink {std::shared_ptr<const HistoryLink> before;Cell cell;int stones;
  HistoryLink(std::shared_ptr<const HistoryLink> p,Cell c):before(std::move(p)),cell(c),stones(before?before->stones+1:1){}
 };
-struct Node : std::enable_shared_from_this<Node> {
- int player=0,remaining=1,exact_winner=-1,distance=-1,n=0,stones=0,carried=0;
- bool expanded=false,pending=false,bound=false,dirty=false,dormant=false,blind=false,calm=false;int studied=0;bool* archive_dirty=nullptr;
- double value=0,q=0,carried_sum=0;uint64_t used=0,losses_seen=0;
- Cell last,earlier;Key position,context;   // of a graph's node: the last stone, the one before it, and its keys
- std::shared_ptr<EdgeMemory> memory;std::shared_ptr<const HistoryLink> history;std::vector<Node*> parents;
+// libc++'s pool puts blocks aligned beyond max_align_t on the list it scans, so nodes go without lines of their own there.
+#ifdef _LIBCPP_VERSION
+constexpr size_t cache_line=alignof(std::max_align_t);
+#else
+constexpr size_t cache_line=64;
+#endif
+// An exact winner comes with a distance: the placements within which that winner completes six from this position
+// (an edge counts its own placement) against any defence, combined by min at the winner's choices and max at the
+// loser's. It is exact for terminal and tactical results; `bound` marks an upper bound, which certificates give.
+// With graph search a node also keeps its visits `n`, its utility `q` for its mover (the MCGS value) and its parents, the
+// nodes that have it for a child. An edge that loses its child and a node that dies take themselves off that list.
+// In a shared graph `dirty` marks a value that a descendant's statistics have changed since it was computed, `used`
+// the last search step that touched the node, and `carried` and `carried_sum` the visits and value sum (for its mover)
+// an evicted node of its context had when it left the store, less its own network value, which the node's expansion
+// supplies again. A `blind` node was expanded without an evaluation of its own: its value is its moves' alone. The
+// threat solver has had `studied` times the least budget for a node, and has found neither a win nor a threat in a `calm`
+// one.
+struct alignas(cache_line) Node : std::enable_shared_from_this<Node> {
+ // The first line of memory holds all that a node's parents and an eviction read of it, the second what a descent needs next.
+ double q=0,value=0;uint64_t used=0;int n=0,distance=-1;int16_t exact_winner=-1,player=0,remaining=1,studied=0;
+ bool expanded=false,pending=false,bound=false,dirty=false,dormant=false,blind=false,calm=false,published=false;
+ std::shared_ptr<EdgeMemory> memory;
  // An expanded node's actions are its legal moves, numbered in sorted order. The moves and the network's evaluation of
  // them are immutable and shared; without an evaluation (a proof's expansion) every action has the same prior.
- std::shared_ptr<const Moves> moves;feeding::PredictionPtr prediction;
- // What search changes: each action's place in `states`, once they do not all share the first, `untouched`. `worked`
- // lists the states of the actions that have received work, by action. No action is ever dropped from these.
- EdgeState untouched;std::pmr::vector<EdgeState*> states,worked;std::pmr::vector<uint16_t> slots;
+ // Search changes each action's place in `states`, once they do not all share the first, `untouched`. `worked` lists the
+ // states of the actions that have received work, by action. No action is ever dropped from these.
+ std::pmr::vector<EdgeState*> worked;std::shared_ptr<const Moves> moves;
+ std::pmr::vector<EdgeState*> states;std::pmr::vector<uint16_t> slots;EdgeState untouched;
+ feeding::PredictionPtr prediction;std::vector<Node*> parents;uint64_t losses_seen=0;double carried_sum=0;int carried=0,stones=0;
+ int place=-1;enum : char {unlisted,listed,succeeding} entered=unlisted;   // in the store, and what the index has of the node
+ Cell last,earlier;Key position,context;   // of a graph's node: the last stone, the one before it, and its keys
+ std::shared_ptr<const HistoryLink> history;bool* archive_dirty=nullptr;
  // Selection index: `cold` summarizes the `cold_edges` actions with neither work nor a verdict.
  // `eligibility_changes` counts the actions settle has admitted or excluded.
  std::pmr::vector<ColdBlock> cold;bool selective=false,cold_dirty=true;int cold_best=-1,cold_edges=0;double cold_mass=0;uint64_t eligibility_changes=0;
@@ -189,19 +223,30 @@ struct Node : std::enable_shared_from_this<Node> {
  // records exclusions already applied to the carried average before eviction.
  std::vector<uint64_t> carried_excluded;
  // A queried root's comparison distribution is not its improved playing policy.
- // Retain the last root's own credits separately from shared visits. Sparse
- // canonical indices survive eviction without pinning its expanded children.
+ // Retain the last root's own credits separately from shared visits; `published`
+ // says that there are any. Sparse canonical indices survive eviction without
+ // pinning its expanded children.
  std::vector<std::pair<int,uint64_t>> policy_credits;
  double policy_q=0,policy_floor=0;
  static constexpr int block_size=feeding::Prediction::block;
- explicit Node(std::shared_ptr<EdgeMemory> resource=std::make_shared<EdgeMemory>()):memory(std::move(resource)),states(&memory->pool),worked(&memory->pool),slots(&memory->counted),cold(&memory->counted){}
+ explicit Node(std::shared_ptr<EdgeMemory> resource=std::make_shared<EdgeMemory>()):memory(std::move(resource)),worked(&memory->pool),states(&memory->pool),slots(&memory->counted),cold(&memory->counted){}
  Node(const Node&)=delete;Node& operator=(const Node&)=delete;
  ~Node(){
+  unlist();
   for(auto* s:worked)if(s->child)std::erase(s->child->parents,this);
   for(auto* s:states)if(s!=&untouched){std::destroy_at(s);memory->pool.deallocate(s,sizeof(EdgeState),alignof(EdgeState));}
   memory->counted.count(-int64_t(payload()));
  }
- double evaluation()const{return exact_winner>=0?(exact_winner==player?1.:-1.):!policy_credits.empty()?policy_q:q;}
+ double evaluation()const{return exact_winner>=0?(exact_winner==player?1.:-1.):published?policy_q:q;}
+ // Calls f(position, stone) for each stone that may have been the node's last, with the key of the position without it.
+ template<class F> void before(F f)const {
+  const size_t count=size_t(stones);if(!count)return;
+  f(predecessor(position,count,last),last);
+  if(count>=3 && count%2)f(predecessor(position,count,earlier),earlier);
+ }
+ // Enters the node into its graph's index, also as a successor if it belongs to a shared graph, and takes it out.
+ void enlist(bool shared){entered=shared?succeeding:listed;each_tag([&](uint64_t tag){memory->index.insert(tag,this);});}
+ void unlist(){if(entered)each_tag([&](uint64_t tag){memory->index.erase(tag,this);});entered=unlisted;}
  bool carried_excludes(int i)const{return size_t(i/64)<carried_excluded.size() && (carried_excluded[size_t(i/64)]&(uint64_t(1)<<(i%64)));}
  void archive_changed(){if(archive_dirty)*archive_dirty=true;}
 
@@ -234,7 +279,8 @@ struct Node : std::enable_shared_from_this<Node> {
  // The actions selection scores one by one, in order: those with work, and eligible ones with a verdict.
  template<class F> void each_listed(F f)const {
   auto proven=[](const EdgeState& s){return s.count && s.shared() && s.eligible && s.exact_winner>=0;};
-  if(!(states.empty()?proven(untouched):std::any_of(states.begin(),states.end(),[&](const auto* s){return proven(*s);})))for(const auto* s:worked)f(s->action,*s);
+  // While the node is open its proven actions are not eligible.
+  if(exact_winner<0 || !(states.empty()?proven(untouched):std::any_of(states.begin(),states.end(),[&](const auto* s){return proven(*s);})))for(const auto* s:worked)f(s->action,*s);
   else for(int i=0;i<size();++i)if(const auto& s=state(i);!s.shared() || proven(s))f(i,s);
  }
  // The action's own state, made from its shared one when it receives work for the first time.
@@ -274,6 +320,12 @@ struct Node : std::enable_shared_from_this<Node> {
   }
   if(cold_edges<size())for(int i=0;i<size();++i)if(!state(i).cold())cold[size_t(i/block_size)].dirty=true;
  }
+ // The action with the largest prior among those with neither work nor a verdict, -1 for none.
+ int best_cold(){
+  if(slots.empty())return untouched.cold()?prediction?int(prediction->leading[0]):0:-1;
+  if(prediction)for(int k=0;k<prediction->leaders;++k)if(const int i=prediction->leading[size_t(k)];state(i).cold())return i;
+  cold_summary();return cold_best;
+ }
  void cold_summary(){
   selection_index();if(!cold_dirty)return;
   cold_best=-1;cold_mass=0;float top=0;
@@ -292,6 +344,10 @@ struct Node : std::enable_shared_from_this<Node> {
   cold_dirty=false;
  }
 private:
+ template<class F> void each_tag(F f)const {
+  f(Index::tag(Index::Context,context));f(Index::tag(Index::Position,position));
+  if(entered==succeeding)before([&](const Key& key,Cell){f(Index::tag(Index::Before,key));});
+ }
  uint16_t add(const Verdict& verdict,int action){
   if(slots.empty()){slots.assign(size_t(size()),0);states.push_back(&untouched);}
   if(states.size()>std::numeric_limits<uint16_t>::max())throw std::runtime_error("Too many action states");
@@ -306,7 +362,7 @@ private:
 // A pending leaf: its history, its legal moves in sorted order and, with tactics, the side to move's completions
 // (own) and the opponent's (threats), both restricted to fully legal ones, and what the threat solver says (study), or the
 // question that another thread may be answering (scout).
-struct Path { Node* leaf=nullptr;hexo::threat::Report report;std::shared_ptr<Study> study;std::vector<std::pair<Node*,int>> edges;std::vector<Cell> history;std::shared_ptr<const Moves> legal;int player=0,remaining=1,round_slot=-1,round_id=-1;std::vector<std::vector<Cell>> own,threats; };
+struct Path { Node* leaf=nullptr;uint64_t proofs=0;hexo::threat::Report report;std::shared_ptr<Study> study;std::vector<std::pair<Node*,int>> edges;std::vector<Cell> history;std::shared_ptr<const Moves> legal;int player=0,remaining=1,round_slot=-1,round_id=-1;std::vector<std::vector<Cell>> own,threats; };
 std::optional<packing::Crop> crop(const Path& path);
 struct Summary { int n=0,count=1;bool blind=false;double q=0,value=0;Key position;std::vector<uint64_t> excluded;std::vector<std::pair<int,uint64_t>> policy_credits;double policy_floor=0,policy_q=0; };
 struct ColouredCell {Cell cell;int player;bool operator==(const ColouredCell&)const=default;};
@@ -383,12 +439,8 @@ struct Archive {
 };
 struct GameStore {
  std::shared_ptr<EdgeMemory> memory=std::make_shared<EdgeMemory>();
- std::unordered_map<Key,std::weak_ptr<Node>,KeyHash> nodes;
- std::unordered_map<Key,std::vector<std::weak_ptr<Node>>,KeyHash> positions;
- struct Continuation {Cell action;std::weak_ptr<Node> child;};
- std::unordered_map<Key,std::vector<Continuation>,KeyHash> continuations;
- std::unordered_map<Key,Outcome,KeyHash> outcomes;
- std::unordered_map<Key,std::shared_ptr<Node>,KeyHash> store;
+ std::unordered_map<Key,Outcome,KeyHash> outcomes;uint64_t proofs=0;  // how often an outcome was new or better (Tree::record)
+ std::vector<std::shared_ptr<Node>> store;  // each node at its `place`
  std::unordered_map<Key,Summary,KeyHash> evicted_stats;
  std::unique_ptr<Archive> archive;Tree* primary=nullptr;
  std::unique_ptr<hexo::threat::Solver> solver;  // for all views of the game (Tree::study)
@@ -399,6 +451,7 @@ struct GameStore {
  // their size, and a bit by key for each (Tree::inherit_half_losses).
  uint64_t half_losses=0;std::array<Key,512> latest_halves{};std::bitset<1<<16> half_lost;
  std::unordered_map<const void*,std::vector<Node*>> pins;
+ Tree* debtor=nullptr;  // the one view whose playouts its root's history has yet to count (Tree::credit)
  // A native owner may observe installed evidence, `evidence_game` being its number for this game. Workers never call this.
  void* evidence_owner=nullptr;void (*evidence)(void*,Tree&,const Path&)=nullptr;size_t evidence_game=0;
 #ifdef HEXO_RECLAIM_PROFILE
@@ -406,19 +459,33 @@ struct GameStore {
   using Clock=std::chrono::steady_clock;
   auto ns=[](auto start){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count());};
   auto start=Clock::now();uint64_t edges=0,children=0,parents=0,bytes=uint64_t(memory->counted.bytes),count=store.size();
-  for(auto& [key,node]:store){edges+=uint64_t(node->size());parents+=node->parents.size();for(auto* state:node->worked)children+=bool(state->child);}
-  auto inventory=ns(start);std::array<uint64_t,6> times;
+  for(auto& node:store){edges+=uint64_t(node->size());parents+=node->parents.size();for(auto* state:node->worked)children+=bool(state->child);}
+  auto inventory=ns(start);std::array<uint64_t,4> times;
   start=Clock::now();pins.clear();times[0]=ns(start);
   start=Clock::now();evicted_stats.clear();times[1]=ns(start);
   start=Clock::now();store.clear();times[2]=ns(start);
   start=Clock::now();outcomes.clear();times[3]=ns(start);
-  start=Clock::now();positions.clear();times[4]=ns(start);
-  start=Clock::now();nodes.clear();times[5]=ns(start);
-  std::fprintf(stderr,"HEXO_RECLAIM {\"component\":\"game_store\",\"nodes\":%llu,\"legal_edges\":%llu,\"child_refs\":%llu,\"parent_refs\":%llu,\"edge_bytes\":%llu,\"inventory_ns\":%llu,\"pins_ns\":%llu,\"summaries_ns\":%llu,\"store_ns\":%llu,\"outcomes_ns\":%llu,\"positions_ns\":%llu,\"nodes_ns\":%llu}\n",
+  std::fprintf(stderr,"HEXO_RECLAIM {\"component\":\"game_store\",\"nodes\":%llu,\"legal_edges\":%llu,\"child_refs\":%llu,\"parent_refs\":%llu,\"edge_bytes\":%llu,\"inventory_ns\":%llu,\"pins_ns\":%llu,\"summaries_ns\":%llu,\"store_ns\":%llu,\"outcomes_ns\":%llu}\n",
    (unsigned long long)count,(unsigned long long)edges,(unsigned long long)children,(unsigned long long)parents,(unsigned long long)bytes,(unsigned long long)inventory,
-   (unsigned long long)times[0],(unsigned long long)times[1],(unsigned long long)times[2],(unsigned long long)times[3],(unsigned long long)times[4],(unsigned long long)times[5]);
+   (unsigned long long)times[0],(unsigned long long)times[1],(unsigned long long)times[2],(unsigned long long)times[3]);
  }
 #endif
+ // The graph's node of a context, null for none.
+ Node* find(const Key& context)const {
+  Node* found=nullptr;memory->index.each(Index::tag(Index::Context,context),[&](Node& n){if(n.context==context)found=&n;return found!=nullptr;});return found;
+ }
+ // Calls f for every node of a position.
+ template<class F> void each_peer(const Key& position,F f)const {
+  memory->index.each(Index::tag(Index::Position,position),[&](Node& n){if(n.position==position)f(n);return false;});
+ }
+ bool holds(const Key& position)const {bool any=false;each_peer(position,[&](Node&){any=true;});return any;}
+ // Puts a node into the store, and gives one back that leaves it.
+ void keep(std::shared_ptr<Node> node){node->place=int(store.size());store.push_back(std::move(node));}
+ std::shared_ptr<Node> release(Node& n){
+  auto node=std::exchange(store[size_t(n.place)],nullptr);
+  if(store.back()){store.back()->place=n.place;std::swap(store[size_t(n.place)],store.back());}
+  store.pop_back();n.place=-1;return node;
+ }
  bool pinned(const Node* node)const {
   for(auto& [view,list]:pins)if(std::find(list.begin(),list.end(),node)!=list.end())return true;
   return false;
@@ -449,14 +516,14 @@ struct Settings {
  bool solves()const {return tactics && threat_nodes;}
 };
 struct Tree : Settings {
- TreeBoard board;std::shared_ptr<Node> root;std::map<int,Path> requests;
  // Graph search (opt-in): nodes shared by turn-context key, proven outcomes shared by
  // position key. Tree search gives every edge its own child and keeps both tables empty.
  std::shared_ptr<GameStore> state;
+ TreeBoard board;std::shared_ptr<Node> root;std::map<int,Path> requests;
  bool graph=false,scheduler_owned=false;
  void owner_access()const {if(state->scheduler_owner && !scheduler_owned)throw std::runtime_error("Search belongs to its native scheduler");}
- decltype(GameStore::nodes)& nodes;decltype(GameStore::positions)& positions;decltype(GameStore::outcomes)& outcomes;
- // Shared game graph (opt-in, implies graph): `store` owns every node by turn-context key so roots can move to any
+ decltype(GameStore::outcomes)& outcomes;
+ // Shared game graph (opt-in, implies graph): `store` owns every node, one for a turn context, so roots can move to any
  // position (root_at) and back; an edge reads its child's visits and value (current); `limit` bounds the expanded
  // nodes kept (evict); `lineage` holds the stored positions the root's history passes through, each with the edge of
  // that history out of it (-1 when unexpanded), credited with each playout; `version` counts root changes.
@@ -464,7 +531,7 @@ struct Tree : Settings {
  decltype(GameStore::store)& store;std::vector<std::pair<Node*,int>> lineage;int64_t version=0;
  std::vector<RootEdge> root_edges;bool root_prepared=false;
  std::unordered_map<Key,RootSession,KeyHash> root_sessions;
- uint64_t issued=0,cancelled=0,proof_retired=0;
+ uint64_t issued=0,cancelled=0,proof_retired=0;int uncounted=0;  // `uncounted` playouts await credit()
  // Shared graph: the visits and value (for its mover) of evicted nodes, by context, for a node created again there;
  // evict keeps at most four times `limit` of them, those with the most visits.
  decltype(GameStore::evicted_stats)& evicted_stats;
@@ -478,9 +545,9 @@ struct Tree : Settings {
  std::vector<double> work;std::vector<Node*> marking;std::vector<std::pair<Node*,size_t>> cleaning;   // scratch
  std::vector<double> opening;uint64_t opening_changes=0;  // opening_logits, and the root's eligibility_changes they hold for
  explicit Tree(uint64_t seed,std::shared_ptr<GameStore> game=std::make_shared<GameStore>()):
-  root(std::make_shared<Node>(game->memory)),state(std::move(game)),nodes(state->nodes),positions(state->positions),outcomes(state->outcomes),
+  state(std::move(game)),root(make_node()),outcomes(state->outcomes),
   limit(state->limit),clock(state->clock),evicted(state->evicted),store(state->store),evicted_stats(state->evicted_stats),rng(seed){pin();}
- ~Tree(){cancel();state->pins.erase(this);if(state->primary==this)state->primary=nullptr;}
+ ~Tree(){cancel();if(state->debtor==this)credit();state->pins.erase(this);if(state->primary==this)state->primary=nullptr;}
  Tree(const Tree&)=delete;
  Tree& operator=(const Tree&)=delete;
  void pin(){if(!shared)return;reactivate(root);auto& list=state->pins[this];list.clear();list.push_back(root.get());
@@ -495,7 +562,7 @@ struct Tree : Settings {
    budget=r.budget;started=r.started;completed=r.completed;samples=r.samples;last=r.last;issued=r.issued;cancelled=r.cancelled;
     sequence=r.sequence;priority=r.priority;defence=r.defence;round=r.round;
   }
-  if(shared && completed<budget){std::vector<Cell> history;for(auto& u:board.history)history.push_back(u.c);lineage=this->prefixes(history);}
+  if(shared && completed<budget)lineage=prefixes(board.cells);
  }
  void prepare_root(){
   if(!root->expanded || root_prepared)return;
@@ -563,56 +630,43 @@ struct Tree : Settings {
   for(const auto* e:node.worked)if(e->eligible && e->visits){total+=e->visits*value(node,*e);count+=e->visits;}
   return total/count;
  }
+ // A new node in the game's memory.
+ std::shared_ptr<Node> make_node()const {
+  const auto& memory=state->memory;
+  return {std::construct_at(static_cast<Node*>(memory->pool.allocate(sizeof(Node),alignof(Node))),memory),
+   [](Node* n){const auto kept=n->memory;std::destroy_at(n);kept->pool.deallocate(n,sizeof(Node),alignof(Node));}};
+ }
  void reactivate(const std::shared_ptr<Node>& node){
   if(!node->dormant)return;
   auto& archive=*state->archive;auto found=archive.contexts.find(node->context);
   if(found==archive.contexts.end())throw std::runtime_error("Unowned dormant node");
-  archive.remove(found->second);node->dormant=false;store[node->context]=node;state->expanded+=node->expanded;++archive.reused;node->used=clock;
+  archive.remove(found->second);node->dormant=false;state->keep(node);state->expanded+=node->expanded;++archive.reused;node->used=clock;
  }
  // Describes a new node of a graph: the position on `at`, whose keys are `named`.
  static void place(Node& n,const std::pair<Key,Key>& named,const TreeBoard& at){
-  n.position=named.first;n.context=named.second;n.player=at.player;n.remaining=at.remaining;n.stones=int(at.history.size());
+  n.position=named.first;n.context=named.second;n.player=int16_t(at.player);n.remaining=int16_t(at.remaining);n.stones=int(at.history.size());
   const auto& placed=at.history;if(!placed.empty())n.last=placed.back().c;if(placed.size()>1)n.earlier=placed[placed.size()-2].c;
  }
- // Calls f(position, stone) for each stone that may have been a node's last, with the key of the position without it.
- template<class F> static void before(const Node& n,F f){
-  const size_t count=size_t(n.stones);if(!count)return;
-  f(predecessor(n.position,count,n.last),n.last);
-  if(count>=3 && count%2)f(predecessor(n.position,count,n.earlier),n.earlier);
- }
- // Enters a node into the graph's indices, and takes one that is no longer stored out of them.
- void enlist(const std::shared_ptr<Node>& n){
-  nodes[n->context]=n;positions[n->position].push_back(n);if(!shared)return;
-  store[n->context]=n;before(*n,[&](const Key& key,Cell stone){state->continuations[key].push_back({stone,n});});
- }
- void unlist(const std::shared_ptr<Node>& n){
-  auto same=[&](const std::weak_ptr<Node>& w){return !w.owner_before(n) && !n.owner_before(w);};
-  auto drop=[](auto& index,const Key& key,auto match){
-   const auto at=index.find(key);if(at==index.end())return;
-   std::erase_if(at->second,match);if(at->second.empty())index.erase(at);
-  };
-  if(const auto at=nodes.find(n->context);at!=nodes.end() && same(at->second))nodes.erase(at);
-  drop(positions,n->position,same);
-  before(*n,[&](const Key& key,Cell){drop(state->continuations,key,[&](const auto& e){return same(e.child);});});
- }
+ // Enters a new node into the graph.
+ void enlist(const std::shared_ptr<Node>& n){n->enlist(shared);if(shared)state->keep(n);}
  void archive_focus(){if(state->archive)state->archive->set_focus(root->history);}
  void expand(Node& node,std::shared_ptr<const Moves> legal,feeding::PredictionPtr evaluation={}){node.expand(std::move(legal),std::move(evaluation));++state->expanded;}
  // The node for the tree's board, whose keys are `named`, as a new child: a fresh node, or with graph search the shared
  // node of this turn context, created with any outcome already proven for the position.
  std::shared_ptr<Node> child_here(const std::pair<Key,Key>& named,std::shared_ptr<const HistoryLink> before={},bool descended=false) {
-  if(!graph){auto n=std::make_shared<Node>(state->memory);n->player=board.player;return n;}
+  if(!graph){auto n=make_node();n->player=int16_t(board.player);return n;}
   const auto [position,context]=named;
-  if(auto known=nodes.find(context);known!=nodes.end())if(auto n=known->second.lock()){reactivate(n);return n;}
-  auto n=std::make_shared<Node>(state->memory);place(*n,named,board);
+  if(Node* known=state->find(context)){auto n=known->shared_from_this();reactivate(n);return n;}
+  auto n=make_node();place(*n,named,board);
   if(state->archive){
    if(descended)n->history=std::make_shared<HistoryLink>(std::move(before),board.history.back().c);
-   else for(auto& u:board.history)n->history=std::make_shared<HistoryLink>(n->history,u.c);
+   else for(Cell c:board.cells)n->history=std::make_shared<HistoryLink>(n->history,c);
   }
   enlist(n);
   if(shared){
    n->used=clock;
    if(auto old=evicted_stats.find(context);old!=evicted_stats.end()){
-    auto& o=old->second;n->n=o.n;n->q=o.q;n->value=o.value;n->blind=o.blind;n->carried=o.count-!o.blind;n->carried_sum=o.q*o.count-o.value;n->carried_excluded=std::move(o.excluded);n->policy_credits=std::move(o.policy_credits);n->policy_floor=o.policy_floor;n->policy_q=o.policy_q;evicted_stats.erase(old);
+    auto& o=old->second;n->n=o.n;n->q=o.q;n->value=o.value;n->blind=o.blind;n->carried=o.count-!o.blind;n->carried_sum=o.q*o.count-o.value;n->carried_excluded=std::move(o.excluded);n->policy_credits=std::move(o.policy_credits);n->published=!n->policy_credits.empty();n->policy_floor=o.policy_floor;n->policy_q=o.policy_q;evicted_stats.erase(old);
    }
   }
   if(auto o=outcomes.find(position);o!=outcomes.end())apply(o->second,*n);
@@ -621,6 +675,7 @@ struct Tree : Settings {
  // Shared graph: marks `node` and every ancestor stale. A stale node's ancestors are always stale, so the walk stops
  // at a node already marked.
  void stale(Node& node) {
+  if(node.dirty)return;
   auto& open=marking;open.assign(1,&node);
   while(!open.empty()){
    Node* x=open.back();open.pop_back();
@@ -640,10 +695,29 @@ struct Tree : Settings {
    refresh(*done);done->dirty=false;
   }
  }
+ // Shared graph: the stored positions that the root's history passes through count its playouts too, each on its edge along
+ // that history. A view puts this off until another one searches or its own root moves, since nobody looks at those positions
+ // before.
+ void credit(){
+  const int playouts=std::exchange(uncounted,0);state->debtor=nullptr;
+  for(auto [x,index]:lineage){
+   // Only an edge whose value is known takes the credit, and only its node counts the visits, so no visit enters an
+   // edge or a node without a value.
+   if(index<0)continue;
+   const auto& known=x->state(index);const bool exact=known.exact_winner>=0;
+   if(!exact && !(known.child && known.child->n))continue;
+   auto& e=x->work(index);e.visits+=playouts;
+   if(exact)e.sum=(e.exact_winner==x->player?1:-1)*e.visits;
+   else e.sum+=playouts*(e.child->player==x->player?e.child->evaluation():-e.child->evaluation());
+   x->archive_changed();x->n+=playouts;stale(*x);
+  }
+ }
+ void settle_debts(){if(state->debtor)state->debtor->credit();}
  // Shared graph: brings the node's children up to date before its edges' values are read. An edge keeps its own
  // visits (the playouts that went through it, and the credits of roots below it on their history) and reads its
  // child's value, so a child reached by both orders of a turn is not weighted twice.
  void current(Node& node) {
+  if(state->debtor!=this)settle_debts();
   inherit_half_losses(node);
   if(node.dirty)for(auto* e:node.worked)if(e->child)clean(*e->child);
  }
@@ -682,9 +756,7 @@ struct Tree : Settings {
   std::vector<std::pair<Node*,int>> out;const auto all=prefix_keys(history);
   for(size_t k=history.size();k-->0;){
    const Cell action=history[k];
-   auto found=nodes.find(all[k].second);if(found==nodes.end())continue;
-   auto n=found->second.lock();if(!n)continue;
-   out.emplace_back(n.get(),n->find(action));
+   if(Node* n=state->find(all[k].second))out.emplace_back(n,n->find(action));
   }
   return out;
  }
@@ -704,21 +776,20 @@ struct Tree : Settings {
  // Shared graph: find stored continuations by predecessor position, then check
  // the exact neural context before attaching. Untouched legal actions need no lookup.
  void link(const Path& path,Node& node) {
-  auto found=state->continuations.find(node.position);if(found==state->continuations.end())return;
-  auto& candidates=found->second;std::erase_if(candidates,[](const auto& e){return e.child.expired();});
-  const Continuations next(node.position,path.history);
-  for(auto& candidate:candidates)if(auto child=candidate.child.lock()){
-   if(next(candidate.action).second!=child->context)continue;
-   if(const int i=node.find(candidate.action);i>=0 && !node.state(i).child)attach(node,i,child);
-  }
+  state->memory->index.each(Index::tag(Index::Before,node.position),[&](Node& child){
+   child.before([&](const Key& position,Cell stone){
+    if(position!=node.position || Continuations(node.position,path.history)(stone).second!=child.context)return;
+    if(const int i=node.find(stone);i>=0 && !node.state(i).child)attach(node,i,child.shared_from_this());
+   });
+   return false;
+  });
  }
  // Shared graph: attaches `node`, the position after `history`, under the expanded nodes that reach it by its last
  // stone: the position before it and, when the last two stones are one turn, the other order of that turn.
  void adopt(const std::shared_ptr<Node>& node,const std::vector<Cell>& history) {
   const size_t n=history.size();
   auto join=[&](const std::vector<Cell>& before,Cell action){
-   auto found=nodes.find(keys(before).second);if(found==nodes.end())return;
-   auto parent=found->second.lock();if(!parent || !parent->expanded)return;
+   Node* parent=state->find(keys(before).second);if(!parent || !parent->expanded)return;
    if(const int i=parent->find(action);i>=0 && !parent->state(i).child)attach(*parent,i,node);
   };
   auto mover=[](size_t i){return (i+1)/2%2;};
@@ -755,7 +826,7 @@ struct Tree : Settings {
    }
    evicted_stats[node->context]={node->n,count,node->blind,node->q,node->value,node->position,std::move(excluded),node->policy_credits,node->policy_floor,node->policy_q};
   }
-  node->dormant=false;unlist(node);
+  node->dormant=false;node->unlist();
  }
  void trim_archive(bool need_slot=false,bool refresh=true){
   if(!state->archive)return;
@@ -783,19 +854,24 @@ struct Tree : Settings {
   trim_archive();
   auto& expanded=state->expanded;
   if(expanded<=limit && evicted_stats.size()<=4*limit && outcomes.size()<=16*limit)return;
-  expanded=0;for(auto& [key,n]:store)expanded+=n->expanded;
+  expanded=0;for(const auto& n:store)expanded+=n->expanded;
   const size_t target=expanded>limit?limit-limit/4:expanded;
   std::unordered_set<const Node*> pinned;for(auto& [view,list]:state->pins)pinned.insert(list.begin(),list.end());
   while(expanded>target){
-   std::vector<Node*> leaves;
-   for(auto& [key,n]:store)if(!n->pending && !pinned.contains(n.get()) && std::none_of(n->worked.begin(),n->worked.end(),[](const auto* e){return e->child && !e->child->dormant;}))leaves.push_back(n.get());
+   // Nodes by age, so that only the oldest have to be searched for children.
+   std::vector<std::pair<uint64_t,Node*>> aged;aged.reserve(store.size());for(const auto& n:store)if(!n->pending)aged.emplace_back(n->used,n.get());
+   std::sort(aged.begin(),aged.end(),[](const auto& x,const auto& y){return x.first!=y.first?x.first<y.first:x.second->context.a<y.second->context.a;});
+   std::vector<Node*> leaves;size_t going=0;
+   for(const auto& [used,n]:aged){
+    if(expanded-going<=target)break;
+    if(pinned.contains(n) || std::any_of(n->worked.begin(),n->worked.end(),[](const auto* e){return e->child && !e->child->dormant;}))continue;
+    leaves.push_back(n);going+=n->expanded;
+   }
    if(leaves.empty())break;
-   std::sort(leaves.begin(),leaves.end(),[](const Node* x,const Node* y){return x->used<y->used;});
    for(Node* x:leaves){
-    if(expanded<=target)break;
     // Keep the incoming links while dormant: exact and numerical improvements
     // must still reach every surviving parent. Only actual discard cuts them.
-    auto node=store.at(x->context);expanded-=x->expanded;++evicted;store.erase(x->context);
+    auto node=state->release(*x);expanded-=x->expanded;++evicted;
     if(state->archive && node->expanded && Archive::payload(*node)+sizeof(Archive)<=state->archive->limit){
      trim_archive(true,false);
      if(!state->archive->occupied.all()){state->archive->insert(node);trim_archive(false,false);}
@@ -819,7 +895,7 @@ struct Tree : Settings {
    // even when the child graph and its numerical summary were discarded.
    // Keep only that half-turn dependency, not an orphan proof's descendants.
    std::unordered_set<Key,KeyHash> needed;
-   for(auto& [key,outcome]:outcomes)if((positions.contains(key) || summarised.contains(key)) && outcome.winner==outcome.player && outcome.stones>0 && outcome.stones%2){
+   for(auto& [key,outcome]:outcomes)if((state->holds(key) || summarised.contains(key)) && outcome.winner==outcome.player && outcome.stones>0 && outcome.stones%2){
     const int p=outcome.player;
     for(auto& edge:outcome.edges)if(edge.winner==p && edge.distance==outcome.distance){
      const auto h=CellHash{}(edge.action);
@@ -828,17 +904,17 @@ struct Tree : Settings {
      if(auto child=outcomes.find(half);child!=outcomes.end() && child->second.player==p && child->second.winner==p && child->second.witnessed())needed.insert(half);
     }
    }
-   std::erase_if(outcomes,[&](const auto& entry){return !positions.contains(entry.first) && !summarised.contains(entry.first) && !needed.contains(entry.first);});
+   std::erase_if(outcomes,[&](const auto& entry){return !state->holds(entry.first) && !summarised.contains(entry.first) && !needed.contains(entry.first);});
   }
  }
  // Shared graph: moves the root to the position after `history`, a node of the store or a new one attached under
  // its stored parents; every node keeps its statistics.
  void root_at(const std::vector<Cell>& history) {owner_access();
   if(!shared || !requests.empty())throw std::runtime_error("Root changes need a shared graph and no pending requests");
-  save_root();if(!board.go(history))throw std::runtime_error("Illegal root history");
+  settle_debts();save_root();if(!board.go(history))throw std::runtime_error("Illegal root history");
   priority.clear();defence.clear();hold=false;budget=started=completed=0;lineage.clear();++version;
   if(!state->primary)state->primary=this;
-  root=child_here(keys(board));root->player=board.player;root->used=++clock;
+  root=child_here(keys(board));root->player=int16_t(board.player);root->used=++clock;
   if(state->primary==this)archive_focus();
   restore_root();pin();adopt(root,history);
   evict();
@@ -849,7 +925,7 @@ struct Tree : Settings {
   double total=node.value+node.carried_sum;int count=!node.blind+node.carried;
   for(const auto* e:node.worked)if(e->eligible && e->visits){total+=e->visits*value(node,*e);count+=e->visits;}
   node.q=node.exact_winner>=0?(node.exact_winner==node.player?1:-1):count?total/count:0;
-  if(node.expanded && node.exact_winner<0 && !node.policy_credits.empty()){
+  if(node.expanded && node.exact_winner<0 && node.published){
    uint64_t maximum=0;
    for(auto [i,credits]:node.policy_credits)if(i<node.size() && node.state(i).eligible)maximum=std::max(maximum,credits);
    node.policy_q=policy_value(node,selection_q(node,double(maximum),node.policy_floor));
@@ -860,6 +936,8 @@ struct Tree : Settings {
  // is settled, then its value is refreshed, so no parent keeps a verdict or value from before its shared child's
  // latest visits.
  void propagate(Node& from,const Node* skip) {
+  // A shared graph marks values stale for the next read, and that is all when there is no verdict to hand on.
+  if(shared && from.exact_winner<0){for(auto* p:from.parents)if(p!=skip)stale(*p);return;}
   std::vector<std::pair<Node*,Node*>> work;
   for(auto* p:from.parents)if(p!=skip)work.emplace_back(p,&from);
   while(!work.empty()){
@@ -870,7 +948,7 @@ struct Tree : Settings {
     for(const auto* e:p->worked)if(e->child.get()==c)changed|=p->prove(e->action,c->exact_winner,c->distance+1,c->bound);
     if(changed){settle(*p);learn(*p);}
    }
-   // A shared graph marks values stale for the next read and walks on only with a changed verdict.
+   // Here a shared graph walks on only with a changed verdict.
    if(shared){
     stale(*p);
     if(p->exact_winner!=winner || p->distance!=distance || p->bound!=bound)for(auto* g:p->parents)work.emplace_back(g,p);
@@ -888,20 +966,21 @@ struct Tree : Settings {
   if(node.expanded)for(int i=0;i<node.size();++i)if(const auto& e=node.state(i);e.exact_winner>=0)outcome.edges.push_back({node.action(i),e.exact_winner,e.distance,e.bound});
   if(!record(node.position,outcome))return;
   // Peers take any improvement: a better outcome, or new edge proofs under an unchanged one.
-  if(auto list=positions.find(node.position);list!=positions.end())for(auto& w:std::vector(list->second))if(auto n=w.lock())if(n.get()!=&node)share(node,outcomes[node.position],*n);
+  state->each_peer(node.position,[&](Node& n){if(&n!=&node)share(node,outcomes[node.position],n);});
  }
  // Merges `outcome` into the table entry of `position`: a tighter verdict and any new or tighter edge proof; true when
  // the entry changed.
  bool record(const Key& position,const Outcome& outcome) {
   auto [o,added]=outcomes.try_emplace(position,outcome);
-  auto changed_loss=[&](){
+  auto learnt=[&](){
+   ++state->proofs;
    if(outcome.winner==outcome.player || outcome.stones<=0 || outcome.stones%2)return;
    state->latest_halves[state->half_losses++%state->latest_halves.size()]=position;
    state->half_lost.set(position.a%state->half_lost.size());
   };
-  if(added){changed_loss();return true;}
+  if(added){learnt();return true;}
   auto& old=o->second;bool changed=false;
-  if(old.winner!=outcome.winner){old=outcome;changed_loss();return true;}
+  if(old.winner!=outcome.winner){old=outcome;learnt();return true;}
   changed|=tighten(outcome.winner,outcome.distance,outcome.bound,old.winner,old.distance,old.bound);
   std::vector<EdgeProof> merged;merged.reserve(old.edges.size()+outcome.edges.size());
   auto i=old.edges.cbegin();auto j=outcome.edges.cbegin();
@@ -911,7 +990,7 @@ struct Tree : Settings {
    EdgeProof e=*i++;changed|=tighten(j->winner,j->distance,j->bound,e.winner,e.distance,e.bound);++j;merged.push_back(e);
   }
   old.edges=std::move(merged);
-  if(changed)changed_loss();
+  if(changed)learnt();
   return changed;
  }
  // Installs a proven outcome on a node of its position: an unexpanded node takes the verdict; an expanded node takes
@@ -932,8 +1011,7 @@ struct Tree : Settings {
  // Records an outcome and gives it to the live nodes of its position.
  void announce(const Key& position,const Outcome& outcome){
   if(!record(position,outcome))return;
-  if(auto list=positions.find(position);list!=positions.end())
-   for(auto& w:std::vector(list->second))if(auto n=w.lock())if(apply(outcome,*n)){learn(*n);revise(*n);}
+  state->each_peer(position,[&](Node& n){if(apply(outcome,n)){learn(n);revise(n);}});
  }
  // Copies to `into` every edge proof of `from`, another expanded node of the same position (the legal moves and their
  // order are the same), that is new or tighter; true when anything changed. The caller settles `into`.
@@ -999,7 +1077,7 @@ struct Tree : Settings {
   auto& n=*root;if(credits.empty() || !n.expanded || n.exact_winner>=0)return;
   if(int(credits.size())!=n.size())throw std::runtime_error("Policy credits do not match root legal actions");
   n.policy_credits.clear();for(size_t i=0;i<credits.size();++i)if(credits[i])n.policy_credits.emplace_back(int(i),credits[i]);
-  if(n.policy_credits.empty())return;
+  n.published=!n.policy_credits.empty();if(!n.published)return;
   n.policy_floor=range_floor;n.archive_changed();stale(n);clean(n);
  }
  // Selection needs individual Qs only for materialized edges. Every cold edge
@@ -1041,11 +1119,11 @@ struct Tree : Settings {
  // a value counts as the node's less urgency * sqrt(prior mass of the visited actions), so a visit goes to a new action
  // only when the visited ones disappoint or its prior is large.
  int select_puct(Node& node){
-  node.cold_summary();int visits=1;double seen=0;
+  int visits=1;double seen=0;
   auto prior=[&](int i,const EdgeState& e){return e.shared()?node.prior(i):e.prior;};
   node.each_listed([&](int i,const EdgeState& e){const int n=e.visits+e.pending;visits+=n;if(n && e.eligible)seen+=prior(i,e);});
   const double weight=puct*std::sqrt(double(visits)),fresh=mean(node)-urgency*std::sqrt(seen);
-  int chosen=node.cold_best;double best=chosen>=0?fresh+weight*node.prior(chosen):-std::numeric_limits<double>::infinity();
+  int chosen=node.best_cold();double best=chosen>=0?fresh+weight*node.prior(chosen):-std::numeric_limits<double>::infinity();
   node.each_listed([&](int i,const EdgeState& e){if(!e.eligible || (e.child && e.child->pending))return;
    const double score=(known(e)?value(node,e):fresh)+weight*prior(i,e)/(1+e.visits+e.pending);
    if(score>best || (score==best && (chosen<0 || i<chosen))){best=score;chosen=i;}
@@ -1222,7 +1300,7 @@ struct Tree : Settings {
    if(i<node.size()){node.carried=0;node.carried_sum=0;node.carried_excluded.clear();}
   }
   if(winning){node.exact_winner=node.player;node.distance=fastest;node.bound=!attained || quickest<fastest;}
-  else if(!safe){node.exact_winner=1-node.player;node.distance=slowest;node.bound=slowest>longest;}
+  else if(!safe){node.exact_winner=int16_t(1-node.player);node.distance=slowest;node.bound=slowest>longest;}
  }
  // Records an externally proven winner of the root edge `action` within `distance` placements (the edge's own
  // included): its value becomes exact (Q = +-1 for the root's mover) and the root is settled, so a lost edge leaves
@@ -1249,9 +1327,8 @@ struct Tree : Settings {
   if(!requests.empty()||simulations<1||sample<1)throw std::runtime_error("Invalid search budget or pending requests");
   budget=simulations;samples=sample;started=completed=0;issued=cancelled=0;root_edges.clear();opening.clear();root_prepared=false;hold=false;priority.clear();defence.clear();
   if(shared){
-   evict();current(*root);
-   std::vector<Cell> history;for(auto& u:board.history)history.push_back(u.c);
-   lineage=prefixes(history);pin();
+   settle_debts();evict();current(*root);
+   lineage=prefixes(board.cells);pin();
   }
   if(solves())study_root();
   schedule(selectable());
@@ -1259,12 +1336,15 @@ struct Tree : Settings {
  }
  using Found=hexo::threat::Verdict;
  // What the threat solver may spend on the position `path` leads to: `times` threat_nodes for the opponent's win, as many for
- // trying defences and four times as many for the mover's own win. A stone never helps the other side, so after a calm
- // position only the side that just placed one can have a new win.
+ // trying defences, and twice as many for the mover's own win, or four times at a root, whose win decides the move. A stone
+ // never helps the other side, so after a position that was calm for as much only the side that just placed one can have a
+ // new win.
  hexo::threat::Budget allowance(const Path& path,int times)const {
-  const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(times);const Node* before=path.edges.empty()?nullptr:path.edges.back().first;
-  const bool calm=before && before->calm,same=calm && before->player==path.player;
-  return {calm && !same?0:4*nodes,same?0:nodes,nodes};
+  const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(times),own=(times>1?4:2)*nodes;const Node* before=nullptr;
+  if(!path.edges.empty())before=path.edges.back().first;
+  else if(!lineage.empty() && lineage.front().first->stones+1==int(path.history.size()))before=lineage.front().first;
+  const bool calm=before && before->calm && before->studied>=times,same=calm && before->player==path.player;
+  return {calm && !same?0:own,same?0:nodes,nodes};
  }
  // The solver that a game keeps has a small table, which stays in the processor's cache while many games take turns.
  hexo::threat::Solver& solver(){
@@ -1286,7 +1366,7 @@ struct Tree : Settings {
  }
  // Takes the solver's report on the position `path` leads to.
  void note(Path& path,int times){
-  auto& report=path.report;path.leaf->studied=times;path.leaf->calm=report.verdict==Found::unknown && !report.threatened;
+  auto& report=path.report;path.leaf->studied=int16_t(times);path.leaf->calm=report.verdict==Found::unknown && !report.threatened;
   // The solver does not know that a stone needs another within eight cells. A cell out of reach is no action yet, and the
   // turn's first stone may bring it within reach of the second.
   const auto& legal=*path.legal;
@@ -1339,7 +1419,7 @@ struct Tree : Settings {
  void study_root(){
   const int times=shared && state->primary!=this?1:attention();
   if(!root->expanded || root->studied>=times || root->exact_winner>=0 || board.winner>=0)return;
-  Path path;path.leaf=root.get();for(auto& u:board.history)path.history.push_back(u.c);
+  Path path;path.leaf=root.get();path.history=board.cells;
   capture(path);study(path,times);heed(path,*root);if(graph){learn(*root);revise(*root);}
  }
  // Tree search: each edge keeps the running mean of the values backed up through it. Graph search (MCGS): each node
@@ -1361,24 +1441,15 @@ struct Tree : Settings {
    child=node;
   }
   // Nodes on the path are current; their other parents are refreshed upwards (marked stale in a shared graph, where
-  // the root's own parents follow too and the positions its history passes through count the playout).
+  // the root's own parents follow too).
   if(graph && !path.edges.empty()){
    propagate(*path.leaf,path.edges.back().first);
    for(size_t j=1;j<path.edges.size();++j)propagate(*path.edges[j].first,path.edges[j-1].first);
   }
   if(shared){
    propagate(*root,nullptr);
-   // Only an edge whose value is known takes the credit, and only its node counts the visit, so no visit enters an
-   // edge or a node without a value.
-   for(auto [x,index]:lineage){
-    if(index<0)continue;
-    const auto& known=x->state(index);const bool exact=known.exact_winner>=0;
-    if(!exact && !(known.child && known.child->n))continue;
-    auto& e=x->work(index);++e.visits;
-    if(exact)e.sum=(e.exact_winner==x->player?1:-1)*e.visits;
-    else e.sum+=e.child->player==x->player?e.child->evaluation():-e.child->evaluation();
-    x->archive_changed();++x->n;stale(*x);
-   }
+   if(state->debtor!=this){settle_debts();state->debtor=this;}
+   ++uncounted;
   }
   if(!path.edges.empty()){++completed;if(path.edges.front().first==root.get() && path.edges.front().second<int(root_edges.size()))++root_edges[path.edges.front().second].credits;}
  }
@@ -1396,7 +1467,7 @@ struct Tree : Settings {
   if(started>=budget || (in_flight && int(requests.size())>=in_flight))return 0;
   // Descends by make on the tree's own board; Restore undoes every placement on return.
   Restore restore(board);Node* node=root.get();Path path;path.leaf=node;std::vector<int> blocked;
-  path.history.reserve(board.history.size()+16);for(auto& u:board.history)path.history.push_back(u.c);
+  path.history.reserve(board.cells.size()+16);path.history=board.cells;
   if(shared)++clock;
   // Round-barrier descents that end on another descent's pending node (a transposition, such as a turn's
   // two stones in the other order) restart from the root instead of ending the gather: the edge now leads to
@@ -1428,12 +1499,14 @@ struct Tree : Settings {
     int considered=sequence[started];
     // Finish each visit layer before its values decide the next halving round.
     if(started && considered!=sequence[started-1] && !requests.empty())return 0;
-    const int size=node->size();auto first=[&](Cell action){return considered==0 && std::find(priority.begin(),priority.end(),action)!=priority.end();};
+    const int size=node->size();auto first=[&](Cell action){return std::find(priority.begin(),priority.end(),action)!=priority.end();};
     auto score=[&](int i){return root_edges[i].gumbel+node->logit(i)+q[i]+bonus(node->action(i));};
     bool forced=false;const double* logits=considered?nullptr:opening_logits().data();
-    for(int i=0;i<size;++i){if(root_edges[i].epoch!=considered || !node->state(i).eligible)continue;
-     const Cell action=node->action(i);const bool admit=considered==0 && defence.contains(action);
-     const double x=root_edges[i].gumbel+(considered?node->logit(i):logits[i])+(considered?q[i]:0)+(first(action)?1e6:0)+bonus(action);
+    // Only actions with work of their own have been through a visit layer.
+    if(considered){for(const auto* e:node->worked)if(root_edges[size_t(e->action)].epoch==considered && e->eligible)if(const double x=score(e->action);x>best){best=x;chosen=e->action;}}
+    else for(int i=0;i<size;++i){if(root_edges[i].epoch || !node->state(i).eligible)continue;
+     const Cell action=node->action(i);const bool admit=defence.contains(action);
+     const double x=root_edges[i].gumbel+logits[i]+(first(action)?1e6:0)+bonus(action);
      if((admit && !forced) || (admit==forced && x>best)){forced=admit;best=x;chosen=i;}}
     // Marked-lost candidates can leave a round short of candidates; the best of the latest-eliminated ones step in.
     int reached=-1;
@@ -1460,15 +1533,15 @@ struct Tree : Settings {
    if(shared)reactivate(edge.child);
    node=edge.child.get();path.leaf=node;if(shared)node->used=clock;
    if(board.winner>=0 || edge.exact_winner>=0 || node->exact_winner>=0){
-    if(board.winner>=0){node->exact_winner=board.winner;node->distance=0;node->bound=false;}
-    else if(edge.exact_winner>=0 && node->exact_winner<0){node->exact_winner=edge.exact_winner;node->distance=edge.distance-1;node->bound=edge.bound;}
+    if(board.winner>=0){node->exact_winner=int16_t(board.winner);node->distance=0;node->bound=false;}
+    else if(edge.exact_winner>=0 && node->exact_winner<0){node->exact_winner=int16_t(edge.exact_winner);node->distance=edge.distance-1;node->bound=edge.bound;}
     return finish(path,node->exact_winner==node->player?1:-1);}
    // A transposed child already holds more visits than this edge: take its value without evaluating (MCGS).
    if(shared && node->expanded)current(*node);
    if(graph && node->expanded && node->n>edge.visits)return finish(path,node->evaluation(),false);
   }
   if(node->pending){if(!round_barrier || path.edges.empty())return 0;restart();continue;}
-  node->player=board.player;capture(path);
+  node->player=int16_t(board.player);capture(path);
   // A mover with one reply plays it: what follows judges the position better than the network or the threat solver could. Only
   // a root is always evaluated, one that a search has passed through by its own first request.
   left=path.edges.empty()?2:replies(path);
@@ -1488,7 +1561,7 @@ struct Tree : Settings {
   node->pending=true;
   for(auto [parent,index]:path.edges)++parent->work(index).pending;
   if(!path.edges.empty()){path.round_slot=reserve_root(path.edges.front().second);path.round_id=reserved_round;}
-  int id=next_id++;requests.emplace(id,std::move(path));
+  path.proofs=state->proofs;int id=next_id++;requests.emplace(id,std::move(path));
   if(immediate){
    // There is a legal win within this turn, or no reply survives the next one, or the root is won. Materialize the
    // complete legal policy and install its exact evidence through the ordinary fulfillment/backup path, without
@@ -1501,7 +1574,8 @@ struct Tree : Settings {
  bool proof_closed(Path& path){
   // A cold root without a materialized witness still needs its first legal policy. Descendant work and
   // already expanded roots can retire immediately; proof_root() handles retained shared root witnesses.
-  if(path.edges.empty() && !path.leaf->expanded)return false;
+  // Its way was open when the request was made, and a graph records every proof.
+  if((path.edges.empty() && !path.leaf->expanded) || (graph && path.proofs==state->proofs))return false;
   bool exact=path.leaf->exact_winner>=0;
   for(auto [node,index]:path.edges)exact|=node->exact_winner>=0 || node->state(index).exact_winner>=0;
   if(!exact)return false;
@@ -1514,14 +1588,14 @@ struct Tree : Settings {
   if(!shared || root->expanded || root->exact_winner!=root->player || board.winner>=0)return;
   auto o=outcomes.find(root->position);
   if(o==outcomes.end() || !o->second.witnessed())return;
-  expand(*root,shared_moves(board));root->remaining=board.remaining;root_prepared=false;
+  expand(*root,shared_moves(board));root->remaining=int16_t(board.remaining);root_prepared=false;
   root->value=root->q=1;
   apply(o->second,*root);settle(*root);learn(*root);revise(*root);
  }
  // Expands a leaf with its evaluation, if it has one, and brings in every proof already known of its position.
  void materialize(Path& path,const feeding::PredictionPtr& prediction){
   auto& node=*path.leaf;const bool at_root=&node==root.get();
-  expand(node,path.legal,prediction);node.remaining=path.remaining;
+  expand(node,path.legal,prediction);node.remaining=int16_t(path.remaining);
   if(at_root){
    root_edges.assign(path.legal->size(),{});opening.clear();root_prepared=true;draw_gumbels();
   }
@@ -1534,8 +1608,7 @@ struct Tree : Settings {
   if(graph){
    // A live expanded peer of the position hands over its edge proofs; the shared outcome keeps them when no peer
    // is alive (a win's witnesses, a loss's per-move resistances).
-   if(auto list=positions.find(node.position);list!=positions.end())
-    for(auto& w:std::vector(list->second))if(auto peer=w.lock())if(peer.get()!=&node && peer->expanded && copy(*peer,node))settle(node);
+   state->each_peer(node.position,[&](Node& peer){if(&peer!=&node && peer.expanded && copy(peer,node))settle(node);});
    if(auto o=outcomes.find(node.position);o!=outcomes.end())apply(o->second,node);
    inherit_half_losses(node);
    if(shared)link(path,node);
@@ -1589,18 +1662,18 @@ struct Tree : Settings {
    if(graph){
     // An existing node of this turn context takes the second stone as its witness instead of being replaced.
     auto [p,c]=keys(position);
-    if(auto existing=nodes[c].lock()){
-     existing->archive_changed();existing->parents.push_back(node);
+    if(Node* known=state->find(c)){
+     const auto existing=known->shared_from_this();existing->archive_changed();existing->parents.push_back(node);
      const Outcome o{player,player,distance-1,int(position.history.size()),true,{EdgeProof{Cell{moves[2],moves[3]},player,distance-1,true}}};
      // The outcome keeps the witness even while the node is unexpanded; its parents and peers take the proof.
      if(apply(o,*existing))revise(*existing);
      record(p,o);
-     for(auto& w:std::vector(positions[p]))if(auto peer=w.lock())if(peer!=existing)share(*existing,outcomes[p],*peer);
+     state->each_peer(p,[&](Node& peer){if(&peer!=known)share(*known,outcomes[p],peer);});
      if(const int i=node->find(witness);i>=0)node->work(i).child=existing;
      return;
     }
    }
-   auto child=std::make_shared<Node>(state->memory);child->player=player;child->remaining=1;child->exact_winner=player;child->distance=distance-1;child->bound=true;
+   auto child=make_node();child->player=child->exact_winner=int16_t(player);child->remaining=1;child->distance=distance-1;child->bound=true;
    if(state->archive)child->history=std::make_shared<HistoryLink>(node->history,witness);
    expand(*child,shared_moves(position));child->presume({-1,-1,false,false});
    if(const int i=child->find({moves[2],moves[3]});i>=0)child->verdict(i,{player,distance-1,true,true});
@@ -1609,20 +1682,15 @@ struct Tree : Settings {
   }
  }
  void cancel(){for(auto& [id,path]:requests){path.leaf->pending=false;for(auto [node,index]:path.edges)--node->work(index).pending;if(!path.edges.empty()){--root_edges[path.edges.front().second].epoch;--started;++cancelled;if(round_barrier && path.round_slot>=0 && path.round_id==round.active)--round.counts[path.round_slot];}}requests.clear();}
- void advance(Cell action){owner_access();if(!requests.empty()||!board.legal(action))throw std::runtime_error("Invalid advance");std::shared_ptr<Node> next;int winner=-1,distance=-1;bool bound=false;
+ void advance(Cell action){owner_access();if(!requests.empty()||!board.legal(action))throw std::runtime_error("Invalid advance");settle_debts();std::shared_ptr<Node> next;int winner=-1,distance=-1;bool bound=false;
   if(const int i=root->find(action);i>=0){const auto& e=root->state(i);winner=e.exact_winner;distance=e.distance;bound=e.bound;next=e.child;}
-  save_root();auto before=root->history;board.make(action);root=next?std::move(next):child_here(keys(board),std::move(before),true);reactivate(root);root->player=board.player;restore_root();
+  save_root();auto before=root->history;board.make(action);root=next?std::move(next):child_here(keys(board),std::move(before),true);reactivate(root);root->player=int16_t(board.player);restore_root();
   // A shared graph keeps the siblings and every earlier position; a new root joins its stored parents.
-  if(shared){std::vector<Cell> history;for(auto& u:board.history)history.push_back(u.c);if(state->primary==this)archive_focus();pin();adopt(root,history);root->used=++clock;++version;}
-  if(winner>=0 && winner!=root->player){root->exact_winner=winner;root->distance=distance-1;root->bound=bound;}
+  if(shared){if(state->primary==this)archive_focus();pin();adopt(root,board.cells);root->used=++clock;++version;}
+  if(winner>=0 && winner!=root->player){root->exact_winner=int16_t(winner);root->distance=distance-1;root->bound=bound;}
   // Without a store the nodes that the new root cannot reach are gone. Stones are never removed, so no position with
   // fewer stones than the board can recur.
-  if(graph && !shared){
-   std::erase_if(nodes,[](const auto& entry){return entry.second.expired();});
-   for(auto& [key,list]:positions)std::erase_if(list,[](const auto& w){return w.expired();});
-   std::erase_if(positions,[](const auto& entry){return entry.second.empty();});
-   std::erase_if(outcomes,[&](const auto& entry){return entry.second.stones<int(board.history.size());});
-  }
+  if(graph && !shared)std::erase_if(outcomes,[&](const auto& entry){return entry.second.stones<int(board.history.size());});
   // A root won without a known witness (a winning edge classified without a child, or a shared outcome that kept
   // none) needs one. A shared witness is installed when the root expands, which the first request does even for an
   // exact root (only an expanded exact root stops the search); otherwise immediate tactical choices are
@@ -1631,7 +1699,7 @@ struct Tree : Settings {
   const bool witnessed=shared!=outcomes.end() && shared->second.player==root->player && shared->second.witnessed();
   if((winner==root->player || root->exact_winner==root->player) && !root->expanded && board.winner<0 && !witnessed){
    root->exact_winner=-1;
-   if(tactics){Path path;capture(path);if(!path.own.empty()){root_prepared=false;expand(*root,path.legal);root->remaining=path.remaining;classify(path,*root);}}
+   if(tactics){Path path;capture(path);if(!path.own.empty()){root_prepared=false;expand(*root,path.legal);root->remaining=int16_t(path.remaining);classify(path,*root);}}
   }
  }
 };
@@ -1704,6 +1772,13 @@ const Path& pending(void* tree,int request){
  if(found==requests.end())throw std::runtime_error("Unknown encode request");
  return found->second;
 }
+Key context(const int64_t* history,int count){
+ std::vector<Cell> cells;cells.reserve(size_t(count));for(int i=0;i<count;++i)cells.push_back({history[2*i],history[2*i+1]});
+ return keys(cells).second;
+}
+Key context(void* tree,int request){
+ const auto& path=pending(tree,request);return static_cast<Tree*>(tree)->graph?path.leaf->context:keys(path.history).second;
+}
 Leaf leaf(void* tree,int request){const auto& path=pending(tree,request);return {crop(path),path.remaining,path.legal};}
 void waits(void* tree,int request){static_cast<Tree*>(tree)->scout(request);}
 void evaluate(void* tree,int request,const feeding::PredictionPtr& prediction){
@@ -1724,19 +1799,19 @@ HX_API int hxg_tactics(void* p,int enabled){auto& t=*static_cast<gumbel::Tree*>(
 // Switches graph search on (enabled != 0) or off before the root is expanded: transposed turn contexts share one node
 // and proven outcomes are shared by position.
 HX_API int hxg_graph(void* p,int enabled){auto& t=*static_cast<gumbel::Tree*>(p);if(t.root->expanded || !t.requests.empty() || t.state.use_count()>1)return 0;
- t.graph=enabled!=0;t.nodes.clear();t.outcomes.clear();t.positions.clear();t.state->continuations.clear();
+ t.graph=enabled!=0;t.root->unlist();t.outcomes.clear();
  if(t.graph){t.place(*t.root,gumbel::keys(t.board),t.board);t.enlist(t.root);}
  return 1;}
 // Makes the tree a shared game graph (graph search whose store keeps every node until evicted) before the root is
 // expanded; `limit` bounds the expanded nodes kept between searches (0: no bound). 0 with the error set otherwise.
 HX_API int hxg_share(void* p,int64_t limit){auto& t=*static_cast<gumbel::Tree*>(p);if(t.root->expanded || !t.requests.empty() || limit<0){gumbel::error="A shared graph needs an unexpanded root and a nonnegative limit";return 0;}
  if(!hxg_graph(p,1))return 0;
- t.unlist(t.root);t.shared=true;t.limit=size_t(limit);t.enlist(t.root);t.state->primary=&t;t.pin();return 1;}
+ t.root->unlist();t.shared=true;t.limit=size_t(limit);t.enlist(t.root);t.state->primary=&t;t.pin();return 1;}
 // Optional byte-bounded dormant evidence. Configure once before the first
 // expansion so every archived node has its own immutable history descriptor.
 HX_API int hxg_archive(void* p,int64_t bytes){try{
  auto& t=*static_cast<gumbel::Tree*>(p);t.owner_access();
- if(!t.shared || t.state->archive || !t.requests.empty() || std::any_of(t.store.begin(),t.store.end(),[](const auto& entry){return entry.second->expanded || entry.second->stones;}) || bytes<65536)
+ if(!t.shared || t.state->archive || !t.requests.empty() || std::any_of(t.store.begin(),t.store.end(),[](const auto& node){return node->expanded || node->stones;}) || bytes<65536)
   throw std::runtime_error("Archive needs an unexpanded shared graph and at least 64 KiB");
  t.state->archive=std::make_unique<gumbel::Archive>(size_t(bytes));
  t.archive_focus();return 1;
@@ -1758,7 +1833,7 @@ HX_API int hxg_archive_stats(void* p,int64_t* out){auto& t=*static_cast<gumbel::
 // Between searches, on the owner thread: the stored nodes, their legal actions, and the bytes the game's nodes keep
 // alive for them (EdgeMemory), nodes outside the store included.
 HX_API void hxg_memory(void* p,int64_t* out){auto& t=*static_cast<gumbel::Tree*>(p);int64_t edges=0;
- for(auto& [key,node]:t.store)edges+=node->size();
+ for(const auto& node:t.store)edges+=node->size();
  out[0]=int64_t(t.store.size());out[1]=edges;out[2]=t.state->memory->counted.bytes;}
 // The same bytes for every game in this process.
 HX_API int64_t hxg_edge_bytes(){return gumbel::edge_bytes.load();}
@@ -1769,7 +1844,7 @@ HX_API int hxg_root_at(void* p,const int64_t* history,int n){try{std::vector<Cel
 HX_API int64_t hxg_root_version(void* p){return static_cast<gumbel::Tree*>(p)->version;}
 // Shared graph store: out = {stored nodes, expanded stored nodes, nodes evicted so far, limit, evicted summaries kept,
 // proven outcomes kept}; 0 when unshared.
-HX_API int hxg_store(void* p,int64_t* out){auto& t=*static_cast<gumbel::Tree*>(p);if(!t.shared)return 0;int64_t expanded=0;for(auto& [key,n]:t.store)expanded+=n->expanded;
+HX_API int hxg_store(void* p,int64_t* out){auto& t=*static_cast<gumbel::Tree*>(p);if(!t.shared)return 0;int64_t expanded=0;for(const auto& n:t.store)expanded+=n->expanded;
  out[0]=int64_t(t.store.size());out[1]=expanded;out[2]=t.evicted;out[3]=int64_t(t.limit);out[4]=int64_t(t.evicted_stats.size());out[5]=int64_t(t.outcomes.size());return 1;}
 // Completed Q in value units for the root's mover, per root edge in hxg_stats order (Tree::completed_q); the edge
 // count, 0 before the root is expanded.
@@ -1831,7 +1906,7 @@ HX_API int hxg_facts(void* p,int64_t* out,int capacity){
  auto& t=*static_cast<gumbel::Tree*>(p);int used=0;
  std::unordered_set<const gumbel::Node*> visited;
  std::unordered_set<gumbel::Key,gumbel::KeyHash> emitted;
- std::vector<Cell> history;for(auto& u:t.board.history)history.push_back(u.c);
+ std::vector<Cell> history=t.board.cells;
  auto emit=[&](int winner,int distance){
   int size=3+int(2*history.size());
   if(winner<0 || distance<=0 || used+size>capacity || !emitted.insert(gumbel::keys(history).first).second)return;

@@ -86,7 +86,7 @@ def checked(ok):
 
 
 def edge_bytes():
-    """Bytes the graphs of every native game in this process hold: legal moves, their evaluations and action states."""
+    """Bytes the graphs of every native game in this process hold: nodes, their legal moves, evaluations and action states."""
     return int(native.hxg_edge_bytes())
 
 class EvaluationCache:
@@ -456,7 +456,7 @@ class GameGraph(NeuralSearch):
         return dict(zip(('nodes', 'expanded', 'evicted', 'limit', 'summaries', 'outcomes'), map(int, out)))
 
     def memory(self):
-        """{nodes, edges: the stored nodes' legal actions, bytes: what the graph holds for them} (native hxg_memory).
+        """{nodes, edges: the stored nodes' legal actions, bytes: what the graph holds for both} (native hxg_memory).
         Call between searches."""
         out = np.zeros(3, np.int64)
         native.hxg_memory(self.ptr, out.ctypes.data)
