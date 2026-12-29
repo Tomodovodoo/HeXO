@@ -1,9 +1,9 @@
 # Threat solver
 
 `src/threat_solver.cpp` proves wins and losses by continuous fours (VCF) several turns ahead. It needs about 50 µs for a
-position, so the search asks it about every new position before it asks the network. `classify` in `src/gumbel.cpp` still
-settles whatever one turn decides, and the Rust solver ([tactical-solver.md](tactical-solver.md)) still answers the deep
-queries and writes certificates. This one fills the gap between them.
+position, so the search asks it about every position it comes back to. `classify` in `src/gumbel.cpp` still settles whatever
+one turn decides, and the Rust solver ([tactical-solver.md](tactical-solver.md)) still answers the deep queries and writes
+certificates. This one fills the gap between them.
 
 ```cpp
 #include "threat_solver.hpp"
@@ -24,9 +24,10 @@ const auto report = solver.analyse(player, remaining, {64, 64, 128});
 
 The budget counts nodes, which are positions judged at sight and lists of attacks. `attack` is for the player's own
 win. `threat` is for the opponent's win if the player passes, and again after each defence that is tried. `defence` is
-the total for trying defences. A small budget gives `unknown` more often and never a wrong answer. `plies` and
-`refuted` are upper bounds. `attack()` runs the first part alone. If it returns `unknown` with fewer `nodes` than its
-budget, that player ran out of attacks.
+the total for trying defences. With two stones left and no four to stop, a `defence` below 512 is not used, because it
+hardly ever finds anything. A small budget gives `unknown` more often and never a wrong answer. `plies` and `refuted` are
+upper bounds. `attack()` runs the first part alone. If it returns `unknown` with fewer `nodes` than its budget, that player
+ran out of attacks.
 
 ## How it works
 
@@ -94,20 +95,31 @@ proof in microseconds and lets them guide the defence.
 ## In the search
 
 `NeuralSearch(..., tactics=True, threat_nodes=n)` gives each game a solver (`Tree::study` in `src/gumbel.cpp`), which all
-searches of the game share. A new position in which nobody can win within the turn goes to it first. It gets n nodes for
-the opponent's win, n for trying defences and 4n for the mover's own win. A stone never helps the other side, so when the
-position before had a win for neither, only the side that just placed a stone is asked again.
+searches of the game share. The first visit to a position asks only the network. When the search comes back, and before it
+chooses a move there, the position goes to the solver, unless somebody can win it within the turn. A third of the positions
+are never visited again. The solver gets n nodes for the opponent's win, n for trying defences and 4n for the mover's own
+win. A stone never helps the other side, so when the position before had a win for neither, only the side that just placed a
+stone is asked again.
 
-- **A win or a loss** ends the simulation with its exact value, and the network never sees the position. A search graph
-  also records what the winning turn says about the positions after either of its stones.
-- **A threat** leaves the evaluation to the network, but the search below plays only cells of `keep`. With one stone left
-  every other move is marked lost, with its distance. With two left a turn needs one of those cells, its other stone may
-  go anywhere, and the two stones may be placed in either order. So the stone that answers the threat goes first, and the
-  other first stones are *spare*: search passes them over, because each turn they start either loses or is also started
-  by a cell of `keep`. Once every cell of `keep` is lost, the spare moves are too, and so is the position.
-- **The root** gets a leaf's budget for every fourth simulation, up to 64 times as much. A root that an earlier search
-  expanded gets it once. A won root needs neither the network nor simulations. A lost one asks the network which move to
-  play.
+A search with a thread to itself, as in a timed turn or on the play page, leaves this work to other threads
+(`src/gumbel_scouts.hpp`). They study a new position while the network evaluates it, so such a search has both answers at the
+first visit. A process keeps up to four of these threads, a quarter of its processors. A question starts with an empty
+table, so its answer does not depend on who gives it, and the search thread answers the questions that nobody has taken in
+time. At 256 simulations this takes 37% of the search thread's time off each evaluation.
+
+- **A win or a loss** ends the simulation with its exact value. A search graph also records what the winning turn says about
+  the positions after either of its stones.
+- **A threat** leaves the search only the cells of `keep`. With one stone left every other move is marked lost, with its
+  distance. With two left a turn needs one of those cells, its other stone may go anywhere, and the two stones may be
+  placed in either order. So the stone that answers the threat goes first, and the other first stones are *spare*: search
+  passes them over, because each turn they start either loses or is also started by a cell of `keep`. Once every cell of
+  `keep` is lost, the spare moves are too, and so is the position.
+- **The root** gets this budget for every fourth simulation, up to 64 times, and before the network sees it. A won root needs
+  neither the network nor simulations. A lost one asks the network which move to play.
+
+A game's solver keeps a table of 512 positions, 32 KB with its lists of attacks. In self-play many games take turns on a
+thread, and larger tables push each other out of the processor's cache: 4,096 positions found no more wins and cost 12% more
+time. A root gets a table of its own.
 
 The solver proves only wins by fours. A quiet attack is one the network has to propose, and the solver then shows at the
 next position that it is a threat, which moves answer it, or that nothing does. Together they search for wins by
@@ -131,7 +143,8 @@ All matches use paired openings and play the games out. The intervals are 95 per
 With the six-block [strip network](strip-networks.md) the solver gains 115 ± 28 Elo at equal time (276 pairs). An RTX
 3070 Ti and eight search threads played 2.4 times as many self-play placements a second without the solver, so the side
 with it got 256 simulations and the other 616. The solver's side needed 0.41 times the evaluations. At equal simulations
-128 nodes instead of 64 were worth +22 ± 27 Elo (226 pairs) and 32 instead of 64 +3 ± 32 (130 pairs).
+128 nodes instead of 64 were worth +22 ± 27 Elo (226 pairs) and 32 instead of 64 +3 ± 32 (130 pairs). In all these matches
+the solver saw every position at the first visit, which takes more time than asking at the second.
 
 A small network that runs on the CPU and is weak at tactics gains more. These matches are at equal simulations, and a leaf
 got 64 nodes for each side's win and 128 for defences.
@@ -142,7 +155,8 @@ got 64 nodes for each side's win and 128 for defences.
 | 256 | +342 ± 49 | 200 | -23% |
 | 2,048, as on the play page | +413 ± 82 | 100 | -30% |
 
-The parts of the budget are not worth the same. At 256 simulations with the small network:
+The parts of the budget are not worth the same. At 256 simulations with the small network, all but the last two rows with
+the solver at every first visit:
 
 | Change | Elo | Search time |
 | --- | ---: | ---: |
@@ -153,8 +167,10 @@ The parts of the budget are not worth the same. At 256 simulations with the smal
 | 32 instead of 64 for both of these | -22 ± 22 | -14% |
 | Asking both sides again after a position without a win | +1 ± 17 | +8% |
 | Searching the spare first stones too | -80 ± 23 | |
+| Asking at the first visit to a position, not the second | -5 ± 16 | +26% |
+| Trying defences with two stones left against any threat | +8 ± 16 | +8% |
 
-With the solver the search threads spend about 2.6 times as long on each evaluation as without it.
+With the solver the search threads of self-play spend about twice as long on each evaluation as without it.
 
 ## Tests and benchmarks
 
@@ -168,10 +184,10 @@ build/threat_bench --solve build/threats/puzzles.txt 3000000
 ```
 
 The arguments of the tests are a seed and a number of rounds. `threat_solver` checks the parts against slow rules
-written separately in `tests/threat_reference.hpp`: window counts, covers, forks and lists of attacks against every pair
-of cells. It then plays out every reported win against all answers, and proves a loss for sampled turns outside `keep`.
-`threat_search` does the same for every proof, mask and spare move in finished search trees. `threat_corpus.py` writes
-the benchmark positions from the fixtures in this repository.
+written separately in `tests/threat_reference.hpp`: window counts, whole turns placed at once, covers, forks and lists
+of attacks against every pair of cells. It then plays out every reported win against all answers, and proves a loss for
+sampled turns outside `keep`. `threat_search` does the same for every proof, mask and spare move in finished search
+trees. `threat_corpus.py` writes the benchmark positions from the fixtures in this repository.
 
 ## Measurements
 
@@ -188,6 +204,9 @@ four plausible stones added, from the half of the games that was not used for fi
 | 907 leaves | 2 | 30 µs | 10.9% | 0.6% | 22.1% | 29.8 |
 | 1,866 game positions | 1 | 23 µs | 0.9% | 1.0% | 17.7% | 9.5 |
 | 1,892 game positions | 2 | 31 µs | 2.3% | 0.6% | 30.1% | 32.5 |
+
+The rows with two stones left still include tries of defences, which `analyse` skips at this budget. Without them the second
+row keeps 30.0 cells and takes a fifth less time.
 
 The averages hide two cases. Facing a four, 1 or 2 cells are left of about 730 legal moves. Against a deeper threat it
 is about 17 with one stone left and 60 with two.
@@ -219,8 +238,8 @@ Running out of attacks early is a reliable sign. Both halves of the leaves and t
 stones left and no four on the board. Ask for a win by either side in each. Of these 6,066 questions, 809 are won within
 64 nodes and 3,407 run out of attacks within 64. None of the 3,407 is won with 32,768 nodes.
 
-A solver takes up to 0.5 MB per game: 128 KB for its table, up to 256 KB for the lists of attacks and 128 KB for the
-clauses.
+A solver of 4,096 positions takes up to 0.5 MB: 128 KB for its table, up to 256 KB for the lists of attacks and 128 KB for
+the clauses.
 
 ## Limits
 

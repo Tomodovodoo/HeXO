@@ -1,14 +1,14 @@
 {
  "sources": {
-  "src/gumbel.cpp": "80851e909d61cf1d2c0c39b949e145cd0309636157a7ed6f119862db95492019",
-  "src/threat_solver.cpp": "8e208039a92c91f190cb03b2d211f7ae9880fbe26d3efc9582fe7160b88aefc6",
-  "src/threat_solver.hpp": "187f1f41c1dd27810a0c197e3cdb6279d671b10d24cca4f5a5e946b3c2b1cd10",
+  "src/gumbel.cpp": "3ad0dc8e2b65dc722b21059701fcc9893fb0986f560af16206484b6ca3e71fc5",
+  "src/threat_solver.cpp": "ac31a41502950dc39322eb388314cf6cc60d34d60d2a75560e01b86227171e85",
+  "src/threat_solver.hpp": "875a6c85e04f670e7e1651919adeac57a241738d86898392c0e4e908501f45e0",
   "src/gumbel_owner.cpp": "16259b587b4554ddb6b90bd21110bd36591960b1178d9ae6c01c6c4f0b97d702",
   "src/gumbel_proof.cpp": "07070f2d2ad8a5ce853605fae294870946eb6701a6288a65af2436179ff0e1c9",
   "src/gumbel_feed.cpp": "60a0c4b615949083b680b5916b52c8a7d2876102f74be168b58fa81c8a6b9c20",
-  "src/gumbel_batch.cpp": "b73986500ebe9aaee3ad15e6a6b47e39331aafae7aa2aeedca60975416cef089",
+  "src/gumbel_batch.cpp": "cc3dc1f85f0e712dd0d6e2bc69f56609414f478a28b89086e0a24cd83cbb485a",
   "src/gumbel_simd.cpp": "856e157c3973947f6945bc803255c7cf8248de2bc6712ef1f6d33123e2df4594",
-  "src/gumbel_feed.hpp": "4f6cb7d2287b7ccb02271bb1003238505393511ed0fdc2ddec8305c332848318",
+  "src/gumbel_feed.hpp": "3ddb3d2444c1c5dfe2035550653ebe038d5b4d5ce35005785e1c8d21bf68ff21",
   "src/gumbel_parallel.hpp": "123bee0c1cecbd53fc4bed49e3f9d574f40530dcd34579afc34578378e975e4a",
   "src/gumbel_broker.hpp": "78bea4ec295158a1baa72ee2ad4bc866eaa36877d95f5ac8e33dba3e3e4f858c",
   "src/fastmath.hpp": "6631db0d286b668ca16999bbcacd22ca0ca32337727bd21dbbe39812a7cf4d17",
@@ -96,7 +96,7 @@
  },
  "artefacts": {
   "gumbel.mjs": "9ef5019229bf71cece580199e9a1da22d73ccbb3f3c1cf1e4cf7a670a9fa73fe",
-  "gumbel.wasm": "791b9d2502612ebbb7b44a7f847fe4ec47c47a603eed293f2aabf70dab39be50",
+  "gumbel.wasm": "cc30ceada67be182d0dbbc0e212161c0610d93a70b00a3954eea601e6b155f37",
   "tactical.wasm": "8701ab6f52ce7b9ca8c07e29ea030facbf532849b163a0e747a09aa4aff336b2",
   "native/native.mjs": "4459d105e370c980e92e60d7f6588534d2187ecedd61e7ff5c63d5ef633195f7",
   "native/native.wasm": "9f8057d62c61a823a709c8aecb4aa2b8de8d335de5ed2c86f99a683816062219",

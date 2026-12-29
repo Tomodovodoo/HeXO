@@ -177,6 +177,7 @@ struct Feed {
     }else {++hits;++cached_hits;}
    }
    if(cached){Timer clock(profile?&cached_work:nullptr);fulfill({tree,request},key,cached);progress=true;}
+   else gumbel::waits(tree,request);
   }
   {std::lock_guard lock(mutex);select_ns+=selection;identity_ns+=identity;cached_ns+=cached_work;}
   out[0]=added;out[1]=cached_hits;out[2]=joined;out[3]=progress;

@@ -2,7 +2,7 @@
 
 `tools/tactical` is a Rust solver for forced wins: iterative deepening threat-space search (IDTT) followed by PDS-PN. It started as the solver crates of [SootyOwl/hexo-strix](https://github.com/SootyOwl/hexo-strix) at `5a771e5` (MIT), vendored under `tools/tactical/vendor/hexo-strix` and changed; that directory's history lists the changes.
 
-The search tree has a faster solver of its own, which studies every new position and writes no certificates ([threat-solver.md](threat-solver.md)). This one gets the few deep queries.
+The search tree has a faster solver of its own, which studies the root and every position the search returns to, and writes no certificates ([threat-solver.md](threat-solver.md)). This one gets the few deep queries.
 
 ```sh
 python tools/build_tactical.py

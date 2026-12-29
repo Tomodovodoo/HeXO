@@ -65,6 +65,8 @@ using Moves=std::vector<Move>;
 // A pending leaf for a batch row, with its legal moves in sorted order. No crop: the position is too wide to encode.
 struct Leaf {std::optional<packing::Crop> crop;int remaining=0;std::shared_ptr<const Moves> moves;};
 Leaf leaf(void* tree,int request);
+// Tells a search that a pending request waits for the network, so that other threads can study its position (Scouts).
+void waits(void* tree,int request);
 // Completes a pending request with the evaluation of its position.
 void evaluate(void* tree,int request,const feeding::PredictionPtr& prediction);
 // Draws a pending leaf into its zeroed crop, a byte per cell: own stone 1, opponent's 2, legal 4, placed this turn 8,

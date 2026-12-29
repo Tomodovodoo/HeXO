@@ -341,7 +341,10 @@ struct Pool {
    if(!sources[i])throw std::runtime_error("Missing pool source");
    games.push_back(std::make_unique<Owner>(*static_cast<Tree*>(sources[i]),capacity,quantum,views,depth,work,0,seed+i,feed,samples));
   }
+  lend(*games[0]);
  }
+ // A single game has a thread to itself, and the other processors would do nothing for it.
+ void lend(Owner& game)const {if(games.size()==1)game.game->scouts=gumbel::Scouts::common();}
  ~Pool(){stop();
 #ifdef HEXO_RECLAIM_PROFILE
   using Clock=std::chrono::steady_clock;
@@ -424,7 +427,7 @@ struct Pool {
   // subscribers. Device snapshots own copied encodings, not the old store.
   source.root_noise=noise;source.root_concentration=concentration;source.root_temperature=temperature;
   auto replacement=std::make_unique<Owner>(source,0,quantum,views,depth,(work || ms)?work:uint64_t(quantum),ms,seed,feed,samples);
-  replacement->proof_enabled=proof_enabled;
+  replacement->proof_enabled=proof_enabled;lend(*replacement);
   auto retired=std::move(games[index]);games[index]=std::move(replacement);
   if(!work && !ms)games[index]->stop();
   if(proof_bind)proof_bind(proof_owner,index);

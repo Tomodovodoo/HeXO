@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <utility>
 
 namespace hexo::threat {
@@ -90,20 +91,11 @@ void Board::put(Id c, int p) {
   axes([&]<int axis>() {
     const Spot s = spot<axis>(c);
     Line& line = lines[axis][s.line];
-    line.stones[p] |= Word{1} << s.at;
-    Word carry = holding(s.at);
-    for (Word& plane : line.count[p]) {
-      const Word next = plane & carry;
-      plane ^= carry, carry = next;
-    }
+    line.side[p].put(s.at);
     const Word bit = Word{1} << s.line;
     const auto mark = [bit](Word& set, Word windows) { set = windows ? set | bit : set & ~bit; };
-    for (int side = 0; side < 2; ++side) {
-      const Word open = line.open(side), *n = line.count[side];
-      mark(at.four[side][axis], n[2] & open);
-      mark(at.three[side][axis], n[1] & n[0] & ~n[2] & open);
-      mark(at.two[side][axis], n[1] & ~n[0] & ~n[2] & open);
-    }
+    for (int q = 0; q < 2; ++q)
+      mark(at.four[q][axis], line.four(q)), mark(at.three[q][axis], line.three(q)), mark(at.two[q][axis], line.two(q));
     return false;
   });
   at.hash ^= mix(Word(c) << 1 | Word(p));
@@ -112,15 +104,51 @@ void Board::put(Id c, int p) {
 void Board::lift(Id c, int p) {
   axes([&]<int axis>() {
     const Spot s = spot<axis>(c);
-    Line& line = lines[axis][s.line];
-    line.stones[p] &= ~(Word{1} << s.at);
-    Word carry = holding(s.at);
-    for (Word& plane : line.count[p]) {
-      const Word next = ~plane & carry;
-      plane ^= carry, carry = next;
-    }
+    lines[axis][s.line].side[p].lift(s.at);
     return false;
   });
+}
+
+void Board::put(const Id (&attack)[2], const Id (&answer)[2], int p, Turn& turn) {
+  Word touched[3]{};
+  const auto add = [&](Id c, int q) {
+    axes([&]<int axis>() {
+      const Spot s = spot<axis>(c);
+      Line::Side& side = lines[axis][s.line].side[q];
+      auto& kept = turn.kept[turn.size++];
+      static_assert(sizeof side == sizeof kept.was);
+      kept.side = &side;
+      std::memcpy(kept.was, &side, sizeof side);
+      side.put(s.at);
+      touched[axis] |= Word{1} << s.line;
+      return false;
+    });
+    at.hash ^= mix(Word(c) << 1 | Word(q));
+  };
+  for (const Id c : attack)
+    if (c != none) add(c, p);
+  for (const Id c : answer) add(c, !p);
+  axes([&]<int axis>() {
+    Word four = 0, three = 0, two = 0, theirs = 0;
+    for (Word left = touched[axis]; left; left &= left - 1) {
+      const unsigned i = std::countr_zero(left);
+      const Line& line = lines[axis][i];
+      const Word open = line.side[!p].none();
+      four |= Word((line.side[p].four() & open) != 0) << i;
+      three |= Word((line.side[p].three() & open) != 0) << i;
+      two |= Word((line.side[p].two() & open) != 0) << i;
+      theirs |= Word(line.four(!p) != 0) << i;
+    }
+    const auto renew = [&](Word& set, Word lines) { set = (set & ~touched[axis]) | lines; };
+    renew(at.four[p][axis], four), renew(at.three[p][axis], three), renew(at.two[p][axis], two);
+    renew(at.four[!p][axis], theirs);
+    return false;
+  });
+}
+
+void Board::take(const Turn& turn) {
+  for (int i = turn.size; i-- > 0;) std::memcpy(turn.kept[i].side, turn.kept[i].was, sizeof turn.kept[i].was);
+  at = turn.before;
 }
 
 Cover cover(std::span<const Four> fours) {
@@ -172,6 +200,11 @@ void Solver::clear() {
   outside_ = 0;
 }
 
+void Solver::clear_table() {
+  std::fill(table_.begin(), table_.end(), Entry{});
+  pool_.clear();
+}
+
 // Centres the 59 usable rows and columns on the stones.
 void Solver::frame() {
   const Word band = (Word{1} << (reach + 1)) - 1;
@@ -217,7 +250,7 @@ void Solver::list(int p, Fours& out) const {
     for (Word lines = board_.at.four[p][axis]; lines; lines &= lines - 1) {
       const unsigned i = std::countr_zero(lines);
       const Line& line = board_.lines[axis][i];
-      gaps<axis>(i, line.stones[p], line.four(p), out);
+      gaps<axis>(i, line.side[p].stones, line.four(p), out);
     }
     return false;
   });
@@ -230,7 +263,7 @@ void Solver::after(int p, Id a, Id b, Fours& out) const {
     for (Word lines = board_.at.four[p][axis] | Word{1} << sa.line | Word{1} << sb.line; lines; lines &= lines - 1) {
       const unsigned i = std::countr_zero(lines);
       const Line& line = board_.lines[axis][i];
-      Word own = line.stones[p], one = 0, both = 0;
+      Word own = line.side[p].stones, one = 0, both = 0;
       if (i == sa.line) own |= Word{1} << sa.at, one = holding(sa.at);
       if (i == sb.line && b != none) {
         own |= Word{1} << sb.at;
@@ -263,10 +296,10 @@ void Solver::scan(int p, bool gains) {
       const unsigned i = std::countr_zero(lines);
       const Line& line = board_.lines[axis][i];
       const Word three = line.three(p);
-      for (Word cells = covered(three) & ~line.stones[p]; cells; cells &= cells - 1) {
+      for (Word cells = covered(three) & ~line.side[p].stones; cells; cells &= cells - 1) {
         const unsigned at = std::countr_zero(cells);
         const Id c = cell<axis>(i, at);
-        const unsigned block = shared(near(three, at) & six, near(line.stones[p], at));
+        const unsigned block = shared(near(three, at) & six, near(line.side[p].stones, at));
         std::uint8_t& slot = slot_[c];
         if (slot == absent) {
           if (makers_ == most) continue;
@@ -343,7 +376,7 @@ bool Solver::unforced(int p, Visit&& visit) {
       const Line& line = board_.lines[axis][s.line];
       const unsigned two = near(line.two(p), s.at) & six;
       if (!two) return false;
-      const unsigned three = near(line.three(p), s.at) & six, own = near(line.stones[p], s.at);
+      const unsigned three = near(line.three(p), s.at) & six, own = near(line.side[p].stones, s.at);
       for (unsigned left = spread(two) & ~own & ~centre; left; left &= left - 1) {
         const unsigned k = std::countr_zero(left);
         const Id b = cell<axis>(s.line, s.at + k - 5);
@@ -381,7 +414,7 @@ bool Solver::unforced(int p, Visit&& visit) {
         if (line && axes([&]<int axis>() {
               const Spot s = spot<axis>(a.cell);
               return a.need[axis] && b.need[axis] && s.line == spot<axis>(b.cell).line &&
-                     std::popcount(board_.lines[axis][s.line].stones[p]) >= 6;
+                     std::popcount(board_.lines[axis][s.line].side[p].stones) >= 6;
             }) && test(a.cell, b.cell))
           return true;
         continue;
@@ -408,7 +441,7 @@ bool Solver::unforced(int p, Visit&& visit) {
         for (Word lines = board_.at.two[p][axis]; lines; lines &= lines - 1) {
           const unsigned i = std::countr_zero(lines);
           const Line& line = board_.lines[axis][i];
-          const Word two = line.two(p), stones = line.stones[p];
+          const Word two = line.two(p), stones = line.side[p].stones;
           if (!(two & (std::rotr(two, 2) | std::rotr(two, 3) | std::rotr(two, 4)))) continue;
           for (Word left = covered(two) & ~stones; left; left &= left - 1) {
             const unsigned at = std::countr_zero(left);
@@ -445,7 +478,7 @@ void Solver::develop(int p, Idle& out) const {
       for (Word lines = own == 2 ? board_.at.two[p][axis] : ~Word{0}; lines; lines &= lines - 1) {
         const unsigned i = std::countr_zero(lines);
         const Line& line = board_.lines[axis][i];
-        for (Word left = covered(own == 2 ? line.two(p) : line.one(p)) & ~line.stones[p]; left; left &= left - 1) {
+        for (Word left = covered(own == 2 ? line.two(p) : line.one(p)) & ~line.side[p].stones; left; left &= left - 1) {
           const Id c = cell<axis>(i, std::countr_zero(left));
           if (slot_[c] != absent || seen.has(c)) continue;
           seen.add(c);
@@ -517,7 +550,7 @@ bool Solver::forced(int p, int stones, const Cover& threat, Visit&& visit) {
     if (axes([&]<int axis>() {
           const Spot s = spot<axis>(a);
           const Line& line = board_.lines[axis][s.line];
-          for (unsigned left = spread(near(line.two(p), s.at) & six) & ~near(line.stones[p], s.at) & view; left; left &= left - 1) {
+          for (unsigned left = spread(near(line.two(p), s.at) & six) & ~near(line.side[p].stones, s.at) & view; left; left &= left - 1) {
             const Id b = cell<axis>(s.line, s.at + std::countr_zero(left) - 5);
             if (tried.has(b)) continue;
             tried.add(b);
@@ -684,15 +717,10 @@ Solver::Numbers Solver::visit(int p, int stones, Numbers limit, int depth) {
       const std::uint32_t dnmax = limit.dn >= infinite ? infinite : limit.dn - now.dn + a.now.dn;
       inner = {std::min(infinite, pn - (a.now.pn - a.each[i].pn)), std::min(dnmax, next + next / 4 + 1)};
     }
-    const Board::Summary before = board_.at;
-    for (const Id s : a.stone)
-      if (s != none) board_.put(s, p);
-    for (const Id s : a.reply[i]) board_.put(s, !p);
+    Board::Turn turn(board_.at);
+    board_.put(a.stone, a.reply[i], p, turn);
     a.each[i] = inner.pn ? visit(p, 2, inner, depth + 1) : (++a.seen, glance(p));
-    for (const Id s : a.reply[i]) board_.lift(s, !p);
-    for (const Id s : a.stone)
-      if (s != none) board_.lift(s, p);
-    board_.at = before;
+    board_.take(turn);
     a.now = {0, infinite};
     for (int k = 0; k < a.replies; ++k) {
       a.now.pn = std::min(infinite, a.now.pn + a.each[k].pn);
@@ -796,7 +824,7 @@ bool Solver::replay(int p, int stones, Proof& proof, int depth) {
         const unsigned i = std::countr_zero(lines);
         const Line& line = board_.lines[axis][i];
         const Word three = line.three(!p), a = tried(0, i), b = tried(1, i);
-        for (Word left = covered(three & ~(a | b)) & ~line.stones[!p]; left; left &= left - 1)
+        for (Word left = covered(three & ~(a | b)) & ~line.side[!p].stones; left; left &= left - 1)
           proof.zone.cells.add(cell<axis>(i, std::countr_zero(left)));
         proof.zone.pairs[axis][i] |= three & (a ^ b);
       }
@@ -936,7 +964,10 @@ Report Solver::analyse(int player, int remaining, const Budget& budget) {
   for (const Id s : proof.stone)
     if (s != none) core.add(s);
 
-  const std::uint32_t stop = spent_ + budget.defence;
+  // A turn of two stones against a win deeper than a four: a small budget hardly ever shows a loss or narrows the cells.
+  constexpr std::uint32_t hopeful = 512;
+  const bool pays = remaining == 1 || board_.fours(other) || budget.defence >= hopeful;
+  const std::uint32_t stop = spent_ + (pays ? budget.defence : 0);
   Cells dead;  // taken, or every turn with it loses
   for (const Placed& p : placed_) dead.add(torus(p.cell));
   // Whether the opponent wins once the mover has added these stones; if so that is a clause too.
@@ -1010,7 +1041,7 @@ Report Solver::analyse(int player, int remaining, const Budget& budget) {
     }
   } else {
     // One defence that holds ends the hope of a loss, so the likeliest comes first.
-    bool held = false;
+    bool held = spent_ >= stop;
     for (Id u; !held && (u = pick(entries(clauses_[0]), 1)) != none;) {
       Cells v;
       const Id w = partners(u, v) ? pick(v, 1) : none;
