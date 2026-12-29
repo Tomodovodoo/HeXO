@@ -461,6 +461,40 @@ class Data(unittest.TestCase):
             for name, (total, _) in stats.items():
                 self.assertAlmostEqual(float(total), want[name], delta=1e-3*max(1, abs(want[name])), msg=name)
 
+    @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
+    def test_kernel_computes_the_objective_and_its_gradients(self):
+        rng, rows = np.random.default_rng(6), self.store.rows()[::9]
+        weights, settings = rng.random((len(rows), 3)).astype(np.float32), strip_learn.Settings('')
+
+        def judge(boards):    # made-up lessons of a teacher
+            first, target = np.concatenate(([0], np.cumsum(boards.heights)*boards.width)), boards.targets
+            cell, prob = np.zeros((len(target), 64), np.int64), np.zeros((len(target), 65), np.float32)
+            for j in range(len(target)):
+                legal = first[j]+np.flatnonzero(boards.codes[first[j]:first[j+1]] & 4)
+                n = min(len(legal), int(rng.integers(1, 65)))
+                cell[j, :n], prob[j, :n] = rng.choice(legal, n, replace=False), rng.dirichlet(np.full(n, .2))
+                prob[j, 64] = .1*(target['far_cells'][j] > 0)
+            prob /= prob.sum(1, keepdims=True)
+            boards.lesson = cell, prob[:, :64], prob[:, 64], rng.random(len(target)).astype(np.float32)
+        torch.manual_seed(1)
+        for taught in (False, True):
+            for boards in self.store.render(rows, np.zeros(len(rows), int), margin=2, min_cells=0):
+                if taught:
+                    judge(boards)
+                results, made = [], None
+                for device in ('cpu', 'cuda'):
+                    b = strip_learn.Batch(boards, weights, device)
+                    made = made or random_heads(b)
+                    out = {k: v.detach().to(device).requires_grad_() for k, v in made.items()}
+                    loss, stats = strip_learn.objective(out, b, settings)
+                    (loss/7).backward()
+                    results.append((loss.detach().cpu(), {k: torch.stack(tuple(v)).cpu() for k, v in stats.items()}, {k: v.grad.cpu() for k, v in out.items()}))
+                (loss, stats, grads), (got, sums, slopes) = results
+                self.assertEqual(stats.keys(), sums.keys())
+                torch.testing.assert_close(got, loss, rtol=1e-5, atol=1e-4)
+                for want, have in [(stats[k], sums[k]) for k in stats]+[(grads[k], slopes[k]) for k in grads]:
+                    torch.testing.assert_close(have, want, rtol=1e-4, atol=1e-5*max(1., float(want.abs().max())))
+
 
 class Live(unittest.TestCase):
     def test_a_run_trains_on_its_new_games_and_exports_what_actors_play(self):

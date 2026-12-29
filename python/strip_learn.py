@@ -19,8 +19,10 @@ searches are at hand.
 """
 import argparse
 import contextlib
+import ctypes as C
 from dataclasses import asdict, dataclass, field
 import fnmatch
+import functools
 import json
 import math
 from pathlib import Path
@@ -34,9 +36,10 @@ from torch.nn import functional as F
 
 import hexnet2
 from hexnet2 import POLICIES, VALUES
+import hexstrip
 from hexstrip import CROP, LEGAL, OPPONENT, OWN, Layout, Strip
 import replay
-from strip_lessons import Lessons
+from strip_lessons import KEPT, Lessons
 
 LINE = 128    # replay's code bit of the six that ended the game
 
@@ -167,19 +170,22 @@ def symmetries(store, rows, rng):
     return store.tighten(rows, rng.integers(0, 12, len(rows)))
 
 
-def render(store, rows, symmetry, weights, margin, max_cells, min_cells=12000, lessons=None):
+def render(store, rows, symmetry, weights, margin, max_cells, min_cells=12000, lessons=None, pin=False):
+    """The Item of `rows`; `pin` takes page-locked memory for what goes to the GPU."""
     boards = store.render(rows, symmetry, margin=margin, max_cells=max_cells, min_cells=min_cells)
-    if lessons is not None:
-        for b in boards:
+    for b in boards:
+        if lessons is not None:
             lessons.attach(b, rows)
+        b.parcel = parcel(b, weights, pin)
     return Item(boards, weights)
 
 
 class Feed:
-    """The Items of steps first, first+1, ... from a background thread."""
+    """The Items of steps first, first+1, ... from a background thread, in page-locked memory with `pin`."""
 
-    def __init__(self, store, s, margin, first=0, depth=4, lessons=None):
-        self.store, self.s, self.margin, self.lessons, parts = store, s, margin, lessons, [Part(**p) for p in s.parts]
+    def __init__(self, store, s, margin, first=0, depth=4, lessons=None, pin=False):
+        self.store, self.s, self.margin, self.lessons, self.pin = store, s, margin, lessons, pin
+        parts = [Part(**p) for p in s.parts]
         self.epochs = [Epochs(store, p, s.held_out, (s.seed, i), lessons, s.surprise) for i, p in enumerate(parts)]
         share = np.cumsum([0]+[p.share for p in parts])/sum(p.share for p in parts)
         self.counts = np.diff(np.round(share*s.batch).astype(int))
@@ -193,7 +199,7 @@ class Feed:
         symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)))
         weights = self.weights.copy()
         weights[:, 0] *= self.store.trust[rows]
-        return render(self.store, rows, symmetry, weights, self.margin, self.s.max_cells, self.s.min_cells, self.lessons)
+        return render(self.store, rows, symmetry, weights, self.margin, self.s.max_cells, self.s.min_cells, self.lessons, self.pin)
 
     def _run(self, step):
         try:
@@ -219,14 +225,22 @@ class Feed:
         self.thread.join()
 
 
-def mover(device):
-    """numpy array -> tensor on `device`."""
-    cuda = torch.device(device).type == 'cuda'
-
-    def move(array):
-        tensor = torch.from_numpy(np.ascontiguousarray(array))
-        return tensor.pin_memory().to(device, non_blocking=True) if cuda else tensor
-    return move
+def parcel(boards, weights, pin=False):
+    """What a Batch needs of replay.Boards besides their layout, as one tensor of bytes, which goes to the GPU in one copy, and
+    {name: (its first byte, dtype, shape)}. `entries` holds the first policy entry of every sample and head."""
+    heads, samples = len(replay.HEADS), len(boards.targets)
+    entries = np.concatenate(([0], np.bincount(boards.entry_head, minlength=heads*samples).cumsum()))
+    arrays = dict(codes=boards.codes, when=boards.when, targets=boards.targets.view(np.float32).reshape(samples, -1),
+                  weights=weights[boards.index, :3], count=boards.targets['cells'].astype(np.float32), entries=entries.astype(np.int32),
+                  entry_cell=boards.entry_cell.astype(np.int32), entry_prob=boards.entry_prob)
+    if hasattr(boards, 'lesson'):
+        cell, *rest = boards.lesson
+        arrays |= dict(zip(('lesson_cell', 'lesson_prob', 'lesson_far', 'lesson_value'), (cell.astype(np.int32), *rest)))
+    starts = np.cumsum([0]+[-(-a.nbytes//16)*16 for a in arrays.values()]).tolist()
+    data = torch.empty(starts[-1], dtype=torch.uint8, pin_memory=pin)
+    for start, array in zip(starts, arrays.values()):
+        data.numpy()[start:start+array.nbytes] = np.ascontiguousarray(array).reshape(-1).view(np.uint8)
+    return data, {name: (start, torch.from_numpy(a[:0].copy()).dtype, a.shape) for start, (name, a) in zip(starts, arrays.items())}
 
 
 class Batch:
@@ -234,20 +248,29 @@ class Batch:
     teacher's probabilities on the cells [N], on all legal cells outside [samples] and its value [samples]."""
 
     def __init__(self, boards, weights, device):
-        move, t = mover(device), boards.targets
-        self.samples = len(t)
-        codes = move(boards.codes)
-        self.strip = Strip(Layout(boards.heights, boards.width, device), codes, move(t['cells'].astype(np.float32)))
-        self.when = move(boards.when)
-        self.entry_cell, self.entry_prob, self.entry_head = move(boards.entry_cell), move(boards.entry_prob), move(boards.entry_head)
-        self.far, self.weight, self.known = move(t['far']), move(t['weight']), move(t['known'])
-        self.value, self.value_weight = move(t['value']), move(t['value_weight'])
-        self.far_cells, self.remaining = move(t['far_cells']), move(t['remaining'])
-        self.policy_scale, self.value_scale, self.taught = (move(weights[boards.index, k]) for k in range(3))
-        self.lesson = None
-        if hasattr(boards, 'lesson'):
-            cell, prob, rest, value = map(move, boards.lesson)
-            self.lesson = torch.zeros(len(codes), device=device).index_add(0, cell.flatten(), prob.flatten()), rest, value
+        data, table = getattr(boards, 'parcel', None) or parcel(boards, weights)
+        data = data.to(device, non_blocking=True)
+        t = {name: data[start:start+math.prod(shape)*dtype.itemsize].view(dtype).view(shape) for name, (start, dtype, shape) in table.items()}
+        self.samples, self.targets, self.weights = len(t['targets']), t['targets'], t['weights']
+        self.strip = Strip(Layout(boards.heights, boards.width, device), t['codes'], t['count'])
+        self.when, self.entries, self.entry_cell, self.entry_prob = (t[k] for k in ('when', 'entries', 'entry_cell', 'entry_prob'))
+        # replay.TARGET
+        self.far, self.weight, self.value, self.value_weight, self.known = self.targets[:, :17].split((3, 3, 4, 4, 3), 1)
+        self.far_cells, self.remaining = self.targets.view(torch.int32)[:, 17:19].unbind(1)
+        self.policy_scale, self.value_scale, self.taught = self.weights.unbind(1)
+        self.moves = tuple(t[f'lesson_{k}'] for k in ('cell', 'prob', 'far', 'value')) if 'lesson_cell' in t else None
+
+    @functools.cached_property
+    def entry_head(self):
+        """sample*3 + index into HEADS of every policy entry."""
+        return torch.arange(len(self.entries)-1, device=self.entries.device).repeat_interleave(self.entries.diff())
+
+    @functools.cached_property
+    def lesson(self):
+        if self.moves is None:
+            return None
+        cell, prob, rest, value = self.moves
+        return prob.new_zeros(len(self.strip)).index_add(0, cell.flatten(), prob.flatten()), rest, value
 
 
 def cell_softmax(logits, strip, far, far_cells):
@@ -263,8 +286,41 @@ def cell_softmax(logits, strip, far, far_cells):
 
 # Losses
 
+PARTS = ('policy', 'partner', 'reply', 'soft', 'optimistic', 'value', 'averages', 'doubt', 'occupancy', 'line', 'teacher', 'teacher_soft',
+         'teacher_value')
+
+
 def objective(out, b, s):
-    """(the summed loss of a batch, {name: (sum, weight)} of its unweighted parts)."""
+    """(the summed loss of a batch, {name: its (sum, weight)} of the unweighted parts). On CUDA one kernel computes them with
+    their gradients; `objective_reference` defines both."""
+    if not b.strip.codes.is_cuda:
+        return objective_reference(out, b, s)
+    loss, parts = _Objective.apply(out['spatial'], out['far'], out['value'], b, s)
+    return loss, dict(zip(PARTS if b.moves is not None else PARTS[:-3], parts.unbind()))
+
+
+class _Objective(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, spatial, far, value, b, s):
+        grads = [torch.empty_like(x) for x in (spatial, far, value)]
+        parts = torch.empty((b.samples, len(PARTS)+1, 2), device=spatial.device)
+        settings = (C.c_float*(len(PARTS)+2))(*(getattr(s, dict(teacher='policy', teacher_soft='soft').get(k, k)) for k in PARTS), s.own, s.bootstrap)
+        hexstrip.kernel('objective', LESSON=int(b.moves is not None), KEPT=KEPT)(
+            (b.samples,), (256,), spatial, far, value, b.strip.codes, b.when, b.strip.layout.first, b.targets, b.weights, b.entries,
+            b.entry_cell, b.entry_prob, *(b.moves or (None,)*4), *grads, parts, settings)
+        ctx.save_for_backward(*grads)
+        parts = parts.sum(0)
+        loss, parts = parts[-1, 0].clone(), parts[:-1].clone()
+        ctx.mark_non_differentiable(parts)
+        return loss, parts
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad, _):
+        return (*(g*grad for g in ctx.saved_tensors), None, None)
+
+
+def objective_reference(out, b, s):
     strip, sample, total = b.strip, b.strip.layout.sample, b.strip.layout.total
     spatial, codes = out['spatial'].float(), strip.codes
     n = len(POLICIES)
@@ -348,7 +404,7 @@ def objective(out, b, s):
     for name, (losses, weight, scale) in parts.items():
         summed = (losses*weight).sum()
         loss = loss+scale*summed
-        stats[name] = summed.detach(), weight.sum()
+        stats[name] = torch.stack((summed.detach(), weight.sum()))
     return loss, stats
 
 
@@ -462,9 +518,8 @@ class Learner:
             b = Batch(boards, item.weights, self.device)
             loss, stats = objective(self.model.heads(b.strip), b, self.s)
             (loss/self.s.batch).backward()
-            for name, (total, weight) in stats.items():
-                a = totals.setdefault(name, [0., 0.])
-                a[0], a[1] = a[0]+total, a[1]+weight
+            for name, pair in stats.items():
+                totals[name] = totals[name]+pair if name in totals else pair
         for p in self.model.parameters():    # a head without targets in this batch
             if p.grad is None and p.requires_grad:
                 p.grad = torch.zeros_like(p)
@@ -492,7 +547,7 @@ class Learner:
         and the next step begins another one, whose length may differ. The log of a new run begins with the source's losses."""
         s, store = self.s, replay.Store(self.s.store)
         lessons = Lessons(self.run, store) if self.taught else None
-        feed = Feed(store, s, self.model.config.margin, self.at, lessons=lessons)
+        feed = Feed(store, s, self.model.config.margin, self.at, lessons=lessons, pin=self.device.type == 'cuda')
         last = math.inf if steps is None else self.at+steps
         try:
             if not (self.run/'log.jsonl').exists():
@@ -506,12 +561,11 @@ class Learner:
                 norm, totals = self.step(item, scale)
                 self.advance(time.time()-w)
                 seen, skipped = seen+s.batch, skipped+(not math.isfinite(norm))
-                for name, (total, weight) in totals.items():
-                    a = sums.setdefault(name, [0., 0.])
-                    a[0], a[1] = a[0]+total, a[1]+weight
+                for name, pair in totals.items():
+                    sums[name] = sums[name]+pair if name in sums else pair
                 if self.at % log_every == 0 or self.over == 1 or self.at == last:
                     self.log(lr=s.lr*scale, over=round(self.over, 4), norm=round(norm, 3), skipped=skipped,
-                             **{k: round(float(a)/max(float(b), 1e-9), 4) for k, (a, b) in sums.items()},
+                             **{k: round(a/max(b, 1e-9), 4) for k, (a, b) in ((k, pair.tolist()) for k, pair in sums.items())},
                              rate=round(seen/(time.time()-t)), waiting=round(waited/(time.time()-t), 3))
                     if skipped > log_every//5:
                         raise FloatingPointError(f'{skipped} updates since the last log had no finite gradient')

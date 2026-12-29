@@ -62,6 +62,16 @@ class Lessons:
             np.where(drawn, place, 0), (prob/total[:, None]).astype(np.float32), (rest/total).astype(np.float32), self.value[at]))
 
 
+def mover(device):
+    """numpy array -> tensor on `device`."""
+    cuda = torch.device(device).type == 'cuda'
+
+    def move(array):
+        tensor = torch.from_numpy(np.ascontiguousarray(array))
+        return tensor.pin_memory().to(device, non_blocking=True) if cuda else tensor
+    return move
+
+
 def orientations(store, rows):
     """[4, positions]: the symmetries evaluators may draw them with, repeated where there are fewer."""
     return np.sort(np.stack([store.tighten(rows, np.full(len(rows), k)) for k in range(12)]), 0)[::12//VIEWS]
@@ -75,7 +85,6 @@ def draw(store, rows, margin):
 @torch.inference_mode()
 def judge(teachers, views, device):
     """The arrays of a lesson file, but `rows`, for positions drawn by `draw`."""
-    from strip_learn import mover
     move, first = mover(device), views[0]
     strips = [Strip(Layout(b.heights, b.width, device), move(b.codes), move(b.targets['cells'].astype(np.float32))) for b in first]
     sums = [(0, 0, 0) for _ in first]
@@ -107,7 +116,7 @@ def teach(teachers, view, device):
     """The teachers' mean judgement of positions drawn as `view`, a list of Boards: a function (strip, boards) -> (its
     probabilities on the cells of the same positions drawn as `boards` in `strip` [N], its mass on legal cells outside them
     [samples], its value [samples]). The boards may have another symmetry and margin than the view."""
-    from strip_learn import cell_softmax, mover
+    from strip_learn import cell_softmax
     move, begin, cells = mover(device), 0, []
     size = sum(len(b.index) for b in view)
     place = np.zeros((size, 7), np.int64)    # of a position in the view: symmetry, x, y, width, height, stride, first cell
