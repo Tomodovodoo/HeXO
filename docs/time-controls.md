@@ -149,9 +149,14 @@ instead, all stones of a turn at once.
 4. The better half goes on with about twice the simulations each, by value and, while the values rest on little, by
    policy. The rungs take the same time. The last 4 turns share the rest of the clock, half as much again as a rung.
 
-A turn is worth what the opponent's search after it expects of its best reply. Turns that the threat solver proves lost
-drop out for the next in line, and a turn that wins by force ends the search. A turn proven lost for every candidate is
-answered with the longest defence. The graphs stay for the game and forget the position at the next turn.
+A turn is worth what the opponent's search after it expects of its best reply. A turn that is proven lost drops out for
+the next in line, and one that wins by force ends the search. When every turn that was tried loses, the longest defence
+is played. The graphs stay for the game and forget the position at the next turn.
+
+Four more threads ask the [threat solver](threat-solver.md) with far larger budgets than a graph has for a position. For
+the position itself it looks for a win by force and for a threat of the opponent's, which a turn then has to meet. After
+each turn that goes on to the second rung it looks for a win of the opponent's, with 65,536 nodes and eight times as many
+for a finalist. Most answers take a few milliseconds.
 
 ## Allocation and interruption
 

@@ -1868,6 +1868,23 @@ HX_API int hxg_forced_line(const int64_t* stones,int count,int winner,int plies,
  const auto line=solver.line(winner,solver.owner(history.size()),count%2?2:1,plies,1<<14);
  for(size_t i=0;i<line.size();++i){out[2*i]=line[i].q;out[2*i+1]=line[i].r;}return int(line.size());
 }catch(const std::exception& e){gumbel::error=e.what();return -1;}}
+// What the threat solver finds for the open position of `count` stones when it is asked about nothing else (Solver::analyse):
+// with nodes[0] nodes for a win of the side to move, nodes[1] for the opponent's should that side pass and nodes[2] for trying
+// defences. `out` gets the winner or -1, the placements until the end, the number of stones of the winner's turn, their two
+// cells, and the placements within which a turn that ignores a threat loses, 0 without one. The cells that can stop the threat
+// go to `keep`, which holds `room`. Returns their number, -1 on an error. Any thread may ask, also while searches run.
+HX_API int hxg_threats(const int64_t* stones,int count,const uint32_t* nodes,int64_t* out,int64_t* keep,int room){try{
+ std::vector<Cell> history;for(int i=0;i<count;++i)history.push_back({stones[2*i],stones[2*i+1]});
+ hexo::threat::Solver solver(16);solver.sync(history);const int player=solver.owner(history.size());
+ const auto report=solver.analyse(player,count%2?2:1,{nodes[0],nodes[1],nodes[2]});
+ using hexo::threat::Verdict;const bool won=report.verdict==Verdict::win;
+ out[0]=won?player:report.verdict==Verdict::loss?1-player:-1;out[1]=report.plies;out[2]=report.stones;
+ for(int k=0;k<report.stones;++k){out[3+2*k]=report.move[k].q;out[4+2*k]=report.move[k].r;}
+ out[7]=report.threatened?report.refuted:0;out[8]=report.nodes;
+ const int cells=report.threatened?int(report.keep.size()):0;if(cells>room)throw std::runtime_error("Too many cells against a threat");
+ for(int i=0;i<cells;++i){keep[2*i]=report.keep[size_t(i)].q;keep[2*i+1]=report.keep[size_t(i)].r;}
+ return cells;
+}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
 HX_API int hxg_urgency(void* p,double reduction){if(!(reduction>=0 && std::isfinite(reduction))){gumbel::error="Invalid urgency";return 0;}static_cast<gumbel::Tree*>(p)->urgency=reduction;return 1;}
 // Sets the uniform share of the root's candidate sampling (Tree::sampling; 0, the default, samples by the prior)
 // for every later search; 0 with no change unless 0 <= `noise` < 1.

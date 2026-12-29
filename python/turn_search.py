@@ -6,7 +6,11 @@ better half of the turns goes on with about twice the simulations each, until a 
 is worth what the opponent's search after it expects from its best reply.
 
 First comes one look at the position itself, which finds the turns that win on the spot, then a short search after each of
-the network's best first stones. That ranks the second stones and gives the turns their first values."""
+the network's best first stones. That ranks the second stones and gives the turns their first values.
+
+Beside all this the threat solver looks further than it does within the graphs: for a win by force of the side to move, for
+a threat that its turn has to meet, and after each turn that goes on for a win of the opponent's."""
+from concurrent.futures import ThreadPoolExecutor, wait
 import math
 import os
 import time
@@ -25,6 +29,9 @@ ROWS = 144       # pending evaluations of all of them that this is to reach
 BATCH = 256      # positions of one launch of an engine that takes any number
 LIMIT = 8192     # expanded nodes a graph keeps from rung to rung; it forgets them for the next turn
 CACHE = 1024     # evaluations a pool keeps for positions that come back
+SOLVERS = 4      # threads that ask the threat solver
+NODES = 1 << 16  # its nodes for the position after a turn that has reached the second rung
+DEEPER = 8       # times as many for one further up, and for the position itself
 TREE = dict(puct=1.8, urgency=.7, threat_nodes=64, gumbel_scale=0., q_range_floor=0., round_barrier=True, in_flight=WAIT[0])
 
 
@@ -34,6 +41,7 @@ class Turn:
     def __init__(self, stones, weight, value):
         self.stones, self.weight, self.value, self.weight_log = stones, weight, value, 0.
         self.slot, self.rung, self.running, self.simulations, self.asked = None, -1, False, 0, 0
+        self.studied = 0        # nodes the threat solver has spent on it, or infinity if it has seen everything
         self.distance = None    # placements until its proven loss
 
 
@@ -49,12 +57,14 @@ class TurnSearch:
     """The graphs and threads one game searches its turns with. They stay from turn to turn until close()."""
 
     def __init__(self, evaluator, version, history, *, cache=None, threads=THREADS, graphs=GRAPHS, finalists=FINALISTS,
-                 first=FIRST, look=LOOK, least=LEAST, prior=1., rows=ROWS, wait=WAIT[1], seed=1740, **tree):
+                 first=FIRST, look=LOOK, least=LEAST, prior=1., rows=ROWS, wait=WAIT[1], nodes=NODES, seed=1740,
+                 **tree):
         from hybrid_scheduler import SearchPool
         from neural_search import GameGraph
         self.evaluator, self.pools, self.graphs = evaluator, [], []
+        self.solvers = ThreadPoolExecutor(SOLVERS, 'threats') if nodes and (TREE | tree)['threat_nodes'] else None
         self.finalists, self.first, self.look, self.least, self.prior = finalists, first, look, least, prior
-        self.rows, self.wait = rows, wait
+        self.rows, self.wait, self.nodes = rows, wait, nodes
         self.rate = None    # simulations a millisecond of all threads in the last turn that took long enough to tell
         try:
             for thread in range(threads):
@@ -69,6 +79,8 @@ class TurnSearch:
         self.slots = [(p, g) for g in range(graphs) for p in range(threads)]    # neighbours in rank on other threads
 
     def close(self):
+        if self.solvers is not None:
+            self.solvers.shutdown(cancel_futures=True)
         for pool in self.pools:
             pool.close()
         for graph in self.graphs:
@@ -93,6 +105,8 @@ class TurnSearch:
             service.launch()
             race.run()
         finally:
+            for answer, _, _ in race.studies:
+                answer.cancel()
             service.close()
         stats = service.stats()
         race.evaluated, race.batches = stats['launched_rows'], stats['batches']
@@ -109,12 +123,15 @@ class Race:
         self.end, self.budget = math.inf if end is None else end, math.inf if simulations is None else simulations
         self.stopped, self.publish = stopped, publish
         self.tokens = dict.fromkeys(search.slots, 0)
-        self.turns, self.racing, self.lost, self.spent, self.promised = [], [], [], 0, 0
+        self.turns, self.sizes, self.racing, self.lost, self.spent, self.promised = [], [], [], [], 0, 0
+        self.studies, self.keep = [], ()    # questions to the threat solver, and the cells that stop a threat
+        self.leaving, self.closed = {}, False    # turns out of the race that are still searched, by slot
         self.stones, self.value, self.exact_winner, self.plies = None, None, -1, 0
         self.began, self.before = time.monotonic(), 0
 
     def over(self):
-        return self.stopped(self) or self.spent >= self.budget or time.monotonic() >= self.end
+        return (self.exact_winner == self.side or self.closed or self.stopped(self) or self.spent >= self.budget or
+                time.monotonic() >= self.end)
 
     def pace(self):
         """Simulations a millisecond: those of this search once it has gone on for a while, before that of the last."""
@@ -134,8 +151,63 @@ class Race:
         self.service.retarget(*slot, self.history+stones, expected=self.tokens[slot], work=work, ms=ms, samples=samples,
                               views=1, in_flight=pending, keep=1 if fresh else None)
 
+    def study(self, turn, nodes):
+        """Has another thread ask the threat solver whether the opponent wins by force after `turn`, or without a turn
+        whether this side does, or the opponent should it pass."""
+        if self.search.solvers is not None:
+            from neural_search import threats
+            stones, other = (turn.stones, 0) if turn is not None else ([], nodes//8)
+            self.studies.append((self.search.solvers.submit(threats, self.history+stones, nodes, other, other), turn, nodes))
+
+    def heed(self):
+        """Takes the answers of the threat solver that have come. True when one changes the race."""
+        changed = False
+        for study in [study for study in self.studies if study[0].done()]:
+            self.studies.remove(study)
+            answer, turn, nodes = study[0].result(), *study[1:]
+            if turn is None and answer.winner == self.side:
+                self.win(answer.turn, answer.plies)
+                return True
+            if turn is None and answer.refuted:
+                self.keep, changed = set(map(tuple, answer.keep)), True
+                for other in [other for other in self.racing if not self.holds(other)]:
+                    self.refute(other, answer.refuted)
+            elif turn is not None and answer.winner == 1-self.side:
+                self.refute(turn, len(turn.stones)+answer.plies)
+                changed = True
+            elif turn is not None:
+                turn.studied = nodes if answer.nodes >= nodes else math.inf    # with nodes left it has seen everything
+                self.look_deeper(turn)
+        return changed
+
+    def look_deeper(self, turn):
+        """Asks about a turn that has got on in the race, unless all is said or an answer is on its way."""
+        nodes = self.search.nodes*(DEEPER if turn.rung > 1 or turn.rung == len(self.sizes)-1 else 1)
+        if turn in self.racing and turn.studied < nodes and not any(turn is asked for _, asked, _ in self.studies):
+            self.study(turn, nodes)
+
+    def holds(self, turn):
+        """Whether the turn does anything against the threat, if there is one."""
+        return not self.keep or any(tuple(stone) in self.keep for stone in turn.stones)
+
+    def refute(self, turn, distance):
+        """Takes a turn that loses by force out of the race. The next in line gets its graph."""
+        if turn not in self.racing:
+            return
+        self.racing.remove(turn)
+        self.lost.append(turn)
+        turn.value, turn.distance = -1., distance
+        self.entered[turn.rung] -= 1
+        if turn.running:    # its graph is free once the search is done
+            turn.running, self.leaving[turn.slot] = False, turn
+            self.running[turn.rung] -= 1
+        else:
+            self.free.append(turn.slot)
+            self.enter()
+
     def answers(self):
-        """[(slot, event)] of the searches that finish next; empty once the search is over."""
+        """[(slot, event)] of the searches that finish next, or [] when the threat solver has news before; None once the
+        search is over."""
         while not self.over():
             wait = min(20., max(0., self.end-time.monotonic())*1000)
             found = []
@@ -144,9 +216,9 @@ class Race:
                 self.tokens[slot] = event['token']
                 self.spent += event.get('completed', 0)
                 found.append((slot, event))
-            if found:
+            if self.heed() or found:
                 return found
-        return []
+        return None
 
     def worth(self, event, mover):
         """What a finished search says its position, with `mover` to move, is worth to the side that chooses its turn: the
@@ -161,6 +233,7 @@ class Race:
         self.exact_winner, self.plies = self.side, plies
 
     def run(self):
+        self.study(None, self.search.nodes*DEEPER)
         if not self.look() or not self.turns:
             return
         if len(self.turns) == 1:
@@ -176,8 +249,10 @@ class Race:
     def look(self):
         """Ranks the turns. False when nothing is left to search: one wins at once, all lose or the time is up."""
         self.ask(self.search.slots[0], [], 1, work=1)
-        found = self.answers()
-        if not found or 'error' in found[0][1]:
+        while not (found := self.answers()):
+            if found is None:
+                return False
+        if self.exact_winner == self.side or 'error' in found[0][1]:
             return False
         root = found[0][1]
         self.value, self.exact_winner = self.worth(root, self.side), root['exact_winner']
@@ -200,7 +275,7 @@ class Race:
             waiting[slot] = i
         while waiting:
             found = self.answers()
-            if not found:
+            if found is None or self.exact_winner == self.side:
                 return False
             for slot, event in found:
                 i = waiting.pop(slot)
@@ -230,26 +305,37 @@ class Race:
 
     def compete(self):
         """Lets the turns climb the ladder, and chooses among those that got furthest."""
-        count, finalists = min(len(self.turns), len(self.search.slots)), self.search.finalists
+        turns = [turn for turn in self.turns if self.holds(turn)] or self.turns
+        count, finalists = min(len(turns), len(self.search.slots)), self.search.finalists
         while count > finalists and self.left()/(len(ladder(count, finalists))+.5)/count < self.search.least:
             count -= 1
         self.sizes, self.work = ladder(count, finalists), {}
         self.entered, self.running = [0]*len(self.sizes), [0]*len(self.sizes)    # turns that reached a rung, are on it
-        self.backlog, self.free = iter(self.turns), list(self.search.slots)
+        self.backlog, self.free = iter(turns), list(self.search.slots)
         for _ in range(count):
             self.enter()
         while any(self.running):
             found = self.answers()
-            for slot, event in found or self.last_words():
+            if self.exact_winner == self.side:
+                return
+            for slot, event in self.last_words() if found is None else found:
                 self.settle(slot, event)
                 if self.exact_winner == self.side:
                     return
-            if not found:
+            if found is None:
                 break
             self.rank()
             for rank, turn in enumerate(self.racing[:max(self.sizes[1:], default=0)]):
                 if not turn.running and turn.rung+1 < len(self.sizes) and self.admits(turn.rung+1, rank):
                     self.climb(turn)
+        # What the threat solver still says about the best turn may take the time that is left, if any.
+        while (waiting := [answer for answer, turn, _ in self.studies if turn in (None, self.best())]):
+            wait(waiting, timeout=max(0., min(1., self.end-time.monotonic())))
+            if not any(answer.done() for answer in waiting):
+                break
+            self.heed()
+            if self.exact_winner == self.side:
+                return
         # When every turn that was tried loses, the longest defence.
         chosen = self.best() or max(self.lost, key=lambda turn: turn.distance, default=None)
         if chosen is not None:
@@ -257,7 +343,7 @@ class Race:
 
     def enter(self):
         """Starts the next turn in line if a graph is free for it."""
-        turn = next(self.backlog, None) if self.free else None
+        turn = next(filter(self.holds, self.backlog), None) if self.free and not self.over() else None
         if turn is not None:
             turn.slot, turn.weight_log = self.free.pop(0), float(np.log(turn.weight))
             self.racing.append(turn)
@@ -301,9 +387,17 @@ class Race:
         turn.rung, turn.running, turn.asked = rung, True, work
         self.entered[rung] += 1
         self.running[rung] += 1
+        if rung:
+            self.look_deeper(turn)
 
     def settle(self, slot, event):
-        """Takes the result of a turn's search. A turn that is proven lost leaves its graph to the next in line."""
+        """Takes the result of a turn's search."""
+        turn = self.leaving.pop(slot, None)
+        if turn is not None:
+            self.promised -= turn.asked
+            self.free.append(slot)
+            self.enter()
+            return
         turn = next((turn for turn in self.racing if turn.running and turn.slot == slot), None)
         if turn is None:
             return
@@ -317,15 +411,11 @@ class Race:
         if event['exact_winner'] == self.side:
             self.win(turn.stones, event['proof_plies']+len(turn.stones))
         elif event['exact_winner'] >= 0:
-            turn.distance, turn.slot = event['proof_plies'], None
-            self.racing.remove(turn)
-            self.lost.append(turn)
-            self.free.append(slot)
-            if not self.over():
-                self.enter()
+            self.refute(turn, len(turn.stones)+event['proof_plies'])
 
     def last_words(self):
         """The results of the searches that the end interrupts."""
+        self.closed = True
         self.service.cancel()
         events = [event for event in self.service.close(completions=True) or () if 'edges' in event]
         self.spent += sum(event['completed'] for event in events)

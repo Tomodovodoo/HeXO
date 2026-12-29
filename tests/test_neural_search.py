@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 import numpy as np
 from hexo import Game
-from neural_search import NeuralSearch, EvaluationCache, GameGraph, Recheck, SearchCoordinator, edge_bytes, forced_line, native
+from neural_search import NeuralSearch, EvaluationCache, GameGraph, Recheck, SearchCoordinator, edge_bytes, forced_line, threats, native
 from tests import PATIENCE, slow
 from tests.reference import Reference
 from tests.test_leaf_tactics import REFUTED
@@ -2867,6 +2867,23 @@ class ThreatSolver(unittest.TestCase):
                         tree.advance(result['action'])
                         result = tree.search(8, 8)
                     self.assertEqual(over, winner)
+
+    def test_a_question_of_its_own_finds_wins_and_what_stops_them(self):
+        for before, turn in REFUTED:
+            history = [*before, *turn]
+            with self.subTest(stones=len(history)):
+                found = threats(history, attack=1 << 16)
+                self.assertEqual((found.winner, found.refuted), ((len(history)+1)//2 % 2, 0))
+                line = forced_line([*history, *map(tuple, found.turn)], found.winner, found.plies-len(found.turn))
+                game = Game([*history, *map(tuple, found.turn), *line])
+                self.assertEqual(game.winner, found.winner)
+                game.close()
+        # O has to meet X's four in a row with a stone in each window that has room for six.
+        four = [(0, 0), (0, 6), (3, 5), (1, 0), (2, 0), (0, 7), (4, 6), (3, 0), (8, 3)]
+        found = threats(four, attack=256, threat=256, defence=1024)
+        self.assertEqual((found.winner, found.turn), (-1, []))
+        self.assertGreater(found.refuted, 0)
+        self.assertLessEqual(set(map(tuple, found.keep)), {(-2, 0), (-1, 0), (4, 0), (5, 0)})
 
     def test_a_forced_line_plays_a_win_out(self):
         for before, turn in REFUTED:

@@ -142,6 +142,10 @@ because the tree it shows needs lines and certificates that this solver does not
 asks `forced_line` how the game ends: the winner's turns as the solver plays them, against the defence that holds out
 longest.
 
+`neural_search.threats(history, attack, threat, defence)` asks about a single position with any budget, from any thread.
+The search of whole turns does so for its position and for the turns that get on
+([time-controls.md](time-controls.md#a-clocked-turn)).
+
 ## Strength
 
 All matches use paired openings and play the games out. The intervals are 95 percent.

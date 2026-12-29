@@ -8,6 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 import native_dense
+import neural_search
 from hexo import Game
 from turn_search import TurnSearch, ladder
 
@@ -109,6 +110,37 @@ class TurnSearchTests(unittest.TestCase):
                                 (2, 5), (-8, 1), (4, -6), (7, -7)], simulations=2000)
         self.assertEqual((found.exact_winner, found.plies, found.value), (0, 6, 1.))
         self.assertEqual({r for _, r in found.stones}, {0, 5})
+
+    def test_the_solver_takes_turns_out_of_the_race_and_finds_the_win(self):
+        history, solve = [(0, 0), (1, 1), (2, 1)], neural_search.threats
+        nothing = neural_search.Threats(-1, 0, [], 0, [], 1)
+        _, before = self.search(history, simulations=3000)
+        poisoned = {tuple(stone) for stone in before.stones}
+
+        def loses(stones, attack=0, threat=0, defence=0):
+            """The opponent wins after every turn with one of these stones."""
+            if len(stones) == 5 and poisoned & set(map(tuple, stones[3:])):
+                return nothing._replace(winner=1, plies=10)
+            return nothing
+
+        with patch.object(neural_search, 'threats', loses):
+            _, after = self.search(history, simulations=3000)
+        self.assertFalse(poisoned & set(map(tuple, after.stones)))
+        self.assertTrue(all(turn.distance == 12 and poisoned & set(map(tuple, turn.stones)) for turn in after.lost))
+
+        def threatened(stones, attack=0, threat=0, defence=0):
+            return nothing._replace(refuted=8, keep=[[-1, 2]]) if len(stones) == 3 else nothing
+
+        with patch.object(neural_search, 'threats', threatened):
+            _, after = self.search(history, simulations=3000)
+        self.assertIn([-1, 2], after.stones)
+
+        def wins(stones, attack=0, threat=0, defence=0):
+            return nothing._replace(winner=0, plies=18, turn=[[3, 3], [4, 4]]) if len(stones) == 3 else solve(stones, attack)
+
+        with patch.object(neural_search, 'threats', wins):
+            _, after = self.search(history, end=time.monotonic()+20)
+        self.assertEqual((after.stones, after.exact_winner, after.plies), ([[3, 3], [4, 4]], 0, 18))
 
     def test_a_cap_and_a_clock_hold_together(self):
         started = time.monotonic()

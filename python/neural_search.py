@@ -1,6 +1,7 @@
 """Persistent native placement-tree search with batched neural leaf evaluation."""
 import ctypes as C
 from collections import OrderedDict
+from typing import NamedTuple
 import time
 import numpy as np
 from hexo import Game, library
@@ -38,6 +39,7 @@ bind('hxg_puct', C.c_int, ptr, C.c_double)
 bind('hxg_urgency', C.c_int, ptr, C.c_double)
 bind('hxg_threat_nodes', C.c_int, ptr, C.c_double)
 bind('hxg_forced_line', C.c_int, ptr, C.c_int, C.c_int, C.c_int, ptr)
+bind('hxg_threats', C.c_int, ptr, C.c_int, ptr, ptr, ptr, C.c_int)
 bind('hxg_root_noise', C.c_int, ptr, C.c_double)
 bind('hxg_root_concentration', C.c_int, ptr, C.c_double)
 bind('hxg_root_temperature', C.c_int, ptr, C.c_double)
@@ -528,6 +530,29 @@ def forced_line(history, winner, plies):
     count = native.hxg_forced_line(stones.ctypes.data, len(stones), winner, plies, out.ctypes.data)
     checked(count >= 0)
     return [tuple(map(int, cell)) for cell in out[:count]]
+
+
+class Threats(NamedTuple):
+    """What the threat solver found (see `threats`)."""
+    winner: int     # the side that wins by force, or -1
+    plies: int      # placements until the game is over then
+    turn: list      # the stones of that side's turn, when it is to move
+    refuted: int    # against a threat, the placements within which a turn without a cell of `keep` loses; else 0
+    keep: list
+    nodes: int      # what the search cost
+
+
+def threats(history, attack=0, threat=0, defence=0):
+    """Asks the threat solver about nothing but the open position `history` (docs/threat-solver.md): with `attack` nodes for
+    a win of the side to move, `threat` nodes for the opponent's should that side pass, and `defence` for trying defences.
+    Other threads go on meanwhile."""
+    stones, budget = np.asarray(history, np.int64).reshape(-1, 2), np.array([attack, threat, defence], np.uint32)
+    out, keep = np.zeros(9, np.int64), np.empty((4096, 2), np.int64)
+    count = native.hxg_threats(stones.ctypes.data, len(stones), budget.ctypes.data, out.ctypes.data, keep.ctypes.data,
+                               len(keep))
+    checked(count >= 0)
+    return Threats(int(out[0]), int(out[1]), out[3:3+2*out[2]].reshape(-1, 2).tolist(), int(out[7]), keep[:count].tolist(),
+                   int(out[8]))
 
 
 def player_of(length):
