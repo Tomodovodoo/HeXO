@@ -170,9 +170,9 @@ def symmetries(store, rows, rng):
     return store.tighten(rows, rng.integers(0, 12, len(rows)))
 
 
-def render(store, rows, symmetry, weights, margin, max_cells, min_cells=12000, lessons=None, pin=False):
-    """The Item of `rows`; `pin` takes page-locked memory for what goes to the GPU."""
-    boards = store.render(rows, symmetry, margin=margin, max_cells=max_cells, min_cells=min_cells)
+def render(store, rows, symmetry, weights, config, max_cells, min_cells=12000, lessons=None, pin=False):
+    """The Item of `rows` for a network with this Config; `pin` takes page-locked memory for what goes to the GPU."""
+    boards = store.render(rows, symmetry, margin=config.margin, near=config.near, max_cells=max_cells, min_cells=min_cells)
     for b in boards:
         if lessons is not None:
             lessons.attach(b, rows)
@@ -183,8 +183,8 @@ def render(store, rows, symmetry, weights, margin, max_cells, min_cells=12000, l
 class Feed:
     """The Items of steps first, first+1, ... from a background thread, in page-locked memory with `pin`."""
 
-    def __init__(self, store, s, margin, first=0, depth=4, lessons=None, pin=False):
-        self.store, self.s, self.margin, self.lessons, self.pin = store, s, margin, lessons, pin
+    def __init__(self, store, s, config, first=0, depth=4, lessons=None, pin=False):
+        self.store, self.s, self.config, self.lessons, self.pin = store, s, config, lessons, pin
         parts = [Part(**p) for p in s.parts]
         self.epochs = [Epochs(store, p, s.held_out, (s.seed, i), lessons, s.surprise) for i, p in enumerate(parts)]
         share = np.cumsum([0]+[p.share for p in parts])/sum(p.share for p in parts)
@@ -199,7 +199,7 @@ class Feed:
         symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)))
         weights = self.weights.copy()
         weights[:, 0] *= self.store.trust[rows]
-        return render(self.store, rows, symmetry, weights, self.margin, self.s.max_cells, self.s.min_cells, self.lessons, self.pin)
+        return render(self.store, rows, symmetry, weights, self.config, self.s.max_cells, self.s.min_cells, self.lessons, self.pin)
 
     def _run(self, step):
         try:
@@ -547,7 +547,7 @@ class Learner:
         and the next step begins another one, whose length may differ. The log of a new run begins with the source's losses."""
         s, store = self.s, replay.Store(self.s.store)
         lessons = Lessons(self.run, store) if self.taught else None
-        feed = Feed(store, s, self.model.config.margin, self.at, lessons=lessons, pin=self.device.type == 'cuda')
+        feed = Feed(store, s, self.model.config, self.at, lessons=lessons, pin=self.device.type == 'cuda')
         last = math.inf if steps is None else self.at+steps
         try:
             if not (self.run/'log.jsonl').exists():
@@ -600,7 +600,7 @@ class Learner:
             for k in range(0, len(rows), s.batch):
                 part_rows = rows[k:k+s.batch]
                 weights = np.repeat(np.array([[1, 1, part.teacher > 0]], np.float32), len(part_rows), 0)
-                for boards in render(store, part_rows, symmetries(store, part_rows, rng), weights, model.config.margin, s.max_cells,
+                for boards in render(store, part_rows, symmetries(store, part_rows, rng), weights, model.config, s.max_cells,
                                      s.min_cells, lessons).boards:
                     b = Batch(boards, weights, self.device)
                     heads = model.heads(b.strip)
@@ -638,22 +638,22 @@ def quality(out, b):
                 middle_error=(((p[:, 2]-b.value[:, 2])**2*b.value_weight[:, 2]).sum(), b.value_weight[:, 2].sum()))
 
 
-def initialise(run, source, settings, channels, blocks, pools=(), margin=4, seed=0):
-    """Create a run whose network is `source` (a HexNet or HexNet2 checkpoint), grown or cut to the given size and margin."""
+def initialise(run, source, settings, channels, blocks, pools=(), margin=4, near=False, seed=0):
+    """Create a run whose network is `source` (a HexNet or HexNet2 checkpoint), grown or cut to the given size and boards."""
     from hexnet import load_model
     run = Path(run)
     model = load_model(source)
     model = teacher = model if isinstance(model, hexnet2.HexNet2) else hexnet2.convert(model)
-    if blocks < model.config.blocks or margin != model.config.margin:
-        model = hexnet2.keep(model, range(min(blocks, model.config.blocks)), margin)
+    if blocks < model.config.blocks or (margin, near) != (model.config.margin, model.config.near):
+        model = hexnet2.keep(model, range(min(blocks, model.config.blocks)), margin, near)
     if (channels, blocks) != (model.config.channels, model.config.blocks) or pools:
         store, rng = replay.Store(settings.store), np.random.default_rng(seed)
         rows = np.unique(np.concatenate([Part(**p).rows(store, settings.held_out) for p in settings.parts]))
         rows = rng.choice(rows, 64, replace=False)
-        boards = max(store.render(rows, store.tighten(rows, rng.integers(0, 12, 64)), margin=margin, max_cells=16000),
+        boards = max(store.render(rows, store.tighten(rows, rng.integers(0, 12, 64)), margin=margin, near=near, max_cells=16000),
                      key=lambda b: len(b.codes))
         strip = Strip(Layout(boards.heights, boards.width), torch.from_numpy(boards.codes))
-        model = hexnet2.grow(model, strip, channels, blocks, pools, margin=margin, seed=seed)
+        model = hexnet2.grow(model, strip, channels, blocks, pools, margin=margin, near=near, seed=seed)
     create(run, model, settings)
     hexnet2.save_model(run/'teacher.pt', teacher)
     return model
@@ -678,6 +678,7 @@ def main():
     q.add_argument('--channels', type=int, default=96), q.add_argument('--blocks', type=int, default=6)
     q.add_argument('--pools', default='', help='blocks to pool besides those of the source, comma-separated')
     q.add_argument('--margin', type=int, default=4, help='cells drawn around the stones')
+    q.add_argument('--near', action='store_true', help='draw only the cells within `margin` steps of a stone, not their whole box')
     q.add_argument('--set', action='append', default=[], metavar='NAME=JSON', help='override a setting')
     q = sub.add_parser('train')
     q.add_argument('run'), q.add_argument('--cycles', type=int, default=1), q.add_argument('--steps', type=int)
@@ -686,7 +687,7 @@ def main():
     if args.command == 'init':
         overrides = {k: json.loads(v) for k, v in (x.split('=', 1) for x in args.set)}
         pools = [int(i) for i in args.pools.split(',') if i]
-        model = initialise(args.run, args.source, Settings(args.store, **overrides), args.channels, args.blocks, pools, args.margin)
+        model = initialise(args.run, args.source, Settings(args.store, **overrides), args.channels, args.blocks, pools, args.margin, args.near)
         print(json.dumps(dict(asdict(model.config), parameters=sum(p.numel() for p in model.parameters()))))
         return
     for _ in range(args.cycles):

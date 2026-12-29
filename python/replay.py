@@ -52,7 +52,7 @@ def native():
     lib.hxr_sparse.argtypes = [C.c_void_p]*4+[C.c_int, C.c_void_p, C.c_void_p, C.c_float, C.c_int, C.c_int64]+[C.c_void_p]*3
     lib.hxr_tighten.restype, lib.hxr_tighten.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p]
     lib.hxr_measure.restype, lib.hxr_measure.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_void_p]
-    lib.hxr_render.restype, lib.hxr_render.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int]+[C.c_void_p]*9
+    lib.hxr_render.restype, lib.hxr_render.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_int]+[C.c_void_p]*9
     if lib.hxr_request_bytes() != REQUEST.itemsize or lib.hxr_target_bytes() != TARGET.itemsize:
         raise RuntimeError('hexo_replay was built from another version of src/replay.cpp')
     return lib
@@ -321,9 +321,10 @@ class Store:
         native().hxr_tighten(C.addressof(self.pointers), requests.ctypes.data, len(ply), self.symmetries.ctypes.data)
         return requests['symmetry']
 
-    def render(self, ply, symmetry, *, margin=5, max_cells=120000, min_cells=12000, step=4, horizons=HORIZONS):
+    def render(self, ply, symmetry, *, margin=5, near=False, max_cells=120000, min_cells=12000, step=4, horizons=HORIZONS):
         """The positions before placements `ply` as Boards of equal width each: the padding column included, a multiple of
-        `step`. A width with fewer than `min_cells` cells joins the next one, and more than `max_cells` split."""
+        `step`. They show the box of the stones and `margin` cells around it, with `near` only the cells within `margin` steps of
+        a stone. A width with fewer than `min_cells` cells joins the next one, and more than `max_cells` split."""
         lib, n = native(), len(ply)
         requests, sizes = self._requests(ply, symmetry), np.empty(n, SIZE)
         store, table = C.addressof(self.pointers), self.symmetries.ctypes.data
@@ -341,7 +342,7 @@ class Store:
         codes, when = np.empty(first[-1], np.uint8), np.empty(first[-1], np.uint8)
         entry_cell, entry_prob, targets = np.empty(entry[-1], np.int64), np.empty(entry[-1], np.float32), np.empty(n, TARGET)
         decay = np.array([1-1/h for h in horizons], np.float32)
-        lib.hxr_render(store, requests.ctypes.data, n, table, margin, first.ctypes.data, stride.ctypes.data, entry.ctypes.data,
+        lib.hxr_render(store, requests.ctypes.data, n, table, margin, near, first.ctypes.data, stride.ctypes.data, entry.ctypes.data,
                        decay.ctypes.data, codes.ctypes.data, when.ctypes.data, entry_cell.ctypes.data, entry_prob.ctypes.data,
                        targets.ctypes.data)
         out, a = [], 0

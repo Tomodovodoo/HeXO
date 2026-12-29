@@ -52,7 +52,9 @@ std::pair<int,int> canvas(const Crop& crop,bool rectangular);
 // the first corner of planes of `area` cells with rows `stride` apart, zero elsewhere.
 void render(const uint8_t* cells,const Crop& crop,int remaining,int height,int width,uint8_t* planes,size_t area,int stride);
 // Stores a batch row's evaluation from finite logits: the policy of every cell of its crop, without the outer `inset` on
-// every side, the policy of all legal cells beyond them together, the win and the doubt. Throws on a completed row.
+// every side and UNSEEN where the network does not see the cell, the policy of all legal cells beyond them together, the win
+// and the doubt. Throws on a completed row.
+constexpr float UNSEEN=-1e30f;
 constexpr float NO_DOUBT=-1e9f;   // as a logit, the doubt of a network without that output: exactly 0
 void decode(void* batch,int row,int inset,const float* policy,float far,float win,float doubt=NO_DOUBT);
 // A decoded batch's evaluations by row, without logits for a position that could not be encoded.

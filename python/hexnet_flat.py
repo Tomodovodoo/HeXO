@@ -37,13 +37,18 @@ bind('hxf_collect', C.c_int, ptr, C.c_int, C.c_int)
 bind('hxf_stats', None, ptr, ptr)
 
 
-def supports(model):
-    """Whether the kernels compute this network: a HexNet2, or the pre-activation HexNet with a line convolution in every
+def fits(model):
+    """Whether hand-written kernels compute this network: a HexNet2, or the pre-activation HexNet with a line convolution in every
     block, of 96 channels and with heads of a size that fits the kernels."""
     c, (policy, value) = model.config, heads(model)
     fits = c.channels == CHANNELS and policy in (32, 64, 128) and value % 32 == 0 and policy+value < 384
     return fits and (isinstance(model, HexNet2) or
                      c.block == 'pre' and c.line_length == 2*REACH+1 and all(c.lined(i) for i in range(c.blocks)))
+
+
+def supports(model):
+    """Whether these kernels compute this network: they see all cells of a board."""
+    return fits(model) and not getattr(model.config, 'near', False)
 
 
 def heads(model):

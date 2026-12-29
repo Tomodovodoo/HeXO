@@ -23,7 +23,7 @@ import numpy as np
 import torch
 
 import hexnet2
-from hexstrip import LEGAL, Layout, Strip
+from hexstrip import CROP, LEGAL, Layout, Strip
 import replay
 
 VIEWS, KEPT = 4, 64
@@ -51,13 +51,13 @@ class Lessons:
         cell, m = self.cell[at].astype(np.int64), self.symmetries[boards.symmetry][:, None]
         x = cell[..., 0]*m[..., 0]+cell[..., 1]*m[..., 2]-t['x'][:, None]
         y = cell[..., 0]*m[..., 1]+cell[..., 1]*m[..., 3]-t['y'][:, None]
-        height = boards.heights-1    # without the padding
-        drawn = (x >= 0) & (x < (t['cells']//np.maximum(height, 1))[:, None]) & (y >= 0) & (y < height[:, None])
+        inside = (x >= 0) & (x < boards.width) & (y >= 0) & (y < boards.heights[:, None])
+        place = np.where(inside, ((np.cumsum(boards.heights)-boards.heights)[:, None]+y)*boards.width+x, 0)
+        drawn = inside & (boards.codes[place] & LEGAL > 0)
         prob = self.prob[at]*(at >= 0)[:, None].astype(np.float32)
         rest = (self.far[at]+(prob*~drawn).sum(1))*(t['far_cells'] > 0)
         prob = prob*drawn
         total = np.maximum(prob.sum(1)+rest, 1e-9)    # the moves that were not kept go without
-        place = ((np.cumsum(boards.heights)-boards.heights)[:, None]+y)*boards.width+x
         boards.lesson = tuple(np.ascontiguousarray(v) for v in (
             np.where(drawn, place, 0), (prob/total[:, None]).astype(np.float32), (rest/total).astype(np.float32), self.value[at]))
 
@@ -77,9 +77,9 @@ def orientations(store, rows):
     return np.sort(np.stack([store.tighten(rows, np.full(len(rows), k)) for k in range(12)]), 0)[::12//VIEWS]
 
 
-def draw(store, rows, margin):
+def draw(store, rows, margin, near=False):
     """The Boards of ascending `rows` in every orientation."""
-    return [store.render(rows, s, margin=margin, max_cells=160000, min_cells=60000) for s in orientations(store, rows)]
+    return [store.render(rows, s, margin=margin, near=near, max_cells=160000, min_cells=60000) for s in orientations(store, rows)]
 
 
 @torch.inference_mode()
@@ -117,9 +117,9 @@ def teach(teachers, view, device):
     probabilities on the cells of the same positions drawn as `boards` in `strip` [N], its mass on legal cells outside them
     [samples], its value [samples]). The boards may have another symmetry and margin than the view."""
     from strip_learn import cell_softmax
-    move, begin, cells = mover(device), 0, []
+    move, begin, cells, seen = mover(device), 0, [], []
     size = sum(len(b.index) for b in view)
-    place = np.zeros((size, 7), np.int64)    # of a position in the view: symmetry, x, y, width, height, stride, first cell
+    place = np.zeros((size, 6), np.int64)    # of a position in the view: symmetry, x, y, rows, stride, first cell
     outside, value = (torch.zeros(size, device=device) for _ in range(2))
     for b in view:
         t, index = b.targets, move(b.index)
@@ -129,25 +129,24 @@ def teach(teachers, view, device):
             out = teacher.heads(strip, policy_only=True)
             views.append((*cell_softmax(out['spatial'][:, 0], strip, out['far'][:, 0], far_cells), out['value'][:, 0].float().sigmoid()))
         inside, far, value[index] = (sum(v)/len(views) for v in zip(*views))
-        cells.append(inside)
+        cells.append(inside), seen.append(strip.codes & CROP > 0)
         outside[index] = far/far_cells.clamp_min(1)
-        rows = b.heights-1    # without the padding
-        place[b.index] = np.stack((b.symmetry, t['x'], t['y'], t['cells']//np.maximum(rows, 1), rows, np.full(len(t), b.width),
-                                   begin+(np.cumsum(b.heights)-b.heights)*b.width), 1)
+        place[b.index] = np.stack((b.symmetry, t['x'], t['y'], b.heights, np.full(len(t), b.width), begin+(np.cumsum(b.heights)-b.heights)*b.width), 1)
         begin += len(b.codes)
-    cells = torch.cat(cells)
+    cells, seen = torch.cat(cells), torch.cat(seen)
 
     def say(strip, boards):
         layout, t, at, index = strip.layout, boards.targets, place[boards.index], move(boards.index)
         turn = turns()[boards.symmetry, at[:, 0]]
         corner = (np.stack((t['x'], t['y']), 1)[:, None] @ turn)[:, 0]-at[:, 1:3]    # the board's first cell in the view
         p = torch.arange(len(strip), device=device)
-        x, y, xx, xy, yx, yy, width, height, stride, first = move(
+        x, y, xx, xy, yx, yy, height, stride, first = move(
             np.concatenate((corner, turn.reshape(-1, 4), at[:, 3:]), 1).astype(np.int32))[layout.sample].unbind(1)
         column, row = p % layout.width, layout.rows[p//layout.width, 3]
         x, y = x+column*xx+row*yx, y+column*xy+row*yy
-        drawn = (x >= 0) & (x < width) & (y >= 0) & (y < height)
-        inside = torch.where(drawn, cells[torch.where(drawn, first+y*stride+x, 0)], outside[index][layout.sample])
+        drawn = (x >= 0) & (x < stride) & (y >= 0) & (y < height)
+        cell = torch.where(drawn, first+y*stride+x, 0)
+        inside = torch.where(drawn & seen[cell], cells[cell], outside[index][layout.sample])
         inside = torch.where((strip.codes & LEGAL).ne(0), inside, 0)
         return inside, (1-layout.total(inside)).clamp_min(0), value[index]
     return say
@@ -176,7 +175,7 @@ def main():
         kept.clear()
     chunks, ahead = [np.sort(c) for c in np.array_split(rows, max(1, len(rows)//2048))], 8
     with ThreadPoolExecutor(6) as pool:
-        drawing = lambda chunk: pool.submit(draw, store, chunk, teachers[0].config.margin)
+        drawing = lambda chunk: pool.submit(draw, store, chunk, teachers[0].config.margin, teachers[0].config.near)
         drawn = [drawing(chunk) for chunk in chunks[:ahead]]
         for i, chunk in enumerate(chunks):
             drawn += [drawing(c) for c in chunks[i+ahead:i+ahead+1]]

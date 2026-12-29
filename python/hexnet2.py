@@ -3,7 +3,8 @@
 What changes against hexnet.HexNet:
   * The board is the box of the stones plus `margin` cells. With 5, every six-cell line through a stone fits in it, with 4
     every one through two; they hold 36% and 46% fewer cells than hexnet's box of all legal cells (8), and search policies
-    have 0.1% and 0.4% of their mass farther out. Legal cells outside share one far logit.
+    have 0.1% and 0.4% of their mass farther out. With `near` it is the cells within `margin` steps of a stone, another 31%
+    fewer with 4, for the same policies. Legal cells outside share one far logit.
   * Batch norms are replaced by Affine, a batch norm frozen to given statistics, so training and inference compute the
     same function and the samples of a batch do not interact.
   * hexstrip runs trunk and gradients as fused bf16 kernels over a strip of boards of any height.
@@ -43,6 +44,7 @@ class Config:
     policy_hidden: int = 32
     value_hidden: int = 128
     margin: int = 4               # cells drawn around the stones; hexnet's boards have 8
+    near: bool = False            # only the cells within `margin` steps of a stone, not their whole box
 
     def __post_init__(self):
         if self.channels % 32 or not self.pooled <= set(range(self.blocks)):
@@ -209,6 +211,8 @@ class HexNet2(nn.Module):
         planes = F.pad(planes != 0, (0, 1, 0, 1))
         crop = planes[:, 3]
         board = crop[:, :rows, :columns] & F.pad(crop[:, 2*d:h, 2*d:w], (0, 1, 0, 1))
+        if self.config.near:
+            board &= hexstrip.near(planes[:, 0] | planes[:, 1], self.config.margin)[:, d:d+rows, d:d+columns]
         codes = (planes[:, :, d:d+rows, d:d+columns]*self.bits[:, None, None]).sum(1, dtype=torch.uint8)*board
         layout = self._layout(b, rows, columns, planes.device)
         return Strip(layout, codes.flatten(), board.sum((1, 2)).clamp_min(1).float()), board, legal
@@ -285,11 +289,11 @@ def convert(source):
 
 
 @torch.no_grad()
-def keep(source, blocks, margin):
-    """`source` with only these of its blocks, on boards with `margin` cells around the stones. Training has to repair what is
-    lost; of a network of ten blocks the last four did little."""
+def keep(source, blocks, margin, near=False):
+    """`source` with only these of its blocks, on boards with `margin` cells around the stones, or only those `near` them.
+    Training has to repair what is lost; of a network of ten blocks the last four did little."""
     c, blocks, old = source.config, list(blocks), source.state_dict()
-    model = HexNet2(replace(c, blocks=len(blocks), pools=','.join(str(i) for i, b in enumerate(blocks) if b in c.pooled), margin=margin))
+    model = HexNet2(replace(c, blocks=len(blocks), pools=','.join(str(i) for i, b in enumerate(blocks) if b in c.pooled), margin=margin, near=near))
 
     def origin(name):
         first, *rest = name.split('.')
@@ -299,7 +303,7 @@ def keep(source, blocks, margin):
 
 
 @torch.no_grad()
-def grow(source, strip, channels, blocks, pools=(), policy_hidden=64, value_hidden=256, margin=5, seed=0):
+def grow(source, strip, channels, blocks, pools=(), policy_hidden=64, value_hidden=256, margin=5, near=False, seed=0):
     """A larger HexNet2 with the outputs of `source` on the same boards; evaluators and learners will draw `margin` cells
     around the stones. Its blocks spread evenly among the new ones; `pools` names blocks to pool besides source's. New
     channels and blocks read random features and write nothing yet; their norms take the statistics of `strip`, a batch of
@@ -311,7 +315,7 @@ def grow(source, strip, channels, blocks, pools=(), policy_hidden=64, value_hidd
     pooled = ','.join(map(str, sorted({at[i] for i in old.pooled} | set(pools))))
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
-        model = HexNet2(Config(c, blocks, pooled, policy_hidden, value_hidden, margin))
+        model = HexNet2(Config(c, blocks, pooled, policy_hidden, value_hidden, margin, near))
     both = torch.cat((torch.arange(c0), torch.arange(c0)+c))    # source's channels in pooled [mean, max] vectors
 
     def norm(target, origin):
@@ -360,7 +364,10 @@ def calibrate(model, strip, kept, final):
 
 
 def checkpoint(model):
-    return dict(schema=SCHEMA, config=asdict(model.config), state=model.state_dict())
+    config = asdict(model.config)
+    if not model.config.near:    # versions before this choice read the others
+        del config['near']
+    return dict(schema=SCHEMA, config=config, state=model.state_dict())
 
 
 def save_model(path, model):
