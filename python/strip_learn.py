@@ -541,11 +541,13 @@ class Learner:
 
     def train(self, steps=None, log_every=50, save_every=500, stop=lambda: False):
         """Finish the current cycle, or `steps` steps of it. The end of a cycle exports and validates the averaged weights,
-        and the next step begins another one, whose length may differ."""
+        and the next step begins another one, whose length may differ. The log of a new run begins with the source's losses."""
         s, store = self.s, replay.Store(self.s.store)
         feed, last = Feed(store, s, self.margins, self.at), math.inf if steps is None else self.at+steps
-        seen, skipped, waited, sums, t = 0, 0, 0., {}, time.time()
         try:
+            if self.at == 0:
+                self.log(validation=self.validate(store))
+            seen, skipped, waited, sums, t = 0, 0, 0., {}, time.time()
             while self.over < 1 and self.at < last and not stop():
                 w = time.time()
                 item = next(feed)
