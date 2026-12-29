@@ -1144,7 +1144,7 @@ struct Tree {
  // the leaf as visited; a playout reusing a transposed child's value leaves the child unchanged.
  void backup(Path& path,double value,bool fresh=true) {
   Node* child=path.leaf;
-  if(shared){++child->n;renew(*child);learn(*child);}
+  if(shared){if(fresh)++child->n;renew(*child);learn(*child);}
   else if(graph && fresh){++child->n;child->q=child->exact_winner>=0?(child->exact_winner==child->player?1:-1):child->n==1?value:child->q;learn(*child);}
   for(auto i=path.edges.rbegin();i!=path.edges.rend();++i){
    auto [node,index]=*i;auto& edge=node->work(index);
@@ -1247,7 +1247,8 @@ struct Tree {
     else if(edge.exact_winner>=0 && node->exact_winner<0){node->exact_winner=edge.exact_winner;node->distance=edge.distance-1;node->bound=edge.bound;}
     int winner=node->exact_winner;for(auto [parent,index]:path.edges)++parent->work(index).pending;path.round_slot=reserve_root(path.edges.front().second);path.round_id=reserved_round;backup(path,winner==node->player?1:-1);return -1;}
    // A transposed child already holds more visits than this edge: take its value without evaluating (MCGS).
-   if(graph && !shared && node->expanded && node->n>edge.visits){for(auto [parent,index]:path.edges)++parent->work(index).pending;path.round_slot=reserve_root(path.edges.front().second);path.round_id=reserved_round;backup(path,node->evaluation(),false);return -1;}
+   if(shared && node->expanded)current(*node);
+   if(graph && node->expanded && node->n>edge.visits){for(auto [parent,index]:path.edges)++parent->work(index).pending;path.round_slot=reserve_root(path.edges.front().second);path.round_id=reserved_round;backup(path,node->evaluation(),false);return -1;}
   }
   if(node->pending){if(!round_barrier || path.edges.empty())return 0;restart();continue;}
   break;
