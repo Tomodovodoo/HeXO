@@ -1116,12 +1116,12 @@ class GameGraphs(unittest.TestCase):
 
     def test_a_search_compares_moves_at_its_root_until_it_is_wide(self):
         """Each root gets exactly its simulations: all at the root itself while no root asks for more than
-        FOCUSED['most'], beyond that partly at the positions below it."""
+        its device's FOCUSED['most'], beyond that partly at the positions below it."""
         import play
         from hybrid_scheduler import SearchPool
         from neural_search import GameGraph
         bubble = self.engines.bubble(None)
-        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=32))
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=32)))
         for budgets, candidates, wide in (((16,), (8,), False), ((32, 4), (8, 4), False), ((64,), (16,), True),
                                           ((16, 64), (8, 8), True)):
             with self.subTest(budgets=budgets):

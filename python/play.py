@@ -66,10 +66,11 @@ PRESET_NAMES = list(PRESETS['bubble'])
 TURN_MS = dict(GPU=dict(lightning=120, quick=150, standard=300, strong=480, deep=500),
                CPU=dict(lightning=750, quick=850, standard=1700, strong=3100, deep=6600))
 # How a Bubble search spends its simulations (see `search`, docs/play.md), in slices of `quantum`. Up to `most` a stone they
-# all compare the position's best moves, and a visit knows nearly all before it. A larger search keeps the network busy:
-# `views` positions at once, root candidates drawn anew for each slice, a whole halving round in flight.
+# all compare the position's best moves, and a visit knows nearly all before it. A larger search keeps a GPU busy: `views`
+# positions at once, root candidates drawn anew for each slice, a whole halving round in flight. A CPU gains nothing by it.
 PUCT = dict(puct=1.8, urgency=.7)
-FOCUSED = dict(most=1024, quantum=128, views=1, samples=8, tree=dict(PUCT, round_barrier=False, gumbel_scale=0.))
+FOCUSED = dict(most=dict(cuda=1024, cpu=65536), quantum=128, views=1, samples=8,
+               tree=dict(PUCT, round_barrier=False, gumbel_scale=0.))
 WIDE = dict(quantum=32, views=8, samples=16, tree=dict(PUCT, round_barrier=True, gumbel_scale=1.))
 PROOF_BUDGET = .1  # share of the owner's time its proof frontier may take (ProofLoop owner_budget)
 SEEDS = itertools.count(1740)  # owner seeds: repeated searches of a position draw new root samples
@@ -1241,8 +1242,8 @@ def frontier_facts(records):
 def search(bubble, roots, proofs=None, watch=lambda n: None, live=None, stamps=False, ms=None):
     """Hybrid scheduler work on the game graphs of `roots` ([(graph, simulations)], each graph at its root), in one
     SearchPool whose games share `bubble`'s packed network batches. Each graph's native owner completes
-    `simulations` simulations, all at its root when no root asks for more than FOCUSED['most'], else as WIDE says: its
-    views are the root and positions at most 8 placements below it. With `proofs` (shared
+    `simulations` simulations, all at its root when no root asks for more than its device's FOCUSED['most'], else as
+    WIDE says: its views are the root and positions at most 8 placements below it. With `proofs` (shared
     hybrid_scheduler.ProofWorkers) each owner also runs a proof frontier on those workers, at most PROOF_BUDGET of
     the owner's time. `watch(n)` receives the network rows launched since its last call and may raise Cancelled, which
     ends every search; while it returns True the network work waits and the proofs go on. `live(frame)` receives the
@@ -1259,7 +1260,7 @@ def search(bubble, roots, proofs=None, watch=lambda n: None, live=None, stamps=F
     evaluator = bubble.scheduler()
     histories = [[list(p) for p in graph.history] for graph, _ in roots]
     budgets = [simulations for _, simulations in roots]
-    shape = FOCUSED if max(budgets) <= FOCUSED['most'] else WIDE
+    shape = FOCUSED if max(budgets) <= FOCUSED['most'][evaluator.device.type] else WIDE
     quantum = shape['quantum']
     if shape is WIDE:   # a pool shares its quantum: leave the smallest budget work after its first root comparison
         quantum = max(4, min(quantum, min(budgets) // 2))

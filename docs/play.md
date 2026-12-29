@@ -307,17 +307,26 @@ decides how they are spent (`FOCUSED` and `WIDE` in `python/play.py`).
 Up to 1,024 simulations a stone, every level but Dangerous, a search is focused. All its simulations go to the
 position itself, in slices of 128 that compare the network's eight best moves by sequential halving. One visit
 layer ends before the next begins, so at most eight simulations are in flight and each knows the results of nearly
-all before it. Nothing is drawn at random.
+all before it. Nothing is drawn at random. On a CPU server, where a batch takes about as long as its rows, every search
+is focused.
 
-A larger search, Dangerous or any under Time, has to keep the GPU's batches full, so it is wide. It spreads over up
+A larger search on a GPU, Dangerous or any under Time, has to keep the batches full, so it is wide. It spreads over up
 to eight views: the position itself and positions below it that its own evidence ranks, at most eight placements
 down. Each view searches in slices of 32 simulations, draws up to 16 root candidates anew for each, and has a whole
 halving round in flight at once. The simulations of a wide search are neural work spent around its position, not
 visits at the root alone. In both, PUCT selects below the root ([neural-search.md](neural-search.md)).
 
-At 1,024 simulations a focused search beat a wide one without PUCT by 96 Elo [61, 133] and asked for 474 evaluations a
-stone instead of 753; PUCT gained the wide one 33 [6, 60]. Both are matches of 200 and 300 pairs of games with a small
-network on the CPU.
+Matches of a small network on the CPU, focused against wide with as many simulations (95 percent):
+
+| Simulations a stone | Elo of the focused search | Pairs of games | Evaluations a stone, focused and wide |
+|---|---|---|---|
+| 16 | +38 [25, 51] | 1,200 | 13, 14 |
+| 64 | +78 [61, 95] | 800 | 43, 51 |
+| 256 | +131 [107, 157] | 400 | 151, 203 |
+| 1,024 | +96 [61, 133] | 200 | 474, 753 |
+| 4,096 | -17 [-84, 49] | 42 | 1,333, 2,345 |
+
+The wide side had PUCT only at 4,096 simulations. At 1,024 PUCT is worth 33 Elo [6, 60] to it (300 pairs).
 
 The largest budget among pooled positions decides for all of them, and the batches of every view and position share
 one queue of up to 128 rows. A wide pool sizes its slices so that the smallest budget has work left after its first
