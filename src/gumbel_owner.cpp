@@ -69,7 +69,7 @@ struct Owner {
  Owner(Tree& source,int capacity,int q,int count,int depth,uint64_t work,double ms,uint64_t seed,void* common=nullptr,int samples=16):owned_feed(common?nullptr:hxgf_new(capacity)),feed(common?common:owned_feed.get()),game(source.state),rng(seed),quantum(q),max_views(count),max_depth(depth),sample_limit(samples),work_limit(work),time_limit_ms(ms),started(std::chrono::steady_clock::now()){
   if(!source.shared || !feed || q<4 || count<1 || count>64 || depth<1 || depth>32 || !std::isfinite(ms) || ms<0 || (!work && !ms))throw std::runtime_error("Invalid native owner limits");
   if(game->scheduler_owner)throw std::runtime_error("Game already has a native owner");
-  for(auto& [key,weak]:game->nodes)if(auto n=weak.lock())if(n->pending)throw std::runtime_error("Game has external pending neural work");
+  for(const auto& node:game->store)if(node->pending)throw std::runtime_error("Game has external pending neural work");
   focus=source.board.cells;views.reserve(max_views);
   View root;root.tree=std::make_unique<Tree>(rng(),game);root.tree->shared=root.tree->graph=true;
   root.tree->scheduler_owned=true;root.tree->configure(source);
@@ -170,7 +170,7 @@ struct Owner {
    const double value=relevance/(1.+.05*double(i-begin));
    if(auto* c=candidates.find(key)){if(!c->active){c->solver=true;c->relevance=std::max(c->relevance,value);}continue;}
    if(candidates.size()>=16384)break;
-   auto found=game->nodes.find(key);if(found!=game->nodes.end())if(auto node=found->second.lock())if(node->exact_winner>=0)break;
+   if(const auto* node=game->find(key);node && node->exact_winner>=0)break;
    if(line<0){line=int(lines.size());lines.push_back(history);}
    auto& c=candidates[key];c.depth=depth;c.solver=true;c.relevance=value;c.line=line;c.stones=int(i);c.action=history[i];++added;
   }
@@ -184,7 +184,7 @@ struct Owner {
    for(auto& c:candidates){if(c.depth==0 || (c.depth>max_depth && !c.solver) || c.active || c.settled)continue;
     // A newly exact leader triggers one complete refresh, not one rescan for
     // each proven candidate. Ordinary allocations need no per-candidate lookup.
-    if(refresh)if(auto n=game->nodes.find(c.key);n!=game->nodes.end())if(auto node=n->second.lock())if(node->exact_winner>=0){c.settled=true;continue;}
+    if(refresh)if(const auto* node=game->find(c.key);node && node->exact_winner>=0){c.settled=true;continue;}
     double age=double(allocations-c.last+1);double x=explore?age/std::sqrt(1.+c.completed):c.relevance*(1.+std::min(16.,age/16.))/std::sqrt(c.cost*(1.+double(c.completed)/quantum));
     // The key breaks ties, so the schedule does not depend on the list's order.
     if(x>score || (x==score && (c.key.a<best->key.a || (c.key.a==best->key.a && c.key.b<best->key.b)))){score=x;best=&c;}
@@ -193,7 +193,7 @@ struct Owner {
    // Only admission needs graph evidence. An exact verdict cannot become
    // unknown in this owner's fixed game; estimates and failed proofs do not
    // settle a candidate. Keep every unresolved candidate available.
-   if(auto n=game->nodes.find(best->key);n!=game->nodes.end())if(auto node=n->second.lock())if(node->exact_winner>=0){best->settled=true;refresh=true;continue;}
+   if(const auto* node=game->find(best->key);node && node->exact_winner>=0){best->settled=true;refresh=true;continue;}
    return best;
   }
  }

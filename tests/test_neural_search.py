@@ -964,7 +964,7 @@ class SharedGraph(unittest.TestCase):
                 result = graph.search(32, root_samples=8, batch_size=16)
                 memory = graph.memory()
                 # A move, its logit and its state's number take ten bytes; the rest pays for the states of visited moves.
-                self.assertLessEqual(memory['bytes'], 32*memory['edges'], memory)
+                self.assertLessEqual(memory['bytes'], 2048*memory['nodes']+32*memory['edges'], memory)
                 self.assertEqual(edge_bytes()-before, memory['bytes'])
                 graph.advance(tuple(int(v) for v in result['action']))
         finally:

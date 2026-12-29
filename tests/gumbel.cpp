@@ -115,9 +115,10 @@ int main(){
  }
  // A discarded node leaves every index at once, also outside an eviction as when the archive discards it.
  {gumbel::Tree t(29);assert(hxg_share(&t,64));t.root_at({{0,0},{1,0}});t.root_at({});
-  const auto [position,context]=gumbel::keys(std::vector<Cell>{{0,0},{1,0}});assert(t.nodes.contains(context) && t.positions.contains(position) && !t.state->continuations.empty());
-  {auto node=t.store.at(context);t.store.erase(context);t.discard(node);}
-  assert(!t.nodes.contains(context) && !t.positions.contains(position) && t.state->continuations.empty());
+  const auto [position,context]=gumbel::keys(std::vector<Cell>{{0,0},{1,0}});auto* node=t.state->find(context);
+  assert(node && t.state->holds(position) && t.store.size()==2 && t.state->memory->index.size()==5);   // the empty board has no predecessor
+  t.discard(t.state->release(*node));
+  assert(!t.state->find(context) && !t.state->holds(position) && t.store.size()==1 && t.state->memory->index.size()==2);
  }
  // Stored continuations reconnect through both legal orders of a turn, but
  // rule-position identity alone cannot alias different neural turn inputs.
@@ -246,7 +247,7 @@ int main(){
   t.root_at({{0,0}});assert(b->dormant && c->dormant);
   {gumbel::Tree view(11,t.state);view.shared=view.graph=true;view.root_at({{0,0},{1,0},{2,0}});view.begin(4,2);
    assert(!b->dormant && t.state->pinned(b.get()));t.evict();t.trim_archive();
-   assert(t.nodes.at(b->context).lock()==b && t.state->pinned(b.get()));
+   assert(t.state->find(b->context)==b.get() && t.state->pinned(b.get()));
   }
   t.evict();assert(b->dormant && c->dormant);
   c->exact_winner=1;c->distance=3;t.learn(*c);t.revise(*c);
@@ -285,7 +286,7 @@ int main(){
   }
   visit(t,{{0,0},{4,0},{5,0},{1,0}});t.evict();t.trim_archive();assert(!t.state->archive->contexts.contains(b->context));
   // New conflicts arriving from the active store are discarded on insertion.
-  assert(!t.store.contains(b->context) && !b->dormant);
+  assert(!t.state->find(b->context) && !b->dormant);
  }
  // Sparse selection maximizes the complete legal stable-softmax score. Cold
  // mass remains available after dominant priors are refuted, including weights
@@ -445,7 +446,7 @@ int main(){
   t.settle(*peer);t.learn(*peer);assert(peer->exact_winner==1 && peer->distance==9 && !peer->bound);
   // With the peer alive, and after it is gone (the shared outcome keeps the per-move resistances).
   for(bool alive:{true,false}){
-   gumbel::Tree u(0);u.graph=true;u.outcomes=t.outcomes;if(alive)u.positions=t.positions;
+   gumbel::Tree u(0,alive?t.state:std::make_shared<gumbel::GameStore>());u.graph=true;if(!alive)u.outcomes=t.outcomes;
    for(auto c:std::vector<Cell>{{0,0},{1,0},{3,0},{0,1},{0,2},{2,0},{4,0}})u.advance(c);
    assert(u.root->exact_winner==1 && !u.root->expanded);
    u.begin(4,2);fulfill(u,u.request());
