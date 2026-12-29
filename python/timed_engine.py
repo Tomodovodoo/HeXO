@@ -578,6 +578,10 @@ def _worker(connection, cancellation, config):
                     milliseconds=(time.monotonic()-started)*1000,
                     incremental_bytes=player.evaluator.graph.incremental_reserved_bytes,
                     budget_exhausted=player.evaluator.graph.budget_exhausted)
+            elif hasattr(player.evaluator.model, 'launch'):
+                started = time.monotonic()
+                player.evaluator.model.engine.prepare(player.evaluator.model)
+                identity['kernel_preparation'] = dict(milliseconds=(time.monotonic()-started)*1000)
             search_limits = {name: value for name, value in search.items() if name in SEARCH}
             search_limits['simulations'] = search.get('max_simulations', search.get('simulations'))
             search_limits['proof_workers'], search_limits['proof_budget'] = proof_settings(solver)

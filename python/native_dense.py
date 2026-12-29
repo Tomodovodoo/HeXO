@@ -140,8 +140,16 @@ class Forward:
     def __init__(self, evaluator, rows):
         self.evaluator, self.rows = evaluator, rows
         self.staging = take_staging(evaluator)
-        self.chunks, self.event = [], None
+        self.chunks, self.strips, self.event = [], [], None
         self.costs, self.observations = None, {}
+
+    def fence(self):
+        """Let the batch complete when the GPU has passed this point of the current stream."""
+        if self.evaluator.cuda:
+            event = torch.cuda.Event(blocking=True)
+            event.record()
+            self.event = event
+        return self
 
     def release(self):
         if self.evaluator.cuda and self.event is None:
@@ -156,6 +164,7 @@ class Forward:
                     _quarantined.append(self)
                 raise
         self.chunks.clear()
+        self.strips.clear()
         self.observations.clear()
         if self.staging is not None:
             self.evaluator.free.append(self.staging)
@@ -167,6 +176,8 @@ class Forward:
         try:
             if self.event is not None:
                 self.event.synchronize()
+            for decode in self.strips:
+                decode()
             for index, start, output in self.chunks:
                 began = time.perf_counter() if index in self.observations else 0.
                 self.rows.decode(index, start, output.numpy())
@@ -196,7 +207,11 @@ def submit(evaluator, rows, max_cells=48*48*48):
             return flight
     handle = Forward(evaluator, rows)
     copy_predictions = getattr(evaluator, 'copy_predictions', None)
+    launch = getattr(getattr(evaluator, 'model', None), 'launch', None)
     try:
+        if launch is not None:    # hexnet2 takes tight strips instead of canvases
+            handle.strips = launch(rows, handle.staging)
+            return handle.fence()
         graph = evaluator.graph
         if evaluator.cuda and graph is not None and getattr(evaluator, 'packing_adaptive', True):
             costs = getattr(graph, 'packing_costs', None)
@@ -256,20 +271,14 @@ def submit(evaluator, rows, max_cells=48*48*48):
                 handle.chunks.append((index, start, target))
             if index in handle.observations:
                 handle.observations[index][3].record()
-        if evaluator.cuda:
-            event = torch.cuda.Event(blocking=True)
-            event.record()
-            handle.event = event
-        return handle
+        return handle.fence()
     except BaseException as error:
         # A failure may follow an asynchronous copy. Do not recycle its host buffer early.
         if handle not in _quarantined:
             _quarantined.append(handle)
         try:
-            if evaluator.cuda and not getattr(error, 'gpu_unfenced', False):
-                event = torch.cuda.Event(blocking=True)
-                event.record()
-                handle.event = event
+            if not getattr(error, 'gpu_unfenced', False):
+                handle.fence()
             handle.close()
         except BaseException as cleanup_error:
             if hasattr(error, 'add_note'):

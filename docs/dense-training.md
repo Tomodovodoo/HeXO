@@ -1,6 +1,6 @@
 # Training
 
-The learner (`python/dense_learn.py`) trains HexNet on the actors' game shards. Every setting is a field of the dataclasses in `python/dense_config.py`, saved in the run's `config.json`; a flag on the command line overrides it for that process only. Start a run with `python python/bubble.py train`, as in the README.
+The learner (`python/dense_learn.py`) trains HexNet on the actors' game shards. Every setting is a field of the dataclasses in `python/dense_config.py`, saved in the run's `config.json`; a flag on the command line overrides it for that process only. Start a run with `python python/bubble.py train`, as in the README. A run whose network is a [strip network](strip-networks.md) trains with `python/strip_live.py` instead, which `bubble.py train` picks by itself; this page describes HexNet's learner.
 
 ## A short CPU run
 

@@ -57,6 +57,12 @@ for name, result, args in (
                          C.c_uint64, C.c_double, C.c_int, C.c_int, C.c_double, C.c_double, C.c_double, C.c_uint64]),
 ):
     bind('hxb_'+name, result, *args)
+FALLBACK = C.CFUNCTYPE(C.c_int, C.c_uint64, C.c_int, ptr, C.c_int)
+for name, result, args in (
+    ('new', ptr, [ptr, C.c_int, FALLBACK]), ('engine', C.c_int, [ptr, C.c_int, ptr]), ('start', C.c_int, [ptr]),
+    ('check', C.c_int, [ptr]), ('counts', None, [ptr, ptr]), ('stop', None, [ptr]), ('free', None, [ptr]),
+):
+    bind('hxl_'+name, result, *args)
 bind('hxp_new', ptr, ptr, ptr, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int)
 bind('hxp_join', ptr, ptr, ptr, C.c_int, C.c_int, C.c_int, C.c_int)
 bind('hxp_budget', C.c_int, ptr, C.c_double)
@@ -544,13 +550,105 @@ class SearchPool:
             self._ptr = None
 
 
+class _NativeLauncher:
+    """src/inference_launcher.cpp for an InferenceService: its threads launch, decode and complete the batches of models with
+    a flat engine. `compute` does a batch that no engine takes; an error there or in the threads cancels the service."""
+
+    def __init__(self, service):
+        def compute(token, model, pointer, count):
+            from native_dense import PackedRows, submit
+            rows = PackedRows.from_native(pointer, count)
+            try:
+                submit(service.models[model], rows).collect()
+                checked(native.hxb_complete_rows(service.ptr, token, rows.ptr))
+                return 1
+            except BaseException as error:
+                self.error = error
+                return 0
+            finally:
+                rows.ptr = None    # the launcher frees it
+        self.error, self.callback = None, FALLBACK(compute)
+        self.ptr = native.hxl_new(service.ptr, service.batch_size, self.callback)
+        for model, evaluator in enumerate(service.models):
+            self.engine(model, evaluator)
+
+    def engine(self, model, evaluator):
+        flat = getattr(evaluator, 'flat', None)
+        checked(native.hxl_engine(self.ptr, model, None if flat is None else flat.ptr))
+
+    def start(self):
+        checked(native.hxl_start(self.ptr))
+
+    def counts(self):
+        out = np.zeros(2, np.uint64)
+        native.hxl_counts(self.ptr, out.ctypes.data)
+        return out.astype(int)
+
+    def stop(self):
+        """Land every flight and join the threads; returns what failed, if anything."""
+        native.hxl_stop(self.ptr)
+        return self.failure()
+
+    def failure(self):
+        if self.error is None and not native.hxl_check(self.ptr):
+            self.error = RuntimeError(native.hxg_error().decode())
+        return self.error
+
+    def close(self):
+        native.hxl_free(self.ptr)
+        self.ptr = None
+
+
+class _ThreadLauncher:
+    """InferenceService.pump() on a thread, for networks that run on their modules."""
+
+    def __init__(self, service):
+        import threading
+
+        def run():
+            try:
+                while not self.halt.is_set():
+                    calls = service.calls
+                    service.pump()
+                    if not service.pending and service.calls==calls:
+                        # take() returns at once while root events wait for the
+                        # caller, so an idle pump must not spin.
+                        self.halt.wait(.01 if service.done() else .001)
+            except BaseException as error:
+                self.error = error
+                service.cancel()
+        self.error, self.halt = None, threading.Event()
+        self.thread = threading.Thread(target=run, name='inference-launcher', daemon=True)
+
+    def engine(self, model, evaluator):
+        pass
+
+    def start(self):
+        self.thread.start()
+
+    def counts(self):
+        return 0, 0    # take() counts them
+
+    def stop(self):
+        self.halt.set()
+        self.thread.join()
+        return self.error
+
+    def failure(self):
+        return self.error
+
+    def close(self):
+        pass
+
+
 class InferenceService:
     """Native independent producers feeding one model-keyed GPU batch service.
 
-    Pools and their source graphs are exclusively owned until close(). Python
-    only launches/collects immutable packed batches. Producer threads install
-    prediction and proof messages into their own graphs. Fixed-work mode stays
-    available with ms=0; interactive comparisons use a common clock.
+    Pools and their source graphs are exclusively owned until close(). Batches
+    are immutable, and launch() keeps them running on threads of their own.
+    Producer threads install prediction and proof messages into their own
+    graphs. Fixed-work mode stays available with ms=0; interactive comparisons
+    use a common clock.
     """
     def __init__(self, pools, evaluators, *, batch_size=128, quantum=64, pending=2,
                  merge_cells=32768, latency_ms=.2, flights=2, profile=False, interleave_feedback=False, progress=False,
@@ -597,6 +695,8 @@ class InferenceService:
             self.model_versions.append(evaluator.model_version)
             self.models.append(evaluator)
         model = self.model_versions.index(evaluator.model_version)
+        if self._launcher is not None:
+            self._launcher.engine(model,evaluator)
         status = native.hxb_attach(self.ptr,pool.ptr,model)
         if not status:
             if added:
@@ -700,47 +800,45 @@ class InferenceService:
         source.ptr = None
 
     def launch(self):
-        """Run pump() on a launcher thread until pause() or close().
+        """Keep launching and collecting forwards on other threads until pause() or close().
 
-        The caller then never pumps itself: forwards keep launching and
-        collecting while it handles events. A launcher failure cancels the
-        service and is raised by the next event(), wait() or pause().
+        The caller then never pumps itself and only handles events. The threads
+        are native, and wait for no Python thread, when every network has a flat
+        engine. A failure there cancels the service and is raised by the next
+        event(), wait() or pause().
         """
-        import threading
         if self._launcher is not None:
             raise ValueError('The inference launcher is already running')
+        flat = all(getattr(m, 'flat', None) is not None for m in self.models if m is not None)
         self.ptr
-        halt = threading.Event()
-        def run():
-            try:
-                while not halt.is_set():
-                    calls = self.calls
-                    self.pump()
-                    if not self.pending and self.calls==calls:
-                        # take() returns at once while root events wait for the
-                        # caller, so an idle pump must not spin.
-                        halt.wait(.01 if self.done() else .001)
-            except BaseException as error:
-                self._failure = error
-                self.cancel()
-        thread = threading.Thread(target=run, name='inference-launcher', daemon=True)
-        self._launcher = thread, halt
-        thread.start()
+        self._launcher = (_NativeLauncher if flat else _ThreadLauncher)(self)
+        self._launcher.start()
+
+    def batches(self):
+        """(batches launched so far, those of `batch_size` rows)."""
+        calls, full = self._launcher.counts() if self._launcher is not None else (0, 0)
+        return self.calls+int(calls), self.full_calls+int(full)
+
+    def _join(self):
+        """Land the launcher's flights and end it."""
+        launcher = self._launcher
+        self._failure = launcher.stop() or self._failure
+        self.calls, self.full_calls = self.batches()
+        self._launcher = None
+        launcher.close()
 
     def _halt(self):
         """Join the launcher; True when one was running."""
         if self._launcher is None:
             return False
-        thread, halt = self._launcher
-        halt.set()
-        thread.join()
-        self._launcher = None
+        self._join()
         self._raise()
         return True
 
     def _raise(self):
-        if self._failure is not None:
-            raise self._failure
+        failure = self._failure or self._launcher and self._launcher.failure()
+        if failure:
+            raise failure
 
     def wait(self, ms):
         """Block up to `ms` for a root event; True when one is ready."""
@@ -969,10 +1067,7 @@ class InferenceService:
         if self._ptr:
             self.cancel()
             if self._launcher is not None:
-                thread, halt = self._launcher
-                halt.set()
-                thread.join()
-                self._launcher = None
+                self._join()
             failure = None
             for token, handle in tuple(self.pending):
                 try:

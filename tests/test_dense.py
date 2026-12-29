@@ -8,6 +8,7 @@ import dataclasses
 import gc
 from dataclasses import asdict, replace
 import hashlib
+import io
 import json
 import math
 import multiprocessing
@@ -32,6 +33,7 @@ from torch.nn import functional as F
 from hexo import Game, library
 import hexcrop
 import hexnet
+import dense_audit
 import dense_config
 import dense_data
 import dense_bootstrap
@@ -1282,6 +1284,58 @@ class FusedCudaTests(unittest.TestCase):
         self.assertIsInstance(flight, native_dense.Forward)
         check(wide, flight, .1)
 
+    def test_native_launcher_runs_until_pause_and_leaves_wide_boards_to_the_modules(self):
+        from hybrid_scheduler import InferenceService, _NativeLauncher
+        from tests.test_neural_search import HybridScheduler
+        import native_dense
+        torch.manual_seed(3073)
+        evaluator = hexnet.DenseEvaluator(hexnet.HexNet(hexnet.HexNetConfig(blocks=2)).eval(), 'cuda', 'scheduler', flat=True)
+        self.addCleanup(evaluator.flat.close)
+        wide = [list(move) for move in line_history(26)]
+        histories = [[[0, 0], [1, r]] for r in range(-2, 2)]+[wide]
+        pool = HybridScheduler.pool(self, [HybridScheduler.graph(self, h) for h in histories], views=1, work=8)
+        service = InferenceService([pool], [evaluator], batch_size=8, quantum=64)
+        self.addCleanup(service.close)
+        service.start(continuous=True)
+
+        def search(tokens, extend, games):
+            for game in games:
+                service.retarget(0, game, histories[game]+extend, expected=tokens.get(game, 0), work=8, views=1)
+            events, end = [], time.monotonic()+PATIENCE
+            while len(events) < len(games) and time.monotonic() < end:
+                service.wait(100.)
+                while (event := service.event()) is not None:
+                    events.append(event)
+            self.assertEqual(sorted(e['game'] for e in events), sorted(games))
+            self.assertTrue(all(e['completed'] == 8 for e in events))
+            return {e['game']: e['token'] for e in events}
+        with unittest.mock.patch.object(native_dense, 'submit', wraps=native_dense.submit) as modules:
+            service.launch()
+            self.assertIsInstance(service._launcher, _NativeLauncher)
+            tokens = search({}, [], range(4))
+            modules.assert_not_called()    # nothing passed through Python
+            tokens |= search(tokens, [], [4])
+            modules.assert_called()
+        launched, (batches, _) = evaluator.flat.stats()['rows'], service.batches()
+        self.assertGreater(min(launched, batches), 0)
+        service.pause()
+        service.retarget(0, 0, histories[0]+[[3, 0]], expected=tokens[0], work=8, views=1)
+        self.assertFalse(service.wait(50.))
+        self.assertEqual((evaluator.flat.stats()['rows'], service.batches()[0]), (launched, batches))
+        service.resume()
+        self.assertTrue(service.wait(10000.))
+        self.assertGreater(service.batches()[0], batches)
+        self.assertEqual(service.event()['game'], 0)
+        with unittest.mock.patch.object(native_dense, 'submit', side_effect=RuntimeError('forward failed')):
+            side = 1 if len(wide) % 2 else -1
+            service.retarget(0, 4, wide+[[0, side]], expected=tokens[4], work=8, views=1)
+            with self.assertRaisesRegex(RuntimeError, 'forward failed'):
+                end = time.monotonic()+PATIENCE
+                while time.monotonic() < end:
+                    service.wait(50.)
+        service.close()
+        self.assertEqual((service.stats()['pending_rows'], service.stats()['inflight_batches']), (0, 0))
+
     def test_play_searches_on_the_flat_engine_where_the_network_allows(self):
         import hexnet_flat
         from play import Bubble
@@ -2458,6 +2512,75 @@ class DenseDataTests(unittest.TestCase):
                 self.assertEqual(t['exact'], 0.)
                 self.assertEqual(t['value'], dense_data.episode_value_targets(e, .9, False, .9)[0][ply])
                 self.assertEqual(t['value'] == won, ply == len(moves)-1)
+
+    def audited_run(self, run):
+        """One shard whose saved predictions are a small network's own, except the values of rows 3 and 9 of its first
+        game and the recorded search prior of row 2 of its second."""
+        torch.manual_seed(3)
+        net = hexnet.HexNet(TINY).eval()
+        folder = run/'checkpoints'/'main'/'000100'
+        folder.mkdir(parents=True)
+        hexnet.save_model(folder/'ema.pt', net)
+        sha, evaluator = dense_audit.digest(folder/'ema.pt'), hexnet.DenseEvaluator(net, device='cpu')
+        moves, episodes, rows = winning_game(), [], []
+        for g, line in enumerate((moves, moves[:8])):
+            e, own = episode_rows(line, 0 if g == 0 else -1, [.01*(t+1) for t in range(len(line))], np.random.default_rng(g))
+            answers = evaluator.evaluate([line[:t] for t in range(len(line))])
+            values = [float(a['q'][0]) for a in answers]
+            for r, a in zip(own, answers):
+                r.update(game=g, surprise=dense_selfplay.policy_surprise(r['policy'].astype(np.float64), a['logits']))
+            if g == 0:
+                for t in (3, 9):
+                    values[t] += -.5 if values[t] > 0 else .5
+            else:
+                own[2]['surprise'] += .5
+            episodes.append(dict(e, actor=sha, network_values=values)); rows += own
+        dense_data.write_shard(run/'shards'/'000001', dict(actor_sha256=sha), episodes, rows)
+        return run/'shards'/'000001'
+
+    def test_audit_finds_exactly_the_predictions_of_other_positions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp); path = self.audited_run(run)
+            before = {f.name: f.read_bytes() for f in path.iterdir()}
+            cache, models = dense_data.index_dir(run), dense_audit.Models(run, 'cpu', 4)
+            self.assertEqual(dense_audit.audit(path, cache, models), dict(checked=20, unknown_actor=0, rows=[3, 9, 14]))
+            self.assertEqual(dense_audit.audit(path, cache, models, pick=lambda n: np.arange(4)),
+                             dict(checked=4, unknown_actor=0, rows=[3]))
+            models.paths.clear()
+            self.assertEqual(dense_audit.audit(path, cache, models), dict(checked=0, unknown_actor=20, rows=[]))
+            command = ['dense_audit', '--run', tmp, '--shards', '5', '--device', 'cpu']
+            with contextlib.redirect_stdout(io.StringIO()):
+                with unittest.mock.patch.object(sys, 'argv', command):
+                    dense_audit.main()
+                self.assertFalse((run/'quarantine').exists())
+                with unittest.mock.patch.object(sys, 'argv', command+['--write']):
+                    dense_audit.main()
+            self.assertEqual({f.name: f.read_bytes() for f in path.iterdir()}, before)
+            self.assertEqual(dense_data.quarantined(run, '000001', dense_data.manifest(path)['files']).tolist(), [3, 9, 14])
+
+    def test_quarantined_rows_leave_training_and_the_targets_of_their_neighbours(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp); path = self.audited_run(run)
+            plain = dense_data.ReplayWindow(run, capacity_rows=1000)
+            target = dense_data.quarantine_path(run, '000001'); target.parent.mkdir()
+            found = dict(rows=[3, 9, 14], files=dense_data.manifest(path)['files'])
+            target.write_text(json.dumps(found), encoding='utf-8')
+            window = dense_data.ReplayWindow(run, capacity_rows=1000)
+            self.assertEqual([i for _, i in window.index], [i for _, i in plain.index if i not in (3, 9, 14)])
+            self.assertEqual(window.total_rows, plain.total_rows)
+            for i in range(20):
+                ours, theirs = window.ref('000001', i), plain.ref('000001', i)
+                hidden = {3, 9} if i < 12 else {2}
+                self.assertEqual(ours.episode, dict(theirs.episode, root_values=[
+                    None if t in hidden else v for t, v in enumerate(theirs.episode['root_values'])]))
+                following = window.following(ours)
+                self.assertEqual(following and following.index, None if i in (2, 8, 11, 13, 19) else i+1)
+            drawn = {ref.index for seed in range(50) for ref in window.sample(np.random.default_rng(seed), 16)}
+            self.assertFalse(drawn & {3, 9, 14})
+            dense_data.examples(window, [window.ref('000001', i) for _, i in window.index], np.random.default_rng(0), outcome_lam=.9)
+            target.write_text(json.dumps(dict(found, files={})), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'does not match its shard'):
+                dense_data.ReplayWindow(run, capacity_rows=1000)
 
     def test_shards_without_proofs_load(self):
         """Rows without `proven` and a manifest without the proof counts: no exact label, outcome weight kept."""
