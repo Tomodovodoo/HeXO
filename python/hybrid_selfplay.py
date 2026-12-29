@@ -623,7 +623,7 @@ class ActorEngine:
 
     def account(self):
         service = self.engine.service
-        current = (service.stats()['launched_rows'],service.calls,service.full_calls)
+        current = (service.stats()['launched_rows'],*service.batches())
         a,b,c = (x-y for x,y in zip(current,self.accounted))
         self.evals += a;self.calls += b;self.full_calls += c
         self.accounted = current

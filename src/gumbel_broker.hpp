@@ -510,15 +510,18 @@ struct Broker {
   std::unique_lock lock(mutex);wake.wait_for(lock,std::chrono::milliseconds(1),[&]{return cancelled || producer.worker_request || !producer.completed.empty() || commands_ready(producer) || (producer.pool.proof_ready && producer.pool.proof_ready(producer.pool.proof_owner));});
  }
  bool done_locked()const{return started && std::all_of(producers.begin(),producers.end(),[](const auto& p){return !p || p->done;}) && flights.empty();}
- int take(int limit,double wait_ms,uint64_t* token,int* model,void** snapshot){
+ // The rows of the next device batch, packed; 0 after `wait_ms`, or earlier while root events wait for a caller that
+ // handles them too.
+ int take(int limit,double wait_ms,uint64_t* token,int* model,void** snapshot,bool events_too=true){
   if(limit<1 || limit>1024 || !std::isfinite(wait_ms) || wait_ms<0 || wait_ms>1000)throw std::runtime_error("Invalid service batch request");
   auto until=Clock::now()+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(wait_ms));
   std::unique_lock lock(mutex);
+  const auto called=[&]{return events_too && !events.empty();};
   for(;;){
    if(!error.empty())throw std::runtime_error(error);
    if(cancelled || paused)return 0;
    if(profile_enabled)sample_admission(limit,Clock::now());
-   if(flights.size()>=size_t(flight_limit)){if(!events.empty() || !wait_ms || Clock::now()>=until)return 0;wake.wait_until(lock,until);continue;}
+   if(flights.size()>=size_t(flight_limit)){if(called() || !wait_ms || Clock::now()>=until)return 0;wake.wait_until(lock,until);continue;}
    if(auto* queue=oldest()){
     const int selected=queue->rows.front()->key.model;
     auto due=queue->rows.front()->queued+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(latency_ms));
@@ -547,9 +550,9 @@ struct Broker {
     // Control events do not wait for a batch that is accumulating behind
     // an existing flight. An idle queue has already dispatched above.
     if(profile_enabled)++schedule[14];
-    if(!events.empty() || !wait_ms)return 0;wake.wait_until(lock,std::min(until,due));
+    if(called() || !wait_ms)return 0;wake.wait_until(lock,std::min(until,due));
    }else{
-    if(!events.empty() || done_locked() || Clock::now()>=until)return 0;wake.wait_until(lock,until);
+    if(called() || done_locked() || Clock::now()>=until)return 0;wake.wait_until(lock,until);
    }
   }
  }
@@ -852,6 +855,8 @@ HX_API int hxb_paused(void* p){try{return static_cast<inference::Broker*>(p)->fe
 HX_API uint64_t hxb_installed(void* p){return static_cast<inference::Broker*>(p)->installed_messages;}
 HX_API void hxb_cancel(void* p){static_cast<inference::Broker*>(p)->cancel();}
 HX_API int hxb_take(void* p,int limit,double wait,uint64_t* token,int* model,void** snapshot){try{return static_cast<inference::Broker*>(p)->take(limit,wait,token,model,snapshot);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
+// As hxb_take, for a caller that does not handle root events.
+HX_API int hxb_take_rows(void* p,int limit,double wait,uint64_t* token,int* model,void** snapshot){try{return static_cast<inference::Broker*>(p)->take(limit,wait,token,model,snapshot,false);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
 // Completes a taken batch from its own decoded rows, or from arrays laid out like hxgp_outputs.
 HX_API int hxb_complete_rows(void* p,uint64_t token,void* batch){try{static_cast<inference::Broker*>(p)->complete(token,packing::predictions(batch));return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_complete(void* p,uint64_t token,const int64_t* offsets,const int64_t* actions,const double* logits,const double* values){try{

@@ -1284,6 +1284,58 @@ class FusedCudaTests(unittest.TestCase):
         self.assertIsInstance(flight, native_dense.Forward)
         check(wide, flight, .1)
 
+    def test_native_launcher_runs_until_pause_and_leaves_wide_boards_to_the_modules(self):
+        from hybrid_scheduler import InferenceService, _NativeLauncher
+        from tests.test_neural_search import HybridScheduler
+        import native_dense
+        torch.manual_seed(3073)
+        evaluator = hexnet.DenseEvaluator(hexnet.HexNet(hexnet.HexNetConfig(blocks=2)).eval(), 'cuda', 'scheduler', flat=True)
+        self.addCleanup(evaluator.flat.close)
+        wide = [list(move) for move in line_history(26)]
+        histories = [[[0, 0], [1, r]] for r in range(-2, 2)]+[wide]
+        pool = HybridScheduler.pool(self, [HybridScheduler.graph(self, h) for h in histories], views=1, work=8)
+        service = InferenceService([pool], [evaluator], batch_size=8, quantum=64)
+        self.addCleanup(service.close)
+        service.start(continuous=True)
+
+        def search(tokens, extend, games):
+            for game in games:
+                service.retarget(0, game, histories[game]+extend, expected=tokens.get(game, 0), work=8, views=1)
+            events, end = [], time.monotonic()+PATIENCE
+            while len(events) < len(games) and time.monotonic() < end:
+                service.wait(100.)
+                while (event := service.event()) is not None:
+                    events.append(event)
+            self.assertEqual(sorted(e['game'] for e in events), sorted(games))
+            self.assertTrue(all(e['completed'] == 8 for e in events))
+            return {e['game']: e['token'] for e in events}
+        with unittest.mock.patch.object(native_dense, 'submit', wraps=native_dense.submit) as modules:
+            service.launch()
+            self.assertIsInstance(service._launcher, _NativeLauncher)
+            tokens = search({}, [], range(4))
+            modules.assert_not_called()    # nothing passed through Python
+            tokens |= search(tokens, [], [4])
+            modules.assert_called()
+        launched, (batches, _) = evaluator.flat.stats()['rows'], service.batches()
+        self.assertGreater(min(launched, batches), 0)
+        service.pause()
+        service.retarget(0, 0, histories[0]+[[3, 0]], expected=tokens[0], work=8, views=1)
+        self.assertFalse(service.wait(50.))
+        self.assertEqual((evaluator.flat.stats()['rows'], service.batches()[0]), (launched, batches))
+        service.resume()
+        self.assertTrue(service.wait(10000.))
+        self.assertGreater(service.batches()[0], batches)
+        self.assertEqual(service.event()['game'], 0)
+        with unittest.mock.patch.object(native_dense, 'submit', side_effect=RuntimeError('forward failed')):
+            side = 1 if len(wide) % 2 else -1
+            service.retarget(0, 4, wide+[[0, side]], expected=tokens[4], work=8, views=1)
+            with self.assertRaisesRegex(RuntimeError, 'forward failed'):
+                end = time.monotonic()+PATIENCE
+                while time.monotonic() < end:
+                    service.wait(50.)
+        service.close()
+        self.assertEqual((service.stats()['pending_rows'], service.stats()['inflight_batches']), (0, 0))
+
     def test_play_searches_on_the_flat_engine_where_the_network_allows(self):
         import hexnet_flat
         from play import Bubble

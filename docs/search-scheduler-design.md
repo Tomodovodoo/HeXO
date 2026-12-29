@@ -433,7 +433,7 @@ a larger immutable GPU backlog. Proofs, changed roots and deadlines may invalida
 work before launch. Once submitted, preserve its buffers until the GPU is fenced.
 
 The current broker accepts producer chunk sizes 1-128 and outstanding chunks
-1-4. Each pool's ready watermark is twice its chunk size. The Python launcher
+1-4. Each pool's ready watermark is twice its chunk size. The launcher
 keeps two GPU forwards in flight. These are separate limits. CPU proof capacity
 includes queued and live jobs and is separate again. Raising one setting does not
 automatically raise the others.
