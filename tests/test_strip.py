@@ -285,7 +285,7 @@ class Data(unittest.TestCase):
     def test_lessons_are_the_teachers_judgement_in_another_symmetry(self):
         rng = np.random.default_rng(5)
         rows = rng.choice(self.store.rows(), 24, replace=False)
-        symmetry, weights = rng.integers(0, 12, (2, len(rows))), np.ones((len(rows), 3), np.float32)
+        symmetry, weights = rng.integers(0, 12, (2, len(rows))), np.ones((len(rows), 4), np.float32)
         weights[::4, 2] = 0
         example = self.store.render(rows, symmetry[0])[0]
         strip = hexstrip.Strip(hexstrip.Layout(example.heights, example.width), torch.from_numpy(example.codes))
@@ -348,11 +348,11 @@ class Data(unittest.TestCase):
 
     def test_objective_matches_a_loop_over_positions(self):
         rows = self.store.rows()[::9]
-        weights = np.random.default_rng(4).random((len(rows), 3)).astype(np.float32)
-        settings = strip_learn.Settings('')
+        weights = np.random.default_rng(4).random((len(rows), 4)).astype(np.float32)
+        settings, undrawn = strip_learn.Settings(''), 0
         torch.manual_seed(0)
-        for boards in self.store.render(rows, np.zeros(len(rows), int), min_cells=0):
-            b, (policy, value, _) = strip_learn.Batch(boards, weights, 'cpu'), weights[boards.index].T
+        for boards in self.store.render(rows, np.zeros(len(rows), int), margin=0, min_cells=0):    # some stones land outside
+            b, (policy, value, _, placed) = strip_learn.Batch(boards, weights, 'cpu'), weights[boards.index].T
             out = random_heads(b)
             _, stats = strip_learn.objective(out, b, settings)
             want, first = dict.fromkeys(stats, 0.), 0
@@ -372,6 +372,12 @@ class Data(unittest.TestCase):
                         if b.weight[j, head]:
                             whole = torch.cat((logits[legal, column], out['far'][j, column:column+1]))
                             want[key] += float(weight*F.cross_entropy(whole[None], target[None]/target.sum()))
+                stone = torch.cat((when[legal] == 1, torch.tensor([False])))
+                undrawn += (away := not stone.any())
+                stone[-1] = away
+                for column, weight, key in ((0, 1, 'placed'), (4, hope, 'placed_optimistic')):
+                    whole = torch.cat((logits[legal, column], out['far'][j, column:column+1]))
+                    want[key] -= float(placed[j]*weight*whole.log_softmax(0)[stone].sum())
                 goal = b.value[j].clone()
                 if b.value_weight[j, 3] > .3:
                     goal[0] = .3*goal[0]+.7*goal[3]
@@ -389,6 +395,7 @@ class Data(unittest.TestCase):
                     want['line'] += float(abs(b.known[j, 2])*F.binary_cross_entropy_with_logits(logits[crop, 9+k], target[crop], reduction='sum'))/100
             for name, (total, _) in stats.items():
                 self.assertAlmostEqual(float(total), want[name], delta=1e-3*max(1, abs(want[name])), msg=name)
+        self.assertGreater(undrawn, 0)
 
 
 if __name__ == '__main__':

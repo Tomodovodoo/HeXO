@@ -45,17 +45,27 @@ LINE = 128    # replay's code bit of the six that ended the game
 @dataclass
 class Part:
     """A share of every batch: trainable positions of the sources matching `source`, with (True), without (False) or with
-    and without (None) a search policy. `policy`, `teacher` and `value` scale the losses against the search policy, the
-    teacher and the values for its rows; `surprise` is the part of the sampling weight that follows the search's
-    surprise instead of being uniform. `newest` limits the part to the positions stored last; 0 takes all."""
+    and without (None) a search policy. `policy`, `placed`, `teacher` and `value` scale the losses against the search policy,
+    the stone that was played, the teacher and the values for its rows; `surprise` is the part of the sampling weight that
+    follows the search's surprise instead of being uniform. `newest` limits the part to the positions stored last; 0 takes
+    all.
+
+    A Gumbel search plays a sample of its policy, so the stones of a stronger player teach like one-hot searches: noisy,
+    but there are as many positions with nothing else to learn a policy from."""
     source: str
     share: float
     searched: bool | None = True
     policy: float = 1.
+    placed: float = 0.
     value: float = 1.
     teacher: float = 0.
     surprise: float = 0.
     newest: int = 0
+
+    @property
+    def weights(self):
+        """Of its rows in an Item."""
+        return self.policy, self.value, self.teacher, self.placed
 
     def rows(self, store, held_out, validation=False):
         """Its training positions, ascending, or the held-out ones of the same period."""
@@ -138,7 +148,7 @@ class Epochs:
 @dataclass
 class Item:
     """The positions of one step, or some to validate on: strips for the network and, for those with a teacher weight,
-    strips for the teacher. weights [positions, 3]: of the search policy, the values and the teacher."""
+    strips for the teacher. weights [positions, 4]: of the search policy, the values, the teacher and the placement."""
     boards: list
     lessons: list
     weights: np.ndarray
@@ -165,7 +175,7 @@ class Feed:
         self.epochs = [Epochs(store, p, s.held_out, (s.seed, i)) for i, p in enumerate(parts)]
         share = np.cumsum([0]+[p.share for p in parts])/sum(p.share for p in parts)
         self.counts = np.diff(np.round(share*s.batch).astype(int))
-        self.weights = np.repeat([[p.policy, p.value, p.teacher] for p in parts], self.counts, 0).astype(np.float32)
+        self.weights = np.repeat([p.weights for p in parts], self.counts, 0).astype(np.float32)
         self.queue, self.stop = queue.Queue(depth), threading.Event()
         self.thread = threading.Thread(target=self._run, args=(first,), daemon=True)
         self.thread.start()
@@ -224,7 +234,7 @@ class Batch:
         self.far, self.weight, self.known = move(t['far']), move(t['weight']), move(t['known'])
         self.value, self.value_weight = move(t['value']), move(t['value_weight'])
         self.far_cells, self.remaining = move(t['far_cells']), move(t['remaining'])
-        self.policy_scale, self.value_scale, self.taught = (move(weights[boards.index, k]) for k in range(3))
+        self.policy_scale, self.value_scale, self.taught, self.placed = (move(weights[boards.index, k]) for k in range(4))
         self.lesson = None if guide is None else guide(self.strip, boards)
 
 
@@ -314,6 +324,12 @@ def objective(out, b, s):
     optimistic = against_search(POLICIES.index('optimistic'), searched, beyond)
     own = b.weight[:, 0]*b.policy_scale
 
+    def against_placement(column):
+        """Cross entropies of a policy with the stone that was played, one of the cells outside if it is not drawn."""
+        played = b.when == 1
+        logit = total(torch.where(played, spatial[:, column], 0))
+        return normaliser[:, column]-torch.where(total(played.float()) > 0, logit, far[:, column].clamp_min(-1e9))
+
     # The divergences of the policy, the soft one and the value from the teacher's, softened as the stored searches are.
     lessons = {}
     if b.lesson is not None:
@@ -359,7 +375,8 @@ def objective(out, b, s):
 
     parts = dict(policy=(entropy[:, 0], own, s.policy), partner=(entropy[:, 1], b.weight[:, 1], s.partner),
                  reply=(entropy[:, 2], b.weight[:, 2], s.reply), soft=(soft, own, s.soft),
-                 optimistic=(optimistic, own*hope, s.optimistic), doubt=(error, value_weight[:, 1], s.doubt),
+                 optimistic=(optimistic, own*hope, s.optimistic), placed=(against_placement(0), b.placed, s.policy),
+                 placed_optimistic=(against_placement(POLICIES.index('optimistic')), b.placed*hope, s.optimistic), doubt=(error, value_weight[:, 1], s.doubt),
                  value=(value[:, 0], value_weight[:, 0], s.value),
                  averages=(value[:, 1:], value_weight[:, 1:], s.averages),
                  occupancy=(occupancy, horizon, s.occupancy), line=(lines, winner.abs()[:, None].expand(-1, 2), s.line))
@@ -555,7 +572,7 @@ class Learner:
             sums = {}
             for k in range(0, len(rows), s.batch):
                 part_rows = rows[k:k+s.batch]
-                weights = np.repeat(np.array([[1, 1, self.teacher is not None]], np.float32), len(part_rows), 0)
+                weights = np.repeat(np.array([[1, 1, self.teacher is not None, part.placed > 0]], np.float32), len(part_rows), 0)
                 item = render(store, part_rows, symmetries(store, part_rows, rng), weights, *self.margins, s.max_cells)
                 for b in self.batches(item):
                     heads = model.heads(b.strip)
