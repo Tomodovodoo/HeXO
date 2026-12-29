@@ -148,9 +148,11 @@ class Network(unittest.TestCase):
         cases = [(small, 'cpu', None, 1e-4), (near, 'cpu', None, 1e-4)]
         if torch.cuda.is_available():
             import hexnet_flat
+            import hexnet_solo
             wide = [grow(96, policy_hidden=p, value_hidden=v) for p, v in ((32, 128), (64, 256))]
             cases += [(small, 'cuda', None, .03), (near, 'cuda', None, .03)]
-            cases += [(net, 'cuda', hexnet_flat, .03) for net in wide]
+            cases += [(net, 'cuda', engine, tolerance) for net in wide for engine, tolerance in ((hexnet_flat, .03), (hexnet_solo, .15))]
+            cases += [(grow(96, policy_hidden=32, value_hidden=128, near=True), 'cuda', hexnet_solo, .15)]    # 8-bit convolutions
         for net, device, engine, tolerance in cases:
             evaluator = hexnet.DenseEvaluator(net.set_kernels('fused' if device == 'cuda' else 'reference'), device)
             if engine:

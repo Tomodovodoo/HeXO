@@ -141,10 +141,9 @@ def pack_weights(model):
     return blob, offsets
 
 
-def kernels(architecture, options):
-    """The cubin of hexnet_flat.cu for a GPU architecture ('sm_86'), kept on disk by source, options, architecture and torch
-    build."""
-    source = SOURCE.read_text(encoding='utf-8')
+def kernels(architecture, options, file=SOURCE):
+    """The cubin of `file` for a GPU architecture ('sm_86'), kept on disk by source, options, architecture and torch build."""
+    source = file.read_text(encoding='utf-8')
     key = hashlib.sha256(repr((source, architecture, tuple(options), torch.__version__)).encode()).hexdigest()[:24]
     folder = Path(os.environ.get('TRITON_CACHE_DIR') or Path.home()/'.triton'/'cache')/'hexnet_flat'
     path = folder/f'{key}.cubin'
@@ -163,17 +162,17 @@ def kernels(architecture, options):
     return cubin
 
 
-def available(model, device):
-    """Whether the engine runs `model` on `device`: a network it computes, on a CUDA device its kernels compile for (a
+def available(model, device, supports=supports, options=options, file=SOURCE):
+    """Whether the engine of `file` runs `model` on `device`: a network it computes, on a CUDA device its kernels compile for (a
     warning says when they do not). The first call for a GPU architecture compiles them, which takes several seconds."""
     device = torch.device(device)
     if device.type != 'cuda' or not supports(model):
         return False
     major, minor = torch.cuda.get_device_capability(device)
     try:
-        kernels(f'sm_{major}{minor}', options(model))
+        kernels(f'sm_{major}{minor}', options(model), file)
     except (RuntimeError, OSError) as error:
-        warnings.warn(f'Search runs on the network\'s modules, which is slower: {error}', RuntimeWarning, stacklevel=2)
+        warnings.warn(f'Search runs without {file.name}, which is slower: {error}', RuntimeWarning, stacklevel=2)
         return False
     return True
 
