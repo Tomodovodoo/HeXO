@@ -98,7 +98,7 @@ struct Frontier {
  }
  // quiet: the leaf's own defender query cannot start (1), can (0), or is unknown
  // without the selection path's completions (-1), which `board`, when it stands there, or a replay settles.
- void offer(const std::shared_ptr<Node>& node,const std::vector<Cell>& history,double impact,double change,int quiet=-1,const Board* board=nullptr){
+ void offer(const std::shared_ptr<Node>& node,const std::vector<Cell>& history,double impact,double change,int quiet=-1,const gumbel::TreeBoard* board=nullptr){
   ++offers;remember(history,*node);if(node->exact_winner>=0)return;
   const auto key=node->position;auto found=tasks.find(key);
   if(found!=tasks.end()){
@@ -115,7 +115,7 @@ struct Frontier {
    task->impact=impact;task->change=task->observed_change=change;task->born=++next;task->facts=revision;
    // Stamped solvers search quiet defender zones, so only unstamped loops close them.
    if(!stamps && quiet<0){
-    gumbel::RulesBoard replay;if(!board){for(Cell c:history)replay.make(c);board=&replay;}
+    gumbel::TreeBoard replay;if(!board){for(Cell c:history)replay.make(c);board=&replay;}
     quiet=!board->completions(board->player,board->remaining).empty() || board->completions(1-board->player).empty();
    }
    if(!stamps && quiet)task->closed=task->fixed=2;
@@ -398,7 +398,7 @@ struct Loop {
    service.account(now);++service.idle_workers;
    worker.active.reset();completed(job);++finished;
   }
- void publish(Tree& view,const Board& board,const gumbel::Outcome& outcome){
+ void publish(Tree& view,const gumbel::TreeBoard& board,const gumbel::Outcome& outcome){
   auto key=gumbel::keys(board).first;
   if(auto old=view.outcomes.find(key);old!=view.outcomes.end() && old->second.winner!=outcome.winner)throw std::runtime_error("Conflicting verified graph proof");
   view.record(key,outcome);
@@ -446,7 +446,7 @@ struct Loop {
  size_t neural(Endpoint& job){
   if(job.neural.empty())return 0;
   auto start=Clock::now();auto& o=*pool.games[job.game];
-  gumbel::RulesBoard board;for(Cell c:job.history){if(!board.legal(c))throw std::runtime_error("Invalid frontier root");board.make(c);}
+  gumbel::TreeBoard board;for(Cell c:job.history){if(!board.legal(c))throw std::runtime_error("Invalid frontier root");board.make(c);}
   size_t cursor=0,paths=0,added=0;
   while(cursor<job.neural.size()){
    if(job.neural.size()-cursor<2 || ++paths>size_t(endpoint_limit))throw std::runtime_error("Malformed neural frontier");
@@ -457,7 +457,7 @@ struct Loop {
     if(!valid || c.q<-1000000 || c.q>1000000 || c.r<-1000000 || c.r>1000000 || !board.legal(c)){valid=false;continue;}
     board.make(c);history.push_back(c);if(board.winner>=0)valid=false;
    }
-   for(auto [cell,player]:o.views[0].tree->board.cells){auto found=board.cells.find(cell);if(found==board.cells.end() || found->second!=player){valid=false;break;}}
+   for(const auto& stone:o.views[0].tree->board.history)if(board.at(stone.c)!=stone.player){valid=false;break;}
    ++endpoint_paths;
    if(valid){added+=o.solver_path(history,o.focus.size(),job.impact);}
    else ++endpoint_rejected;
@@ -501,7 +501,7 @@ struct Loop {
     {Restore restore(board);for(int i=0;i<job.move_count;++i){Cell c{job.moves[2*i],job.moves[2*i+1]};if(!board.legal(c))throw std::runtime_error("Illegal winning witness");board.make(c);}
      if(board.winner<0 && board.player==player)throw std::runtime_error("Incomplete winning turn");}
     int distance=job.move_count+4*(int(job.info[2])-1);Cell first{job.moves[0],job.moves[1]};
-    if(job.move_count==2){Restore restore(board);board.make(first);publish(view,board,{player,player,distance-1,int(board.cells.size()),true,{{Cell{job.moves[2],job.moves[3]},player,distance-1,true}}});}
+    if(job.move_count==2){Restore restore(board);board.make(first);publish(view,board,{player,player,distance-1,int(board.history.size()),true,{{Cell{job.moves[2],job.moves[3]},player,distance-1,true}}});}
     publish(view,board,{player,player,distance,int(job.history.size()),true,{{first,player,distance,true}}});view.proof_root();
    }else if(!hxg_prove_loss(&view,1-player,4*int(job.info[2])+2))throw std::runtime_error(gumbel::error);
    view.trim_archive();f.remember(job.history,*view.root);f.tasks.erase(task.key);++installed;

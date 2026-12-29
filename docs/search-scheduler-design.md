@@ -596,7 +596,7 @@ separately from the backed-up `node_value`.
 
 | Contract | Source |
 | --- | --- |
-| Graph, complete legal records, sparse selection, root halving, exact propagation | `src/gumbel.cpp` |
+| Graph, complete legal records, sparse selection, root halving, exact propagation | `src/gumbel.cpp`, its board in `src/gumbel_board.hpp` |
 | Views, candidate allocation, records, path admission, retarget/lifecycle | `src/gumbel_owner.cpp` |
 | Bulk native feeding, deduplication, encoding, cache, packed results | `src/gumbel_feed.cpp`, `src/gumbel_batch.cpp` |
 | Independent producers, broker queue, completion ownership, retirement | `src/gumbel_broker.hpp`, `src/gumbel_parallel.hpp` |

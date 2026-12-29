@@ -42,6 +42,9 @@ The board wraps around at 64 cells. Two stones at most 58 apart cannot share a w
 stays inside a 59 x 59 frame around the stones. A position wider than that is `unknown`. The widest game in the test
 fixtures spans 43.
 
+The search keeps the stones of its own board on the same torus (`src/gumbel_board.hpp`). It finds sixes, the fours of a turn
+and the legal moves there, and looks through the list of stones for a position that is too wide.
+
 ### Attacks and their answers
 
 A four is a window with four or five stones of one player and none of the other's. A turn attacks when stopping its

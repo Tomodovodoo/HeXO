@@ -53,7 +53,7 @@ int main(){
   }
  }
  // A board moves between any two positions, and stays where it is when a line has an illegal placement.
- {std::mt19937_64 rng(41);Board board;std::vector<std::vector<Cell>> lines{{}};
+ {std::mt19937_64 rng(41);gumbel::TreeBoard board;std::vector<std::vector<Cell>> lines{{}};
   for(int game=0;game<24;++game){
    auto history=lines[rng()%lines.size()];history.resize(rng()%(history.size()+1));Board replay;for(auto c:history)replay.make(c);
    for(int stones=0;stones<20 && replay.winner<0;++stones){auto legal=replay.legal_moves();history.push_back(legal[rng()%legal.size()]);replay.make(history.back());}
@@ -63,8 +63,8 @@ int main(){
    lines.push_back(history);
   }
  }
- // A tree's board leaves out the evaluation and keeps the windows near the origin in a flat table. Its rules, threats and
- // legal moves stay those of a full board, across the table's edge and back.
+ // A tree's board has its stones on a torus as long as they fit. Its rules, threats and legal moves are those of the full
+ // board, also when the stones outgrow the torus and when they come back.
  {std::mt19937_64 rng(43);int threats=0,far=0;
   for(int game=0;game<30;++game){Board full;gumbel::TreeBoard plain;
    for(int step=0;step<150 && full.winner<0;++step){
@@ -73,9 +73,11 @@ int main(){
     auto near=full.legal_moves();if(!full.history.empty()){const Cell last=full.history.back().c;const int drift=game%3;
      std::erase_if(near,[&](Cell c){return std::max({std::abs(c.q-last.q),std::abs(c.r-last.r),std::abs(c.q+c.r-last.q-last.r)})>2 || (drift==1 && c.q<last.q) || (drift==2 && c.r>last.r);});}
     if(near.empty())break;
-    const Cell c=near[rng()%near.size()];full.make(c);plain.make(c);far+=std::max(std::abs(c.q),std::abs(c.r))>40;
+    const Cell c=near[rng()%near.size()];full.make(c);plain.make(c);
+    const auto& box=plain.history.back().box;far+=std::max(box[1]-box[0],box[3]-box[2])>hexo::threat::reach;
     assert(plain.winner==full.winner && plain.player==full.player && plain.remaining==full.remaining && plain.legal_moves()==full.legal_moves());
     for(int side:{0,1})for(int stones:{1,2}){const auto found=full.completions(side,stones);assert(plain.completions(side,stones)==found);threats+=!found.empty();}
+    for(int k=0;k<8;++k){const Cell x{c.q+int64_t(rng()%23)-11,c.r+int64_t(rng()%23)-11};assert(plain.at(x)==full.at(x) && plain.legal(x)==full.legal(x));}
    }
   }
   assert(threats>100 && far>100);
@@ -86,13 +88,13 @@ int main(){
   std::vector<Cell> history{{0,0},{0,5},{1,5},{1,0},{2,0},{3,5},{4,5},{3,0},{-1,1},{6,6},{7,7}};
   t.root_at(history);gumbel::Path path;t.capture(path);t.root->expand(path.legal);
   t.classify(path,*t.root);t.learn(*t.root);assert(t.root->exact_winner==0);
-  Cell first{-2,0},second{-1,0};Board half=t.board;half.make(first);
+  Cell first{-2,0},second{-1,0};auto half=t.board;half.make(first);
   auto key=gumbel::keys(half).first;
-  t.record(key,{0,0,1,int(half.cells.size()),false,{{second,0,1,false}}});
-  Board finished=half;finished.make(second);assert(finished.winner==0);
+  t.record(key,{0,0,1,int(half.history.size()),false,{{second,0,1,false}}});
+  auto finished=half;finished.make(second);assert(finished.winner==0);
   gumbel::Key orphan{11,12},orphan_half=gumbel::Continuations(orphan,history)(first).first;
   t.outcomes[orphan]={0,0,2,int(history.size()),false,{{first,0,2,false}}};
-  t.outcomes[orphan_half]={0,0,1,int(half.cells.size()),false,{{second,0,1,false}}};
+  t.outcomes[orphan_half]={0,0,1,int(half.history.size()),false,{{second,0,1,false}}};
   for(uint64_t i=100;i<132;++i)t.outcomes[{i,i+1234}]={};
   t.evict();assert(t.outcomes.contains(key) && !t.outcomes.contains(orphan) && !t.outcomes.contains(orphan_half));
   assert(t.outcomes.size()==2);t.advance(first);t.proof_root();

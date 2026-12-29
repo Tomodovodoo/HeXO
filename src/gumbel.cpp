@@ -4,6 +4,7 @@
 #include "gumbel_feed.hpp"
 #include "thread_error.hpp"
 #include "threat_solver.cpp"
+#include "gumbel_board.hpp"
 #include "gumbel_scouts.hpp"
 #include <atomic>
 #include <memory>
@@ -41,14 +42,10 @@ inline bool tighten(int winner,int distance,bool bound,int& w,int& d,bool& b) {
  w=winner;d=distance;b=bound;return true;
 }
 Cell cell(Move m){return {m.q,m.r};}
-struct RulesBoard : Board {RulesBoard(){plain=true;}};
-// The board of a tree also keeps the windows near the origin in the flat table.
-struct TreeBoard : RulesBoard {TreeBoard(){windows.flatten();}};
-std::shared_ptr<const Moves> shared_moves(const Board& board){
- return std::make_shared<const Moves>(board.legal_moves([]{},[](int64_t q,int64_t r){
-  if(q!=int16_t(q) || r!=int16_t(r))throw std::runtime_error("Position coordinates out of range");
-  return Move{int16_t(q),int16_t(r)};
- }));
+std::shared_ptr<const Moves> shared_moves(const TreeBoard& board){
+ constexpr int64_t most=std::numeric_limits<int16_t>::max()-8;
+ if(!board.history.empty())for(int64_t x:board.history.back().box)if(std::abs(x)>most)throw std::runtime_error("Position coordinates out of range");
+ return std::make_shared<const Moves>(board.legal_moves([](int64_t q,int64_t r){return Move{int16_t(q),int16_t(r)};}));
 }
 // 128-bit order-independent keys: `position` (stones by colour, mover, remaining placements) decides the game value;
 // `context` adds the network's turn inputs (the stone placed earlier in this turn, the opponent's previous turn), the
@@ -61,14 +58,6 @@ constexpr uint64_t unmix(uint64_t y) {
  return (y^(y>>30)^(y>>60))-0x9e3779b97f4a7c15ULL;
 }
 static_assert(unmix(mix(0x123456789abcdefULL))==0x123456789abcdefULL);
-std::pair<Key,Key> keys(const Board& board) {
- Key position{mix(board.player*3+board.remaining+17),mix(board.player*3+board.remaining+71)};
- for(auto [cell,p]:board.cells){auto h=CellHash{}(cell);position.a+=mix(h^mix(p+1));position.b+=mix(h+mix(p+911));}
- Key context=position;const size_t n=board.history.size(),start=n%2 || n==0?n:n-1;
- if(start<n){auto h=CellHash{}(board.history[start].c);context.a^=mix(h+0x51);context.b^=mix(h+0x93);}
- for(size_t i=start>=2?start-2:0;i<start;++i){auto h=CellHash{}(board.history[i].c);context.a+=mix(h+0x7f1);context.b+=mix(h+0x3c9);}
- return {position,context};
-}
 // Keys of a position's continuations by one placement. Everything but the new stone's own terms is fixed by the
 // position's key and history, so listing every legal continuation neither copies nor hashes the earlier stones.
 struct Continuations {
@@ -111,6 +100,11 @@ std::pair<Key,Key> prefix_key(const std::vector<Cell>& history,size_t n,Key ston
 std::pair<Key,Key> keys(const std::vector<Cell>& history) {
  Key stones;for(size_t i=0;i<history.size();++i){auto s=stone_key(history[i],i);stones.a+=s.a;stones.b+=s.b;}
  return prefix_key(history,history.size(),stones);
+}
+// The keys of a board's position.
+template<class Any> auto keys(const Any& board)->decltype(board.history,std::pair<Key,Key>{}) {
+ std::vector<Cell> history;history.reserve(board.history.size());for(const auto& u:board.history)history.push_back(u.c);
+ return keys(history);
 }
 // keys() of every prefix of `history`, the empty one first, in one pass.
 std::vector<std::pair<Key,Key>> prefix_keys(const std::vector<Cell>& history) {
@@ -575,8 +569,8 @@ struct Tree : Settings {
   archive.remove(found->second);node->dormant=false;store[node->context]=node;state->expanded+=node->expanded;++archive.reused;node->used=clock;
  }
  // Describes a new node of a graph: the position on `at`, whose keys are `named`.
- static void place(Node& n,const std::pair<Key,Key>& named,const Board& at){
-  n.position=named.first;n.context=named.second;n.player=at.player;n.remaining=at.remaining;n.stones=int(at.cells.size());
+ static void place(Node& n,const std::pair<Key,Key>& named,const TreeBoard& at){
+  n.position=named.first;n.context=named.second;n.player=at.player;n.remaining=at.remaining;n.stones=int(at.history.size());
   const auto& placed=at.history;if(!placed.empty())n.last=placed.back().c;if(placed.size()>1)n.earlier=placed[placed.size()-2].c;
  }
  // Calls f(position, stone) for each stone that may have been a node's last, with the key of the position without it.
@@ -1579,12 +1573,12 @@ struct Tree : Settings {
   auto found=requests.find(id);if(found==requests.end())throw std::runtime_error("Unknown proof request");
   auto& path=found->second;
   if(count!=int(path.history.size()))throw std::runtime_error("Proof history mismatch");
-  Board position;for(int i=0;i<count;++i){Cell c{history[2*i],history[2*i+1]};if(c!=path.history[i])throw std::runtime_error("Proof history mismatch");position.make(c);}
+  TreeBoard position;for(int i=0;i<count;++i){Cell c{history[2*i],history[2*i+1]};if(c!=path.history[i])throw std::runtime_error("Proof history mismatch");position.make(c);}
   if(move_count<1 || move_count>remaining || turns<1)throw std::runtime_error("Invalid proof turn");
   const int distance=move_count+4*(turns-1);
   Cell witness{moves[0],moves[1]};
   if(player!=position.player || remaining!=position.remaining || !position.legal(witness))throw std::runtime_error("Proof phase or move mismatch");
-  Board after=position;for(int i=0;i<move_count;++i){Cell c{moves[2*i],moves[2*i+1]};if(!after.legal(c))throw std::runtime_error("Illegal proof turn");after.make(c);}
+  TreeBoard after=position;for(int i=0;i<move_count;++i){Cell c{moves[2*i],moves[2*i+1]};if(!after.legal(c))throw std::runtime_error("Illegal proof turn");after.make(c);}
   if(after.winner<0 && after.player==player)throw std::runtime_error("Incomplete proof turn");
   Node* node=path.leaf;
   if(node->exact_winner>=0 && node->exact_winner!=player)throw std::runtime_error("Conflicting leaf proof");
@@ -1596,7 +1590,7 @@ struct Tree : Settings {
     auto [p,c]=keys(position);
     if(auto existing=nodes[c].lock()){
      existing->archive_changed();existing->parents.push_back(node);
-     const Outcome o{player,player,distance-1,int(position.cells.size()),true,{EdgeProof{Cell{moves[2],moves[3]},player,distance-1,true}}};
+     const Outcome o{player,player,distance-1,int(position.history.size()),true,{EdgeProof{Cell{moves[2],moves[3]},player,distance-1,true}}};
      // The outcome keeps the witness even while the node is unexpanded; its parents and peers take the proof.
      if(apply(o,*existing))revise(*existing);
      record(p,o);
@@ -1626,7 +1620,7 @@ struct Tree : Settings {
    std::erase_if(nodes,[](const auto& entry){return entry.second.expired();});
    for(auto& [key,list]:positions)std::erase_if(list,[](const auto& w){return w.expired();});
    std::erase_if(positions,[](const auto& entry){return entry.second.empty();});
-   std::erase_if(outcomes,[&](const auto& entry){return entry.second.stones<int(board.cells.size());});
+   std::erase_if(outcomes,[&](const auto& entry){return entry.second.stones<int(board.history.size());});
   }
   // A root won without a known witness (a winning edge classified without a child, or a shared outcome that kept
   // none) needs one. A shared witness is installed when the root expands, which the first request does even for an
