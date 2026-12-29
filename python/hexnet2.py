@@ -1,8 +1,9 @@
 """Strip policy/value network: hexnet's pre-activation line ResNet without batch norm, on tight boards, with more heads.
 
 What changes against hexnet.HexNet:
-  * The board is the box of the stones plus `margin` cells. With 5, every six-cell line through a stone fits in it, and
-    it holds about 40% fewer cells than hexnet's box of all legal cells (8). Legal cells outside share one far logit.
+  * The board is the box of the stones plus `margin` cells. With 5, every six-cell line through a stone fits in it, with 4
+    every one through two; they hold 36% and 46% fewer cells than hexnet's box of all legal cells (8), and search policies
+    have 0.1% and 0.4% of their mass farther out. Legal cells outside share one far logit.
   * Batch norms are replaced by Affine, a batch norm frozen to given statistics, so training and inference compute the
     same function and the samples of a batch do not interact.
   * hexstrip runs trunk and gradients as fused bf16 kernels over a strip of boards of any height.
@@ -47,8 +48,8 @@ class Config:
     def __post_init__(self):
         if self.channels % 32 or not self.pooled | self.attended <= set(range(self.blocks)):
             raise ValueError(f'Channels must be a multiple of 32, pools and attention must name blocks: {self}')
-        if not REACH <= self.margin <= HALO:
-            raise ValueError(f'The margin must lie between {REACH} and {HALO}: {self}')
+        if not 2 <= self.margin <= HALO:
+            raise ValueError(f'The margin must lie between 2 and {HALO}: {self}')
 
     @property
     def pooled(self):
