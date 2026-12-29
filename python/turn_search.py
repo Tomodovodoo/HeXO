@@ -8,11 +8,12 @@ is worth what the opponent's search after it expects from its best reply.
 First comes one look at the position itself, which finds the turns that win on the spot, then a short search after each of
 the network's best first stones. That ranks the second stones and gives the turns their first values."""
 import math
+import os
 import time
 
 import numpy as np
 
-THREADS = 12     # search pools of a game; each has a thread
+THREADS = min(12, os.cpu_count() or 1)    # search pools of a game; each has a thread
 GRAPHS = 6       # graphs of a pool: threads x graphs turns can be searched at the same time
 SLICE = 128      # simulations of one sequential halving within a turn's search
 FIRST = 16       # first stones whose second stones a short search ranks
