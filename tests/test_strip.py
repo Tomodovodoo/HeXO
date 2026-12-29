@@ -134,7 +134,7 @@ class Network(unittest.TestCase):
             want[inside] = heads['spatial'][:, 0].view(board.shape)[i].numpy()[y[inside], x[inside]]
             np.testing.assert_allclose(out['logits'], want[order], rtol=1e-4, atol=1e-4)
 
-    def test_strips_of_native_rows_give_the_predictions_of_canvases(self):
+    def test_engines_give_native_rows_the_predictions_of_canvases(self):
         rng = np.random.default_rng(3)
         games = [random_game(rng, int(n)) for n in rng.integers(2, 45, 14)]
         histories = [[], [(0, 0)], [(8*i, 0) for i in range(16)], *(m[:-1] if winner >= 0 else m for m, winner in games)]
@@ -143,14 +143,22 @@ class Network(unittest.TestCase):
         for tree in trees:
             checked(native.hxg_begin(tree.ptr, 1, 1))
         requests = [native.hxg_next(t.ptr) for t in trees]
-        net = hexnet2.grow(hexnet2.convert(random_hexnet()), full_strip(self.planes), 64, 5, pools=(3,), policy_hidden=16, value_hidden=32)
-        for device, tolerance in (('cpu', 1e-4), ('cuda', .03))[:1+torch.cuda.is_available()]:
-            evaluator = hexnet.DenseEvaluator(net.set_kernels('fused' if device == 'cuda' else 'reference'), device)
+        def grow(channels, **heads):
+            net = hexnet2.grow(hexnet2.convert(random_hexnet()), full_strip(self.planes), channels, 5, pools=(3,), **heads)
+            for name, value in net.named_parameters():    # what growth leaves at zero
+                value.data += torch.randn_like(value)*.01
+            return net
+        small = grow(64, policy_hidden=16, value_hidden=32)
+        for net, device, tolerance in ((small, 'cpu', 1e-4), (small, 'cuda', .03), (grow(96, policy_hidden=32, value_hidden=128), 'cuda', .03),
+                                       (grow(96, policy_hidden=64, value_hidden=256), 'cuda', .03))[:1 if not torch.cuda.is_available() else None]:
+            evaluator = hexnet.DenseEvaluator(net.set_kernels('fused' if device == 'cuda' else 'reference'), device, flat=net is not small)
             evaluator.free = []
             for _ in range(2):    # a second batch reuses the buffers
                 rows = native_dense.PackedRows([t.ptr for t in trees], requests, rectangular=True)
                 self.addCleanup(rows.close)
-                outputs = native_dense.submit(evaluator, rows).collect().outputs()
+                flight = native_dense.submit(evaluator, rows)
+                self.assertEqual(isinstance(flight, native_dense.Forward), net is small)
+                outputs = flight.collect().outputs()
             offsets = np.ctypeslib.as_array(C.cast(outputs[0], C.POINTER(C.c_int64)), shape=(len(trees)+1,))
             logits, values = (np.ctypeslib.as_array(C.cast(outputs[i], C.POINTER(C.c_double)), shape=(int(offsets[-1]),)) for i in (2, 3))
             want = hexnet.DenseEvaluator(net.set_kernels('reference'), 'cpu').evaluate(histories)

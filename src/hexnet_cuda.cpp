@@ -25,7 +25,7 @@
 
 extern "C" int hxgp_rows(void*);
 extern "C" const uint8_t* hxgp_crop(void*,int,int*);
-extern "C" int hxgp_crop_decode(void*,int,const float*,float,float);
+extern "C" int hxgp_board_decode(void*,int,int,const float*,float,float);
 
 namespace flat {
 using Address=unsigned long long;   // CUdeviceptr
@@ -91,22 +91,23 @@ private:
  }
 };
 
-constexpr int CHANNEL_BYTES=96*2,GROUPS=12,FEATURE_BYTES=32*2,REACH=5,ALIGN=256;   // hexnet_flat.cu's layout
+constexpr int CHANNEL_BYTES=96*2,GROUPS=12,FEATURE_BYTES=32*2,CONTEXT_BYTES=4*128,REACH=5,ALIGN=256;   // hexnet_flat.cu's layout, a context of at most 128
 constexpr int64_t aligned(int64_t bytes){return (bytes+ALIGN-1)/ALIGN*ALIGN;}
 struct Position { uint32_t offset,height,width,remaining; };   // hexnet_flat.cu's table entry
-// The kernels' block shapes, as hexnet_flat.py compiled them.
-struct Shape { int conv_cells,conv_threads,run,line_threads; };
+// The kernels' block shapes, as hexnet_flat.py compiled them, and how many cells of a batch's crops the network leaves out
+// on every side.
+struct Shape { int conv_cells,conv_threads,run,line_threads,inset; };
 
 // Device buffers of one pass. Passes run in stream order, so all flights share them.
 struct Arena {
- int64_t table,geo,features,trunk,inner,lines,biases,output,bytes;
+ int64_t table,geo,features,trunk,inner,lines,biases,contexts,output,bytes;
  Arena(int64_t cell_limit,int64_t position_limit){
   int64_t at=0;auto take=[&](int64_t size){int64_t start=at;at+=aligned(size);return start;};
   // Uploaded in one copy: the table's count+1 entries, then the cells.
   table=take((position_limit+1)*int64_t(sizeof(Position))+cell_limit);
   geo=take(4*cell_limit);features=take(FEATURE_BYTES*cell_limit);
   trunk=take(CHANNEL_BYTES*cell_limit);inner=take(CHANNEL_BYTES*cell_limit);lines=take(CHANNEL_BYTES*cell_limit);
-  biases=take(CHANNEL_BYTES*position_limit);
+  biases=take(CHANNEL_BYTES*position_limit);contexts=take(CONTEXT_BYTES*position_limit);
   output=take(4*(cell_limit+2*position_limit));   // policy per cell, then far and win per position
   bytes=at;
  }
@@ -117,7 +118,8 @@ struct Pass { int first,count,cells,width;int64_t input,output; };   // offsets 
 struct Flight {
  uint8_t *input=nullptr,*output=nullptr;size_t input_bytes=0,output_bytes=0;
  void *event=nullptr,*batch=nullptr;bool busy=false;
- std::vector<int> rows;std::vector<const uint8_t*> cells;std::vector<Position> positions;std::vector<Pass> passes;
+ // The rows of the batch, the first cell of each one's part of its crop, and the width of that crop.
+ std::vector<int> rows;std::vector<const uint8_t*> cells;std::vector<int> strides;std::vector<Position> positions;std::vector<Pass> passes;
 };
 
 class Engine {
@@ -155,7 +157,7 @@ class Engine {
   const int tiles=blocks_of(shape.conv_cells),lines=GROUPS*blocks_of(shape.run*shape.line_threads),step=stride(pass.width);
   const Address table=base+arena.table,input=table+(count+1)*sizeof(Position),geo=base+arena.geo,features=base+arena.features;
   const Address x=base+arena.trunk,y=base+arena.inner,z=base+arena.lines,biases=base+arena.biases,output=base+arena.output;
-  const Address far_logits=output+4*Address(n),win_logits=far_logits+4*Address(count),none=0;
+  const Address far_logits=output+4*Address(n),win_logits=far_logits+4*Address(count),contexts=base+arena.contexts,none=0;
   const int narrow=conv_bytes(FEATURE_BYTES/16,pass.width),wide=conv_bytes(GROUPS,pass.width),slab=line_bytes(pass.width);
   launch(EXPAND,blocks_of(256),256,0,input,table,count,geo,features);
   launch(STEM,tiles,shape.conv_threads,narrow,features,stem,none,geo,x,n,step);
@@ -165,8 +167,8 @@ class Engine {
    launch(block.pooled?LINE_BIAS:LINE,lines,shape.line_threads,slab,y,block.line,biases,geo,z,n,reach(pass.width));
    launch(CONV_ADD,tiles,shape.conv_threads,wide,z,block.conv2,block.norm2,geo,x,n,step);
   }
-  launch(POLICY,blocks_of(128),256,0,x,norm,policy,policy_tail,output,n);
-  launch(VALUE,count,384,0,x,norm,value,table,far_logits,win_logits);
+  launch(VALUE,count,384,0,x,norm,value,table,far_logits,win_logits,contexts);
+  launch(POLICY,blocks_of(128),256,0,x,norm,policy,policy_tail,geo,contexts,output,n);
  }
 
  void reserve(uint8_t*& buffer,size_t& capacity,size_t bytes){
@@ -184,19 +186,20 @@ class Engine {
 
  // Splits the batch's encodable rows into passes within the arena; false when the kernels cannot take a row.
  bool layout(Flight& flight,void* batch) const {
-  flight.rows.clear();flight.cells.clear();flight.positions.clear();flight.passes.clear();
+  flight.rows.clear();flight.cells.clear();flight.strides.clear();flight.positions.clear();flight.passes.clear();
   int64_t input=0,output=0;
   auto seal=[&]{if(!flight.passes.empty()){auto& p=flight.passes.back();
    input+=aligned((p.count+1)*int64_t(sizeof(Position))+p.cells);output+=aligned(4*(int64_t(p.cells)+2*p.count));}};
   for(int row=0,count=hxgp_rows(batch);row<count;++row){
    int extent[3];const auto* crop=hxgp_crop(batch,row,extent);if(!crop)continue;
-   const int height=extent[0],width=extent[1],size=std::max(height*width,shape.run);   // short positions get filler cells
+   const int inset=shape.inset;int height=extent[0]-2*inset,width=extent[1]-2*inset;if(height<1 || width<1)height=width=0;
+   const int size=std::max(height*width,shape.run);   // short positions get filler cells
    if(size>cell_limit || (width<shape.run && height>1) || conv_bytes(GROUPS,width)>shared_limit || line_bytes(width)>shared_limit)return false;
    if(flight.passes.empty() || flight.passes.back().cells+size>cell_limit || flight.passes.back().count==position_limit){
     seal();flight.passes.push_back({int(flight.rows.size()),0,0,0,input,output});
    }
    auto& pass=flight.passes.back();
-   flight.rows.push_back(row);flight.cells.push_back(crop);flight.positions.push_back({uint32_t(pass.cells),uint32_t(height),uint32_t(width),uint32_t(extent[2])});
+   flight.rows.push_back(row);flight.cells.push_back(crop+size_t(inset)*(extent[1]+1));flight.strides.push_back(extent[1]);flight.positions.push_back({uint32_t(pass.cells),uint32_t(height),uint32_t(width),uint32_t(extent[2])});
    ++pass.count;pass.cells+=size;pass.width=std::max(pass.width,width);
   }
   seal();return true;
@@ -255,7 +258,9 @@ public:
     std::memcpy(table,flight.positions.data()+pass.first,pass.count*sizeof(Position));
     const Position end{uint32_t(pass.cells),0,0,0};std::memcpy(table+pass.count*sizeof(Position),&end,sizeof end);
     for(int i=pass.first;i<pass.first+pass.count;++i){const auto& at=flight.positions[i];const size_t size=size_t(at.height)*at.width;
-     std::memcpy(bytes+at.offset,flight.cells[i],size);if(size<size_t(shape.run))std::memset(bytes+at.offset+size,0,shape.run-size);}
+     if(!shape.inset)std::memcpy(bytes+at.offset,flight.cells[i],size);
+     else for(uint32_t y=0;y<at.height;++y)std::memcpy(bytes+at.offset+size_t(y)*at.width,flight.cells[i]+size_t(y)*flight.strides[i],at.width);
+     if(size<size_t(shape.run))std::memset(bytes+at.offset+size,0,shape.run-size);}
     cuda.check(cuda.upload(base+arena.table,table,(pass.count+1)*sizeof(Position)+pass.cells,stream));
     run(pass);
     cuda.check(cuda.download(flight.output+pass.output,base+arena.output,4*(size_t(pass.cells)+2*size_t(pass.count)),stream));
@@ -291,7 +296,7 @@ public:
    for(int i=0;i<pass.cells+2*pass.count;++i){uint32_t bits;std::memcpy(&bits,policy+i,4);bad|=(bits&0x7f800000u)==0x7f800000u;}
    if(bad)throw std::runtime_error("Nonfinite dense model predictions");
    for(int i=0;i<pass.count;++i)
-    if(!hxgp_crop_decode(flight.batch,flight.rows[pass.first+i],policy+flight.positions[pass.first+i].offset,far_logits[i],win_logits[i]))throw std::runtime_error(gumbel::error);
+    if(!hxgp_board_decode(flight.batch,flight.rows[pass.first+i],shape.inset,policy+flight.positions[pass.first+i].offset,far_logits[i],win_logits[i]))throw std::runtime_error(gumbel::error);
   }
   const auto done=Clock::now();std::lock_guard<std::mutex> lock(mutex);
   wait_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(landed-began).count();
@@ -312,9 +317,10 @@ private:
 extern "C" {
 // Device bytes an engine needs for passes of at most `cells` crop cells and `positions` rows.
 HX_API int64_t hxf_arena(int cells,int positions){return flat::Arena(cells,positions).bytes;}
-// `shape`: cells and threads of a convolution block, cells per thread and threads of a line block.
+// `shape`: cells and threads of a convolution block, cells per thread and threads of a line block, cells to leave out on
+// every side of a crop.
 HX_API void* hxf_new(const void* image,uint64_t weights,const int64_t* offsets,int blocks,uint64_t arena,int cells,int positions,const int* shape,int device){
- try{return new flat::Engine(image,weights,offsets,blocks,arena,cells,positions,{shape[0],shape[1],shape[2],shape[3]},device);}
+ try{return new flat::Engine(image,weights,offsets,blocks,arena,cells,positions,{shape[0],shape[1],shape[2],shape[3],shape[4]},device);}
  catch(const std::exception& e){gumbel::error=e.what();return nullptr;}}
 HX_API void hxf_free(void* p){delete static_cast<flat::Engine*>(p);}
 // A flight id from 1; -1 when the kernels cannot take a row, leaving the batch untouched; 0 with the error set.

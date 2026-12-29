@@ -1,9 +1,10 @@
-// Flat HexNet inference for one batch of positions of any crop sizes.
+// Flat HexNet and HexNet2 inference for one batch of positions of any crop sizes.
 //
 // Only crop cells exist: every position contributes its height*width crop rectangle row by row, and the positions of
-// a batch follow each other. An activation is [cells][CHANNELS] binary16, so there is no canvas or batch padding and
+// a batch follow each other. The crop of a HexNet2 is its board, the stones' box and the margin around it. An activation is [cells][CHANNELS] binary16, so there is no canvas or batch padding and
 // no mask. Cells outside a crop read as zero in every convolution, as in hexnet.HexNet. A position with fewer than
-// LINE_RUN cells is followed by filler cells up to that number, which no cell sees and whose outputs mean nothing.
+// LINE_RUN cells, none on a HexNet2's board without stones, is followed by filler cells up to that number, which no cell
+// sees and whose outputs mean nothing.
 //
 // A cell's `geo` word holds its crop width, its distance to each crop edge and its position's index, which is all a
 // kernel needs to find neighbours by flat index: (x+dx, y+dy) is cell + dy*width + dx.
@@ -16,12 +17,14 @@ typedef unsigned int u32;
 #define INLINE __device__ __forceinline__
 
 constexpr int CHANNELS=96,GROUPS=CHANNELS/8;   // a group is the eight binary16 channels of one uint4
-constexpr int INPUTS=32;                       // the 18 input features, zero-padded to whole tensor-core tiles
+constexpr int INPUTS=32;                       // the input features, zero-padded to whole tensor-core tiles
 constexpr int REACH=5;                         // cells a line kernel extends to each side
 
 // hexnet_flat.py compiles this file with the block shapes it packs weights for and src/hexnet_cuda.cpp launches:
-// TILES, the last four arguments of `convolve` before its flags, and LINE_RUN, the cells of a line kernel thread.
-#if !defined(TILES) || !defined(LINE_RUN)
+// TILES, the last four arguments of `convolve` before its flags, and LINE_RUN, the cells of a line kernel thread. The
+// network gives POLICY_HIDDEN and VALUE_HIDDEN, the channels between the layers of its heads, and HEXNET2, whether it has
+// what hexnet2 adds: eight more input features, and a bias of the policy's hidden channels from the pooled board.
+#if !defined(TILES) || !defined(LINE_RUN) || !defined(POLICY_HIDDEN) || !defined(VALUE_HIDDEN) || !defined(HEXNET2)
 #error "Compile hexnet_flat.cu through hexnet_flat.kernels"
 #endif
 
@@ -76,7 +79,8 @@ struct Position {
 enum { OWN=1,OPPONENT=2,LEGAL=4,THIS_TURN=8,LAST_TURN=16 };
 
 // Per cell: the geo word and the input features in hexnet's stem order: the eight hexcrop planes, then
-// hexnet.LineFeatures (best open six-window counts over 6 for own and opponent on each axis, then four threat planes).
+// hexnet.LineFeatures (best open six-window counts over 6 for own and opponent on each axis, then four threat planes),
+// then hexnet2's: the open windows with at least 2, 3, 4 and 5 own stones, then opponent stones, over 18.
 // `positions` has count+1 entries; the last offset is the number of cells, filler included.
 extern "C" __global__ void expand(const u8* cells,const Position* positions,int count,u32* geo,uint4* features){
  const int cell=blockIdx.x*blockDim.x+threadIdx.x;
@@ -91,7 +95,7 @@ extern "C" __global__ void expand(const u8* cells,const Position* positions,int 
  geo[cell]=u32(w)|u32(e)<<9|u32(o)<<12|u32(s)<<15|u32(n)<<18|u32(first)<<21;
  const u32 here=cells[cell];
  const int step[3]={1,w,1-w},ahead[3]={e,s,min(e,n)},behind[3]={o,n,min(o,s)};
- int best[2][3];
+ int best[2][3],windows[2][4]={{0,0,0,0},{0,0,0,0}};
  for(int axis=0;axis<3;++axis){
   u32 stones[2]={0,0};
   for(int i=-behind[axis];i<=ahead[axis];++i){
@@ -104,6 +108,9 @@ extern "C" __global__ void expand(const u8* cells,const Position* positions,int 
    const int mine=__popc(stones[0]>>j&63),theirs=__popc(stones[1]>>j&63);
    if(!theirs)best[0][axis]=max(best[0][axis],mine);
    if(!mine)best[1][axis]=max(best[1][axis],theirs);
+   if(HEXNET2)
+    #pragma unroll
+    for(int k=0;k<4;++k){windows[0][k]+=!theirs && mine>=k+2;windows[1][k]+=!mine && theirs>=k+2;}
   }
  }
  const int mine=max(best[0][0],max(best[0][1],best[0][2])),theirs=max(best[1][0],max(best[1][1],best[1][2]));
@@ -113,8 +120,9 @@ extern "C" __global__ void expand(const u8* cells,const Position* positions,int 
  out[0]={pack2(bit(OWN),bit(OPPONENT)),pack2(bit(LEGAL),1.f),pack2(test(at.remaining==1),test(at.remaining!=1)),pack2(bit(THIS_TURN),bit(LAST_TURN))};
  out[1]={pack2(best[0][0]/6.f,best[0][1]/6.f),pack2(best[0][2]/6.f,best[1][0]/6.f),pack2(best[1][1]/6.f,best[1][2]/6.f),
   pack2(test(empty && mine>=4),test(empty && theirs>=4))};
- out[2]={pack2(test(empty && mine>=5),test(empty && theirs>=5)),0,0,0};
- out[3]={0,0,0,0};
+ auto share=[&](int side,int k){return pack2(windows[side][k]/18.f,windows[side][k+1]/18.f);};
+ out[2]={pack2(test(empty && mine>=5),test(empty && theirs>=5)),share(0,0),share(0,2),share(1,0)};
+ out[3]={share(1,2),0,0,0};
 }
 
 // out = conv(relu(in*scale+bias)) (+ out), the seven-tap hex convolution of [cells][INPUT] into [cells][CHANNELS].
@@ -312,7 +320,7 @@ INLINE float* pooled(const uint4* in,const uint4* norm,const Position* positions
  if(threadIdx.x<2*CHANNELS){
   const int c=threadIdx.x%CHANNELS,kind=threadIdx.x/CHANNELS;float total=0;
   for(int r=0;r<POOL_ROWS;++r)total=kind?max(total,part[r][1][c]):total+part[r][0][c];
-  value[threadIdx.x]=kind?total:total/float(last-first);
+  value[threadIdx.x]=kind?total:total/float(max(1,last-first));
  }
  __syncthreads();
  return value;
@@ -342,33 +350,38 @@ extern "C" __global__ void pool(const uint4* in,const float4* weights,const Posi
  if(threadIdx.x<GROUPS)biases[blockIdx.x*GROUPS+threadIdx.x]=reinterpret_cast<uint4*>(result)[threadIdx.x];
 }
 
-// The far logit and win logit of each position from the trunk's normalized pooled mean and max. weights, binary32:
-// far [192], far bias and three unused; hidden [128][192], hidden biases [128]; value [128], value bias.
-extern "C" __global__ void value_head(const uint4* in,const uint4* norm,const float* weights,const Position* positions,float* far,float* win){
- constexpr int HIDDEN=128,PARTS=2;
- __shared__ float hidden[HIDDEN+1][PARTS];
+// The far logit and win logit of each position from the trunk's normalized pooled mean and max, and with HEXNET2 the bias
+// of each hidden channel of its policy [positions][POLICY_HIDDEN]. weights, binary32: far [192], far bias and three unused;
+// hidden [VALUE_HIDDEN][192], hidden biases [VALUE_HIDDEN]; value [VALUE_HIDDEN], value bias and three unused; context
+// [POLICY_HIDDEN][192].
+extern "C" __global__ void value_head(const uint4* in,const uint4* norm,const float* weights,const Position* positions,float* far,float* win,float* contexts){
+ constexpr int HIDDEN=VALUE_HIDDEN,CONTEXT=HEXNET2?POLICY_HIDDEN:0,OUTPUTS=HIDDEN+1+CONTEXT,PARTS=2*OUTPUTS<=POOL_ROWS*GROUPS?2:1;
+ static_assert(OUTPUTS<=POOL_ROWS*GROUPS && HIDDEN%4==0,"a thread computes at most one output");
+ __shared__ float hidden[OUTPUTS][PARTS];
  const float4* value=reinterpret_cast<const float4*>(pooled<true>(in,norm,positions));
- const int output=threadIdx.x/PARTS,slot=threadIdx.x%PARTS;   // output HIDDEN is the far logit
- const float* matrix=weights+2*CHANNELS+4,*biases=matrix+HIDDEN*2*CHANNELS,*last=biases+HIDDEN;
- if(output<=HIDDEN){
-  float sum=0;const float4* row=reinterpret_cast<const float4*>(output<HIDDEN?matrix+output*2*CHANNELS:weights);
+ const int output=threadIdx.x/PARTS,slot=threadIdx.x%PARTS;   // output HIDDEN is the far logit, those after it the context
+ const float* matrix=weights+2*CHANNELS+4,*biases=matrix+HIDDEN*2*CHANNELS,*last=biases+HIDDEN,*context=last+HIDDEN+4;
+ if(output<OUTPUTS){
+  float sum=0;const float4* row=reinterpret_cast<const float4*>(output<HIDDEN?matrix+output*2*CHANNELS:output==HIDDEN?weights:context+(output-HIDDEN-1)*2*CHANNELS);
   #pragma unroll 4
   for(int i=slot;i<2*CHANNELS/4;i+=PARTS){const float4 w=row[i],v=value[i];sum+=w.x*v.x+w.y*v.y+w.z*v.z+w.w*v.w;}
   hidden[output][slot]=sum;
  }
  __syncthreads();
+ auto total=[&](int i){float sum=hidden[i][0];for(int part=1;part<PARTS;++part)sum+=hidden[i][part];return sum;};
  if(threadIdx.x==0){
   float sum=last[HIDDEN];
-  for(int i=0;i<HIDDEN;++i)sum+=max(0.f,hidden[i][0]+hidden[i][1]+biases[i])*last[i];
-  win[blockIdx.x]=sum;far[blockIdx.x]=hidden[HIDDEN][0]+hidden[HIDDEN][1]+weights[2*CHANNELS];
+  for(int i=0;i<HIDDEN;++i)sum+=max(0.f,total(i)+biases[i])*last[i];
+  win[blockIdx.x]=sum;far[blockIdx.x]=total(HIDDEN)+weights[2*CHANNELS];
  }
+ if(threadIdx.x<CONTEXT)contexts[blockIdx.x*CONTEXT+threadIdx.x]=total(HIDDEN+1+threadIdx.x);
 }
 
-// Each cell's policy logit from the trunk: relu(norm) -> 1x1 to 32 -> relu -> 1x1 to one. A warp computes 16 cells.
-// weights: binary16 B fragments [CHANNELS/16][2][32 lanes]; tail, binary32: hidden biases [32], policy weights [32],
-// policy bias.
-extern "C" __global__ void policy_head(const uint4* in,const uint4* norm,const uint4* weights,const float* tail,float* policy,int cells){
- constexpr int WARPS=8,ROWS=16,TILES_N=4;
+// Each cell's policy logit from the trunk: relu(norm) -> 1x1 to POLICY_HIDDEN (+ value_head's contexts) -> relu -> 1x1 to
+// one. A warp computes 16 cells. weights: binary16 B fragments [CHANNELS/16][POLICY_HIDDEN/16][32 lanes]; tail, binary32:
+// hidden biases [POLICY_HIDDEN], policy weights [POLICY_HIDDEN], policy bias.
+extern "C" __global__ void policy_head(const uint4* in,const uint4* norm,const uint4* weights,const float* tail,const u32* geo,const float* contexts,float* policy,int cells){
+ constexpr int WARPS=8,ROWS=16,TILES_N=POLICY_HIDDEN/8;
  __shared__ uint4 slab[WARPS][GROUPS][ROWS];
  const int lane=threadIdx.x&31,warp=threadIdx.x>>5,first=(blockIdx.x*WARPS+warp)*ROWS;
  if(first>=cells)return;
@@ -386,18 +399,24 @@ extern "C" __global__ void policy_head(const uint4* in,const uint4* norm,const u
  for(int k=0;k<CHANNELS/16;++k){
   u32 a[4];ldmatrix(a,base+k*2*ROWS*16);
   #pragma unroll
-  for(int j=0;j<TILES_N/2;++j){const uint4 b=weights[(k*2+j)*32+lane];mma(sum[2*j],a,b.x,b.y);mma(sum[2*j+1],a,b.z,b.w);}
+  for(int j=0;j<TILES_N/2;++j){const uint4 b=weights[(k*(TILES_N/2)+j)*32+lane];mma(sum[2*j],a,b.x,b.y);mma(sum[2*j+1],a,b.z,b.w);}
  }
- float logit[2]={0,0};
+ float logit[2]={0,0};const float* context[2];
+ if(HEXNET2)
+  #pragma unroll
+  for(int i=0;i<2;++i)context[i]=contexts+position_of(geo[min(first+(lane>>2)+8*i,cells-1)])*POLICY_HIDDEN;
  #pragma unroll
  for(int j=0;j<TILES_N;++j)
   #pragma unroll
-  for(int i=0;i<4;++i){const int channel=8*j+2*(lane&3)+(i&1);logit[i/2]+=max(0.f,sum[j][i]+tail[channel])*tail[32+channel];}
+  for(int i=0;i<4;++i){
+   const int channel=8*j+2*(lane&3)+(i&1);const float bias=HEXNET2?tail[channel]+context[i/2][channel]:tail[channel];
+   logit[i/2]+=max(0.f,sum[j][i]+bias)*tail[POLICY_HIDDEN+channel];
+  }
  #pragma unroll
  for(int i=0;i<2;++i){
   float total=logit[i];
   total+=__shfl_xor_sync(0xffffffffu,total,1);total+=__shfl_xor_sync(0xffffffffu,total,2);
   const int cell=first+(lane>>2)+8*i;
-  if((lane&3)==0 && cell<cells)policy[cell]=total+tail[64];
+  if((lane&3)==0 && cell<cells)policy[cell]=total+tail[2*POLICY_HIDDEN];
  }
 }

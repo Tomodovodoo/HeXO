@@ -1,7 +1,7 @@
-"""The flat HexNet engine: a frozen network on hand-written CUDA kernels, fed by the native search queues.
+"""The flat engine: a frozen HexNet or HexNet2 on hand-written CUDA kernels, fed by the native search queues.
 
 hexnet_flat.cu holds the kernels and their data layout, src/hexnet_cuda.cpp packs, launches and decodes batches.
-`Engine` computes the same function as hexnet.HexNet in binary16 over crop cells alone, so a batch of mixed crop sizes
+`Engine` computes the same function as the network in binary16 over crop cells alone, so a batch of mixed crop sizes
 is one dense run of cells instead of padded canvases.
 """
 import ctypes as C
@@ -11,6 +11,7 @@ from pathlib import Path
 import weakref
 import numpy as np
 import torch
+from hexnet2 import HALO, HexNet2
 from neural_search import native, bind, ptr, checked
 
 SOURCE = Path(__file__).with_suffix('.cu')
@@ -34,10 +35,25 @@ bind('hxf_stats', None, ptr, ptr)
 
 
 def supports(model):
-    """Whether the kernels compute this network: the pre-activation trunk with a line convolution in every block."""
+    """Whether the kernels compute this network: a HexNet2 without attention, or the pre-activation HexNet with a line
+    convolution in every block, of 96 channels and with heads of a size that fits the kernels."""
+    c, (policy, value) = model.config, heads(model)
+    fits = c.channels == CHANNELS and policy in (32, 64, 128) and value % 32 == 0 and policy+value < 384
+    if isinstance(model, HexNet2):
+        return fits and not c.attended
+    return fits and c.block == 'pre' and c.line_length == 2*REACH+1 and all(c.lined(i) for i in range(c.blocks))
+
+
+def heads(model):
+    """Hidden channels of the policy and of the value head."""
     c = model.config
-    return (c.block == 'pre' and c.channels == CHANNELS and c.line_length == 2*REACH+1 and c.head_channels == 32
-            and c.value_hidden == 128 and all(c.lined(i) for i in range(c.blocks)))
+    return c.policy_hidden if isinstance(model, HexNet2) else c.head_channels, c.value_hidden
+
+
+def options(model):
+    """What the kernels of this network are compiled with."""
+    policy, value = heads(model)
+    return *OPTIONS, f'-DPOLICY_HIDDEN={policy}', f'-DVALUE_HIDDEN={value}', f'-DHEXNET2={int(isinstance(model, HexNet2))}'
 
 
 def fragments(matrix, tiles):
@@ -66,7 +82,9 @@ def line_taps(weight):
 
 
 def norm_affine(norm):
-    """An evaluation batch norm as [2, C]: scale and bias."""
+    """An evaluation batch norm or a hexnet2.Affine as [2, C]: scale and bias."""
+    if hasattr(norm, 'inverse'):
+        return np.stack([p.detach().cpu().double().numpy() for p in norm()])
     mean, var, weight, bias = (getattr(norm, k).detach().cpu().double().numpy()
                                for k in ('running_mean', 'running_var', 'weight', 'bias'))
     scale = weight/np.sqrt(var+norm.eps)
@@ -78,21 +96,32 @@ def pack_weights(model):
     if not supports(model):
         raise ValueError(f'The flat engine does not compute this network: {model.config}')
     get = lambda t: t.detach().cpu().float().numpy()
-    parts = {'stem': fragments(hex_taps(get(model.stem.weight), INPUTS), TILES)}
+    strips, hidden = isinstance(model, HexNet2), heads(model)[0]
+
+    def conv(layer, inputs=CHANNELS):
+        """HexNet2 keeps its seven taps [O, 7, I] in the order of hex_taps."""
+        weight = get(layer).transpose(1, 2, 0).reshape(7*inputs, -1) if strips else hex_taps(get(layer.weight), inputs)
+        return fragments(weight, TILES)
+
+    def first(layer):
+        """The weights and the bias of a layer's first output: HexNet2's other heads are for training."""
+        return get(layer.weight).reshape(len(layer.bias), -1)[0], get(layer.bias)[:1]
+    parts = {'stem': conv(model.stem, INPUTS)}
     for i, block in enumerate(model.blocks):
         parts[f'{i}.norm1'] = norm_affine(block.norm1).astype(np.float16)
-        parts[f'{i}.conv1'] = fragments(hex_taps(get(block.conv1.weight), CHANNELS), TILES)
+        parts[f'{i}.conv1'] = conv(block.conv1)
         if block.pool is not None:
             parts[f'{i}.pool'] = np.concatenate((get(block.pool.weight).ravel(), get(block.pool.bias)))
-        parts[f'{i}.line'] = line_taps(get(block.line.weight)).astype(np.float16)
+        parts[f'{i}.line'] = line_taps(get(block.taps if strips else block.line.weight)).astype(np.float16)
         parts[f'{i}.norm2'] = norm_affine(block.norm2).astype(np.float16)
-        parts[f'{i}.conv2'] = fragments(hex_taps(get(block.conv2.weight), CHANNELS), TILES)
+        parts[f'{i}.conv2'] = conv(block.conv2)
     parts['norm'] = norm_affine(model.norm).astype(np.float16)
-    parts['policy'] = fragments(get(model.policy_hidden.weight)[:, :, 0, 0].T, 4)
-    parts['policy_tail'] = np.concatenate((get(model.policy_hidden.bias), get(model.policy.weight).ravel(), get(model.policy.bias)))
-    parts['value'] = np.concatenate((get(model.far.weight).ravel(), get(model.far.bias), np.zeros(3, np.float32),
+    parts['policy'] = fragments(get(model.policy_hidden.weight).reshape(hidden, CHANNELS).T, hidden//8)
+    parts['policy_tail'] = np.concatenate((get(model.policy_hidden.bias), *first(model.spatial if strips else model.policy)))
+    parts['value'] = np.concatenate((*first(model.far), np.zeros(3, np.float32),
                                      get(model.value_hidden.weight).ravel(), get(model.value_hidden.bias),
-                                     get(model.value.weight).ravel(), get(model.value.bias)))
+                                     *first(model.value), np.zeros(3, np.float32),
+                                     get(model.policy_context.weight).ravel() if strips else np.zeros(0, np.float32)))
     offsets, size = {}, 0
     for name, value in parts.items():
         offsets[name] = size
@@ -128,7 +157,7 @@ def compile_source(source, architecture, options=()):
         rtc.nvrtcDestroyProgram(C.byref(program))
 
 
-def kernels(architecture, options=OPTIONS):
+def kernels(architecture, options):
     """compile_source of hexnet_flat.cu, kept on disk by source, options, architecture and torch build."""
     source = SOURCE.read_text(encoding='utf-8')
     key = hashlib.sha256(repr((source, architecture, tuple(options), torch.__version__)).encode()).hexdigest()[:24]
@@ -157,7 +186,7 @@ def available(model, device):
         return False
     major, minor = torch.cuda.get_device_capability(device)
     try:
-        kernels(f'sm_{major}{minor}')
+        kernels(f'sm_{major}{minor}', options(model))
     except (RuntimeError, OSError):
         return False
     return True
@@ -187,11 +216,12 @@ class Engine:
         index = torch.cuda.current_device() if self.device.index is None else self.device.index
         major, minor = torch.cuda.get_device_capability(index)
         blob, offsets = pack_weights(model)
-        image = kernels(f'sm_{major}{minor}')
+        image = kernels(f'sm_{major}{minor}', options(model))
         weights = torch.from_numpy(blob).to(self.device)
         arena = torch.empty(native.hxf_arena(self.CELLS, self.POSITIONS), dtype=torch.uint8, device=self.device)
         torch.cuda.synchronize(index)   # the engine reads the weights on its own stream
-        order, shape = launch_order(offsets, len(model.blocks)), np.array(SHAPE, np.int32)
+        inset = HALO-model.config.margin if isinstance(model, HexNet2) else 0    # crops hold all legal cells
+        order, shape = launch_order(offsets, len(model.blocks)), np.array((*SHAPE, inset), np.int32)
         self.ptr = native.hxf_new(image, weights.data_ptr(), order.ctypes.data, len(model.blocks), arena.data_ptr(),
                                   self.CELLS, self.POSITIONS, shape.ctypes.data, index)
         checked(self.ptr)
