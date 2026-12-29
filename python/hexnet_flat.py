@@ -149,6 +149,20 @@ def kernels(architecture, options=OPTIONS):
     return cubin
 
 
+def available(model, device):
+    """Whether the engine runs `model` on `device`: a network it computes, on a CUDA device its kernels compile for. The first
+    call for a GPU architecture compiles them, which takes several seconds."""
+    device = torch.device(device)
+    if device.type != 'cuda' or not supports(model):
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    try:
+        kernels(f'sm_{major}{minor}')
+    except (RuntimeError, OSError):
+        return False
+    return True
+
+
 def launch_order(offsets, blocks):
     """The blob offsets in the order src/hexnet_cuda.cpp reads them; -1 for a block without pooling."""
     names = ['stem', *(f'{i}.{part}' for i in range(blocks) for part in ('norm1', 'conv1', 'pool', 'line', 'norm2', 'conv2')),

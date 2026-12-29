@@ -1267,6 +1267,19 @@ class FusedCudaTests(unittest.TestCase):
         self.assertIsInstance(flight, native_dense.Forward)
         check(wide, flight, .1)
 
+    def test_play_searches_on_the_flat_engine_where_the_network_allows(self):
+        import hexnet_flat
+        from play import Bubble
+        for blocks, config, flat in ((2, {}, True), (1, dict(channels=32), False)):
+            model = hexnet.HexNet(hexnet.HexNetConfig(blocks=blocks, **config)).eval()
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)/'model.pt'
+                hexnet.save_model(path, model)
+                evaluator = Bubble(path, 'cuda').scheduler()
+            self.assertEqual((hexnet_flat.available(model, 'cuda'), evaluator.flat is not None), (flat, flat))
+            if flat:
+                evaluator.flat.close()
+
     def test_actor_graph_captures_while_another_thread_runs_cuda_work(self):
         # The actor's launcher thread captures new canvases while its main
         # thread may evaluate, load a model or read memory statistics.

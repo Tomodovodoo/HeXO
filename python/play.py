@@ -529,10 +529,14 @@ class Bubble:
         self.native = None
 
     def scheduler(self):
-        """The same weights for the hybrid scheduler's packed batches of up to 128 rows (see `search`), made on first use."""
+        """The same weights for the hybrid scheduler's packed batches of up to 128 rows (see `search`), on the flat engine
+        where it runs; made on first use."""
         import hexnet
+        import hexnet_flat
         if self.native is None:
-            self.native = hexnet.DenseEvaluator(self.evaluator.model, self.evaluator.device, self.sha256, max_batch=128)
+            model, device = self.evaluator.model, self.evaluator.device
+            self.native = hexnet.DenseEvaluator(model, device, self.sha256, max_batch=128,
+                                                flat=hexnet_flat.available(model, device))
         return self.native
 
 
