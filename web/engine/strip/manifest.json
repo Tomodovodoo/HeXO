@@ -5,11 +5,11 @@
   "channels": 96,
   "margin": 4
  },
- "model_version": "f24173ed5186467d4acb788516e264ab8fabacc80e2e6872eeb33cffd4e39eb0",
- "source_sha256": "e71776f8a092ed993210380eec68b34150c4d620e48d1d25c2e0eb426704b3de",
+ "model_version": "76624a550c028bd9b1dcaaef556f74b255371d72efc890b87961c111c481028c",
+ "source_sha256": "b8d858c9a3c96e0ab40cd18feafea563d32ac99624c423cfba35c9b8267430b2",
  "files": {
   "bubble-simd.bin": {
-   "sha256": "5eda528c8168a431f7d497abc0eaf3446f0b2b9d09b5c9681b9d274e7d9aeabd",
+   "sha256": "b550a3c4cb90e56fc71e1b27749fa45c04ea0c331dc467c5995e87f11f1ca53d",
    "bytes": 1967908
   }
  }

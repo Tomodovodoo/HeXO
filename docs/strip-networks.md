@@ -1,6 +1,6 @@
 # Strip networks
 
-A strip network (`python/hexnet2.py`) is HexNet's line ResNet made cheap to evaluate. It draws 4 cells around the stones instead of all 8 that are legal, and has 6 blocks instead of 10. An evaluation takes RATIO of the time of checkpoint 565000 (10 blocks, 96 channels), so a search of the same length looks at MORE times as many positions.
+A strip network (`python/hexnet2.py`) is HexNet's line ResNet made cheap to evaluate. It draws 4 cells around the stones instead of all 8 that are legal, and has 6 blocks instead of 10. In full batches an evaluation takes 0.36 of the GPU time of checkpoint 565000 (10 blocks, 96 channels), so a search in the same GPU time looks at 2.6 times as many positions.
 
 ## Why small
 
@@ -11,7 +11,16 @@ Between networks of nearly the same strength, the faster one wins at equal time.
 
 ## Results
 
-RESULTS
+The 6-block network with the new search against checkpoint 565000 with the search of October 2026, both in the same GPU time:
+
+| Simulations a stone | Evaluations | Elo | 95% interval |
+|---|---|---:|---|
+| 264 against 64 | 2.6 to 1 | +145 | +117 to +176 |
+| 1,220 against 256 | 2.6 to 1 | +69 | +41 to +98 |
+
+Each is one match of 250 pairs, on openings kept for this test; both games of a pair share their opening and swap the colours. Of the 1,000 games, 998 ended by six in a row and two at the move limit.
+
+The gain comes from speed. With 340 simulations a stone on both sides and the same search, the 6-block network scored -17 Elo (-49 to +14, 200 pairs). So it helps wherever the network takes most of the time: in batches on the GPU, in the browser and on a processor. A single game on a fast GPU is limited by the one thread that runs its search: in turns of 400 ms on a busy machine the 6-block network searched 1.2 to 1.3 times as many simulations as 565000.
 
 ## The network
 
@@ -65,4 +74,4 @@ A run that starts from random weights still trains a HexNet: nobody has tried a 
 
 ## Kernels
 
-`python/hexstrip.py` defines the residual block of the network twice: a PyTorch reference and fused CUDA kernels for its forward and backward pass (`hexstrip.cu`, compiled when first used by the NVRTC library in PyTorch's own wheel, without a CUDA toolkit). A batch is a strip: boards of one width stacked on each other, so no board is padded to the size of another. A 10-block network trains at 4,700 positions a second on an RTX 3070 Ti, a 6-block one at 7,000.
+`python/hexstrip.py` defines the residual block of the network twice: a PyTorch reference and fused CUDA kernels for its forward and backward pass (`hexstrip.cu`, compiled when first used by the NVRTC library in PyTorch's own wheel, without a CUDA toolkit). A batch is a strip: boards of one width stacked on each other, so no board is padded to the size of another. On an RTX 3070 Ti a 6-block network trained at up to 4,800 positions a second and a 10-block one at 2,900, with other work on the same machine.

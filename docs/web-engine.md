@@ -104,7 +104,7 @@ single `model/manifest.json` still loads it, with no select.
 
 On CPU the picker puts the latest six-block 96-channel margin-four export first, falling back to
 `web/engine/strip/manifest.json`. Saved selections still take priority. The bundled weights are the packed
-output of `python python/export_web.py p6.pt OUT` for the source SHA-256 in that manifest. Only the CPU file
+output of `python python/export_web.py p6u.pt OUT` for the source SHA-256 in that manifest. Only the CPU file
 is bundled. The same exporter packs ten-block strips and compatible 96-channel pre-activation HexNets,
 preserving each network's own margin. Other architectures keep their ONNX graphs.
 
