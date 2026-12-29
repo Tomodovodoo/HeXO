@@ -41,6 +41,13 @@ simulation budgets and policy targets stay the same. It can choose an eligible m
 halving round. Proven roots retain shortest wins and longest resistance. `--eval-search-choice policy` sets it
 for both model sides of ordinary matches, including runs whose saved configuration used Gumbel.
 Fixed-budget and timed play use the same policy choice by default. Training actors retain Gumbel exploration.
+
+A new run searches 8 root candidates with PUCT below the root ([neural-search.md](neural-search.md)). Its Gumbel draws
+stay on, although a search without them is stronger: a frozen suite has 50 openings, and two checkpoints that meet in
+the same one again would repeat their game. Reports count only under the search they were played with, so a run whose
+`config.json` does not name `puct`, `urgency`, `search_choice` or another of these settings keeps the search from before
+it existed. `--eval-puct 1.8 --eval-urgency 0.7 --eval-root-samples 8` moves such a run to the present one and starts its
+comparisons afresh.
 Historical reports without this field used `gumbel`; completed `@policy` benchmarks keep their original names.
 
 ## Fixed search comparisons

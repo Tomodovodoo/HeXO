@@ -186,11 +186,10 @@ class MatchGame:
                     plies=len(self.moves), moves=self.moves, **(dict(error=self.error) if self.error else {}))
 
 
-def play(games, leaf_batch, heartbeat=lambda finished: None, schedule=None, packed=False):
+def play(games, leaf_batch, heartbeat=lambda finished: None, schedule=None):
     """Run MatchGames to completion in one engine; returns their records in input order. heartbeat(records of
-    the finished games, in finishing order) is called after every engine step. `packed` feeds the network natively
-    packed batches, the ones a flat engine takes."""
-    engine, records = Engine(leaf_batch, schedule=schedule, native_feed=packed, native_packing=packed), {}
+    the finished games, in finishing order) is called after every engine step."""
+    engine, records = Engine(leaf_batch, schedule=schedule, native_feed=True, native_packing=True), {}
     try:
         for game in games:
             if game.over():
@@ -808,10 +807,10 @@ class Pool:
     engine once and returns [(lane, record)] of the games that finished, so a finished game's slot can be refilled
     before the next step. running() counts games in flight (`running`); moves() is the
     placements played after their openings by the games in flight. close() stops the engine's solver and
-    releases the games still in flight, which are discarded. `packed` as in play()."""
+    releases the games still in flight, which are discarded."""
 
-    def __init__(self, leaf_batch, schedule=None, packed=False):
-        self.engine = Engine(leaf_batch, schedule=schedule, native_feed=packed, native_packing=packed)
+    def __init__(self, leaf_batch, schedule=None):
+        self.engine = Engine(leaf_batch, schedule=schedule, native_feed=True, native_packing=True)
         self.games, self.ready = {}, []
         self.started = time.perf_counter()
 
@@ -1151,7 +1150,7 @@ class Evaluator:
         Status shows the session's pairing from its first pass. When auxiliary is supplied, free slots
         may launch independent idle lanes up to two poolfuls per session; admissions stop for higher-priority work,
         but every launched colour pair still drains and is persisted."""
-        pool = Pool(self.config.actor.leaf_batch, Schedule.of(self.settings), packed=self.config.actor.flat_engine)
+        pool = Pool(self.config.actor.leaf_batch, Schedule.of(self.settings))
         waiting, added, failed = {}, {}, {}
         placed, completed, shown_completed = 0, 0, 0
         gate_at, gate_open, miss, miss_at, checked_at = -float('inf'), False, None, 0., -float('inf')
@@ -2213,7 +2212,7 @@ class Evaluator:
 
 def loop(args):
     run = Path(args.run)
-    config = kernel_config(dense_config.load(run), getattr(args, 'net_kernels', None), getattr(args, 'flat_engine', None))
+    config = kernel_config(dense_config.load(run), getattr(args, 'net_kernels', None))
     settings = dense_config.override(config.evaluation, args, 'eval_')
     if any(getattr(settings, name) % 2 for name in ('games', 'previous_games', 'anchor_games', 'anchor_session_games', 'sprt_max_games', 'pool_games', 'sprt_min_games')):
         raise ValueError('Evaluation game counts must be even: every opening is played with both colours')
@@ -2265,7 +2264,7 @@ def calibrate(args):
     --extra plies, then score each original ply's TD(lambda) target (dense_data.value_targets), the raw root
     value and the masked baseline (p = 1/2) against the realised result, overall and per continuation length."""
     run = Path(args.run)
-    config = kernel_config(dense_config.load(run), getattr(args, 'net_kernels', None), getattr(args, 'flat_engine', None))
+    config = kernel_config(dense_config.load(run), getattr(args, 'net_kernels', None))
     model = load(run, config, source=resolve(run))
     chosen = []
     for path in reversed(dense_data.shard_dirs(run)):
@@ -2280,7 +2279,7 @@ def calibrate(args):
                        dict(index=k), graphs=settings.search_graph, choices=settings.search_choice,
                        options=dense_config.search_options(settings)) for k, e in enumerate(chosen)]
     started = time.perf_counter()
-    records = play(games, config.actor.leaf_batch, packed=config.actor.flat_engine)
+    records = play(games, config.actor.leaf_batch)
     methods = ['masked', 'root']+[f'td{lam:g}' for lam in args.lambdas]
     buckets = [(a, min(b, args.extra)) for a, b in ((1, 32), (33, 96), (97, args.extra)) if a <= args.extra]
     scores = {}  # (method, bucket) -> [log loss sum, brier sum, n]
@@ -2326,7 +2325,7 @@ def calibrate(args):
 def match(args):
     """Paired match of --a against --b; each side has its own model instance, trees and solver budgets."""
     run = Path(args.run)
-    config = kernel_config(dense_config.load(run), getattr(args, 'net_kernels', None), getattr(args, 'flat_engine', None))
+    config = kernel_config(dense_config.load(run), getattr(args, 'net_kernels', None))
     settings = replace(config.evaluation,
                        external_engine=getattr(args, 'eval_external_engine', None) or config.evaluation.external_engine,
                        external_name=getattr(args, 'eval_external_name', None) or config.evaluation.external_name)
@@ -2369,8 +2368,7 @@ def match(args):
         records = play(paired_games(models['a'], anchor if args.b == anchor else models['b'], args.games,
                                     f'match/{args.a}/{args.b}', config, settings, external, book,
                                     sides=(sides['a'], sides['b']), candidate=args.a, opponent=args.b),
-                       config.actor.leaf_batch, heartbeat=record, schedule=Schedule.of(settings),
-                       packed=config.actor.flat_engine)
+                       config.actor.leaf_batch, heartbeat=record, schedule=Schedule.of(settings))
     finally:
         if external is not None and hasattr(external, 'close'):
             external.close()
@@ -2388,30 +2386,26 @@ def settle(args):
     print(json.dumps(request_settle(args.run, args.checkpoint), indent=2))
 
 
-def kernel_config(config, mode, flat=None):
-    """`config` with this process's model kernels and flat engine where given, leaving the run config untouched."""
-    actor = config.actor if mode is None else replace(config.actor, net_kernels=mode, cuda_graphs=False)
-    return replace(config, actor=actor if flat is None else replace(actor, flat_engine=flat))
+def kernel_config(config, mode):
+    """Override evaluator model kernels in this process, leaving the run config untouched."""
+    return (config if mode is None else replace(
+        config, actor=replace(config.actor, net_kernels=mode, cuda_graphs=False)))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest='command', required=True)
-    flat = "play on hexnet_flat's CUDA kernels in natively packed batches"
     p = sub.add_parser('loop'); p.add_argument('--run', required=True); p.add_argument('--once', action='store_true')
     p.add_argument('--poll', type=float, default=30.)
     p.add_argument('--net-kernels', choices=('reference', 'fused'), help='model kernels for this evaluator process')
-    p.add_argument('--flat-engine', action=argparse.BooleanOptionalAction, help=flat)
     dense_config.add_arguments(p.add_argument_group('evaluation overrides for this process'), dense_config.EvaluationSettings, 'eval_')
     p = sub.add_parser('calibrate'); p.add_argument('--run', required=True)
     p.add_argument('--net-kernels', choices=('reference', 'fused'), help='model kernels for this process')
-    p.add_argument('--flat-engine', action=argparse.BooleanOptionalAction, help=flat)
     p.add_argument('--lambdas', type=float, nargs='+', default=[.5, .7, .9, 1.])
     p.add_argument('--games', type=int, default=100); p.add_argument('--sims', type=int, default=64)
     p.add_argument('--extra', type=int, default=256)
     p = sub.add_parser('match'); p.add_argument('--run', required=True); p.add_argument('--a', required=True)
     p.add_argument('--net-kernels', choices=('reference', 'fused'), help='model kernels for this process')
-    p.add_argument('--flat-engine', action=argparse.BooleanOptionalAction, help=flat)
     p.add_argument('--b', required=True); p.add_argument('--games', type=int, default=32); p.add_argument('--sims', type=int)
     p.add_argument('--eval-external-engine'); p.add_argument('--eval-external-name')
     for side in 'ab':

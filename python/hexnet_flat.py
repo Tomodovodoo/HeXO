@@ -8,6 +8,7 @@ import ctypes as C
 import hashlib
 import os
 from pathlib import Path
+import warnings
 import weakref
 import numpy as np
 import torch
@@ -179,15 +180,16 @@ def kernels(architecture, options):
 
 
 def available(model, device):
-    """Whether the engine runs `model` on `device`: a network it computes, on a CUDA device its kernels compile for. The first
-    call for a GPU architecture compiles them, which takes several seconds."""
+    """Whether the engine runs `model` on `device`: a network it computes, on a CUDA device its kernels compile for (a
+    warning says when they do not). The first call for a GPU architecture compiles them, which takes several seconds."""
     device = torch.device(device)
     if device.type != 'cuda' or not supports(model):
         return False
     major, minor = torch.cuda.get_device_capability(device)
     try:
         kernels(f'sm_{major}{minor}', options(model))
-    except (RuntimeError, OSError):
+    except (RuntimeError, OSError) as error:
+        warnings.warn(f'Search runs on the network\'s modules, which is slower: {error}', RuntimeWarning, stacklevel=2)
         return False
     return True
 

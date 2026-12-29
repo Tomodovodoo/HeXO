@@ -225,9 +225,9 @@ class Evaluator(hexnet.DenseEvaluator):
 class Model:
     """A frozen evaluator, its identity and its position cache; trees of one Model share GPU batches."""
 
-    def __init__(self, net, sha, checkpoint, device, max_batch, cache_positions, cuda_graphs=False, flat=False):
+    def __init__(self, net, sha, checkpoint, device, max_batch, cache_positions, cuda_graphs=False):
         self.sha, self.checkpoint, self.config = sha, checkpoint, net.config
-        self.evaluator = Evaluator(net, device, sha, max_batch, cuda_graphs=cuda_graphs, flat=flat)
+        self.evaluator = Evaluator(net, device, sha, max_batch, cuda_graphs=cuda_graphs, flat=True)
         self.cache = EvaluationCache(cache_positions)
 
     def tree(self, history, seed, tactics, graph=False, limit=0, **options):
@@ -239,8 +239,7 @@ class Model:
 
 
 def load(run, config, initial=None, source=None):
-    """Model for `resolve` under config.actor.model_source (or an explicit (checkpoint, path) `source`). With flat_engine a
-    source the flat kernels do not compute runs on its modules."""
+    """Model for `resolve` under config.actor.model_source (or an explicit (checkpoint, path) `source`)."""
     checkpoint, path = source or resolve(run, initial, config.actor.model_source, config.learner.variant)
     if path is None:
         torch.manual_seed(config.seed)
@@ -249,12 +248,8 @@ def load(run, config, initial=None, source=None):
     else:
         net, sha = hexnet.load_model(path), digest(path)
     net.set_kernels(config.actor.net_kernels)
-    flat = config.actor.flat_engine
-    if flat and source:
-        from hexnet_flat import supports
-        flat = supports(net)
     return Model(net, sha, checkpoint, config.device, config.actor.leaf_batch, config.actor.cache_positions,
-                 cuda_graphs=config.actor.cuda_graphs and source is None, flat=flat)
+                 cuda_graphs=config.actor.cuda_graphs and source is None)
 
 
 def position_key(history):
@@ -437,7 +432,7 @@ class Engine:
         needed = {model for model, _, _, _ in self.inflight}
         for slot in [*self.slots, *(entry[0] for entry in self.closing)]:
             needed.add(slot.model)
-            needed.update(getattr(slot, 'trees', {}))
+            needed.update(getattr(slot, 'sides', ()))
         for model in list(self.feeds):
             if model not in needed:
                 feed = self.feeds[model]
@@ -670,7 +665,7 @@ class Engine:
             finished = set(map(id, done))
             if self.native_feed:
                 for slot in done:
-                    for tree in getattr(slot, 'trees', {None: slot.tree}).values():
+                    for tree in slot.trees.values() if hasattr(slot, 'trees') else (slot.tree,):
                         for feed in self.feeds.values():
                             feed.detach(tree)
             for key in finished:

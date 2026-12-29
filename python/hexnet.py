@@ -666,23 +666,18 @@ def graph_class():
 
 
 class DenseEvaluator:
-    """Frozen bf16 evaluator with the NeuralEvaluator contract consumed by neural_search. With HEXO_STRIP=1 a HexNet with
-    fused kernels on CUDA runs as the hexnet2 network that computes the same function.
+    """Frozen bf16 evaluator with the NeuralEvaluator contract consumed by neural_search.
 
     evaluate(histories) returns, in input order, dicts with 'actions' int64 [N, 2]
     in native legal order, 'logits' float32 [N], 'q' float32 [N] (V(s) broadcast),
     'player', 'remaining' and 'model_version'. With `flat`, batches packed by the native search queues
-    (native_dense.submit) run on hexnet_flat's kernels.
+    (native_dense.submit) run on hexnet_flat's kernels where those compute the network.
     """
     def __init__(self, model, device='cuda', model_version=None, max_batch=512, cuda_graphs=False, flat=False):
         model = copy.deepcopy(model).requires_grad_(False)
         self.model_version = model_version or model_digest(model)
         self.device = torch.device(device)
         self.cuda = self.device.type == 'cuda'
-        if self.cuda and model.net_kernels == 'fused' and os.environ.get('HEXO_STRIP') == '1':
-            import hexnet2    # the same function on faster kernels
-            if hexnet2.convertible(model):
-                model = hexnet2.convert(model).requires_grad_(False).set_kernels('fused')
         self.memory_format = memory_format(model.config, self.cuda and model.net_kernels == 'fused')
         self.model = model.to(self.device, memory_format=self.memory_format).eval()
         self.max_batch = max_batch
@@ -692,9 +687,10 @@ class DenseEvaluator:
         if cuda_graphs and self.cuda and not hasattr(model, 'launch'):    # hexnet2 prepares its own launches
             self.graph = graph_class()(self.model)
         self.flat = None
-        if flat and self.cuda:
-            from hexnet_flat import Engine
-            self.flat = Engine(self.model, self.device)
+        if flat:
+            import hexnet_flat
+            if hexnet_flat.available(self.model, self.device):
+                self.flat = hexnet_flat.Engine(self.model, self.device)
 
     def predict(self, planes):
         with torch.autocast(self.device.type, torch.bfloat16, enabled=self.cuda):

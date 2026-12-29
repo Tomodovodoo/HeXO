@@ -485,7 +485,8 @@ class GraphSearch(unittest.TestCase):
             book = dense_openings.Book(run, config.evaluation)
         for game in dense_eval.paired_games(model, model, 2, 'test', config, config.evaluation, None, book, sides=sides):
             colour = game.record['challenger_color']
-            self.assertEqual((game.options[colour], game.options[1-colour]), (dict(q_range_floor=.5, gumbel_scale=0.), {}))
+            other = dense_config.search_options(config.evaluation)
+            self.assertEqual((game.options[colour], game.options[1-colour]), (dict(other, q_range_floor=.5, gumbel_scale=0.), other))
             self.assertEqual(len(game.trees), 2)
             game.finish()
 

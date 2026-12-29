@@ -8,7 +8,7 @@ Kernel dimensions are runtime arguments, so an actor compiles four kernels once 
 
 ## Flat engine
 
-The flat engine evaluates a frozen model's packed search batches on CUDA kernels written for the whole network, without PyTorch in the loop. `--flat-engine` turns it on for the actors and for the evaluator's `loop`, `match` and `calibrate`. The play page uses it by itself where it runs (`hexnet_flat.available`). A batch is one dense run of the crop cells of its positions: crops of any size share it, and no cell is padding. It takes networks of 96 channels with pre-activation blocks and a line convolution in every block (`hexnet_flat.supports`). The model an actor trains must be one; opponents and rated checkpoints that are not run on the network's modules.
+The flat engine evaluates a frozen model's packed search batches on CUDA kernels written for the whole network, without PyTorch in the loop. Actors, the evaluator, timed players and the play page use it wherever it runs (`hexnet_flat.available`), whatever `--net-kernels` says. A batch is one dense run of the crop cells of its positions: crops of any size share it, and no cell is padding. It takes networks of 96 channels with pre-activation blocks and a line convolution in every block (`hexnet_flat.supports`). Other networks run on their modules, and so does every network on the CPU or on a GPU the kernels do not compile for, which a warning reports.
 
 - `python/hexnet_flat.cu` holds the kernels and their data layout. Hex convolutions run on tensor cores with binary16 operands and accumulators. Each block loads the stretch of cells its outputs can see into shared memory once and gathers every tap from there. The line convolution, pooling and both heads are plain binary16 and binary32 code.
 - `python/hexnet_flat.py` packs the weights into the kernels' layout and compiles the source with the NVRTC library PyTorch ships, once per GPU architecture, into the Triton cache folder.
@@ -30,7 +30,7 @@ Paired reference/fused/fused/reference windows on frozen real inputs, with the t
 | Learner samples/s (batch 256, full training step) | 442.6 | 652.7 | 1.47x |
 | Actor positions/s, fused with CUDA graphs, batch 128 | 671 | 1051 | 1.57x |
 
-Self-play with 256-simulation full searches, 96 games and the 10-block, 96-channel network, before and after `--flat-engine` with the card to itself:
+Self-play with 256-simulation full searches, 96 games and the 10-block, 96-channel network, before and after the flat engine with the card to itself:
 
 | Work | Fused with CUDA graphs | Flat engine | Gain |
 |---|---:|---:|---:|
@@ -48,7 +48,7 @@ python -m pip install triton-windows==3.6.0.post26
 python python/bubble.py train --run runs/bubble --net-kernels fused
 ```
 
-On Linux install `triton` instead. The [Windows wheel](https://github.com/triton-lang/triton-windows) bundles its compiler; no CUDA toolkit or MSVC is needed. Started by hand, the learner, actors and evaluator each take `--net-kernels fused`, the actors `--cuda-graphs`, and the actors and the evaluator `--flat-engine`.
+On Linux install `triton` instead. The [Windows wheel](https://github.com/triton-lang/triton-windows) bundles its compiler; no CUDA toolkit or MSVC is needed. Started by hand, the learner, actors and evaluator each take `--net-kernels fused` and the actors `--cuda-graphs`. The flat engine needs no flag.
 
 ## Reproduce
 
