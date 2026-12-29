@@ -94,7 +94,7 @@ class DensePlayer:
             graph.close()
             self._timed_hybrid = None
         if getattr(self, '_whole_turn', None):
-            self._whole_turn.close()
+            self._whole_turn[1].close()
             self._whole_turn = None
         self.cache = EvaluationCache(4096)
 

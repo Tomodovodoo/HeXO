@@ -7,6 +7,7 @@ is worth what the opponent's search after it expects from its best reply.
 
 First comes one look at the position itself, which finds the turns that win on the spot, then a short search after each of
 the network's best first stones. That ranks the second stones and gives the turns their first values."""
+import math
 import time
 
 import numpy as np
@@ -47,11 +48,12 @@ class TurnSearch:
     """The graphs and threads one game searches its turns with. They stay from turn to turn until close()."""
 
     def __init__(self, evaluator, version, history, *, cache=None, threads=THREADS, graphs=GRAPHS, finalists=FINALISTS,
-                 first=FIRST, look=LOOK, least=LEAST, prior=1., seed=1740, **tree):
+                 first=FIRST, look=LOOK, least=LEAST, prior=1., rows=ROWS, wait=WAIT[1], seed=1740, **tree):
         from hybrid_scheduler import SearchPool
         from neural_search import GameGraph
         self.evaluator, self.pools, self.graphs = evaluator, [], []
         self.finalists, self.first, self.look, self.least, self.prior = finalists, first, look, least, prior
+        self.rows, self.wait = rows, wait
         self.rate = None    # simulations a millisecond of all threads in the last turn that took long enough to tell
         try:
             for thread in range(threads):
@@ -72,12 +74,12 @@ class TurnSearch:
             graph.close()
         self.pools, self.graphs = [], []
 
-    def search(self, history, side, remaining, *, end=None, simulations=None, stopped=lambda: False,
-               publish=lambda turn: None):
-        """The best turn for `side`, which has `remaining` stones to place after `history`, within about `simulations`
-        in all, or until time.monotonic() is `end`. `stopped()` ends the search early; `publish(turn)` gets the best turn
-        so far when a rung opens. Returns dict(stones, value, exact_winner, simulations, evaluated, batches, turns);
-        `stones` is None when the time was too short or the position is lost."""
+    def search(self, history, side, remaining, *, end=None, simulations=None, stopped=lambda race: False,
+               publish=lambda race: None):
+        """The best turn for `side`, which has `remaining` stones to place after `history`, until time.monotonic() is
+        `end` and within about `simulations` in all, whichever comes first of those that are given. `stopped(race)`, asked
+        all the time, ends the search early; `publish(race)` is called when the turns are ranked and when a rung opens.
+        Returns the finished Race with what it cost: `stones` is None when the time was too short or the position is lost."""
         from hybrid_scheduler import InferenceService
         history = [list(map(int, cell)) for cell in history]
         for pool in self.pools:
@@ -92,23 +94,26 @@ class TurnSearch:
         finally:
             service.close()
         stats = service.stats()
-        return dict(stones=race.stones, value=race.value, exact_winner=race.exact_winner, turns=race.turns,
-                    simulations=race.spent, evaluated=stats['launched_rows'], batches=stats['batches'])
+        race.evaluated, race.batches = stats['launched_rows'], stats['batches']
+        return race
 
 
 class Race:
-    """One search of a TurnSearch: its turns, its clock or simulations, and the searches that run."""
+    """One search of a TurnSearch: its `turns`, its clock and its simulations (`spent` so far), and the searches that run.
+    The best turn is `stones`, worth `value` to the side to move. `exact_winner` is that side when the turn wins for sure,
+    `plies` placements from the start, and the other one when the position is lost, else -1."""
 
     def __init__(self, search, service, history, side, remaining, end, simulations, stopped, publish):
         self.search, self.service, self.history, self.side, self.remaining = search, service, history, side, remaining
-        self.end, self.budget, self.stopped, self.publish = end, simulations, stopped, publish
+        self.end, self.budget = math.inf if end is None else end, math.inf if simulations is None else simulations
+        self.stopped, self.publish = stopped, publish
         self.tokens = dict.fromkeys(search.slots, 0)
-        self.turns, self.spent, self.promised = [], 0, 0
-        self.stones, self.value, self.exact_winner = None, None, -1
+        self.turns, self.racing, self.lost, self.spent, self.promised = [], [], [], 0, 0
+        self.stones, self.value, self.exact_winner, self.plies = None, None, -1, 0
         self.began, self.before = time.monotonic(), 0
 
     def over(self):
-        return self.stopped() or (time.monotonic() >= self.end if self.budget is None else self.spent >= self.budget)
+        return self.stopped(self) or self.spent >= self.budget or time.monotonic() >= self.end
 
     def pace(self):
         """Simulations a millisecond: those of this search once it has gone on for a while, before that of the last."""
@@ -117,22 +122,21 @@ class Race:
 
     def left(self):
         """The simulations there is still room for."""
-        if self.budget is not None:
-            return max(0, self.budget-self.spent-self.promised)
-        return max(0., self.end-time.monotonic())*1000*self.pace()
+        return max(0, min(self.budget-self.spent-self.promised, (self.end-time.monotonic())*1000*self.pace()))
 
-    def ask(self, slot, stones, samples, work=0, ms=0., others=ROWS, fresh=True):
+    def ask(self, slot, stones, samples, work=0, ms=0., others=0, fresh=True):
         """Has the graph at `slot` search the position after `stones`, with `work` simulations or for `ms` milliseconds.
         `others` is how many searches run beside this one: the fewer, the more of its evaluations may be pending. A
         `fresh` search forgets what the graph holds."""
         self.promised += work
+        pending = max(WAIT[0], min(self.search.wait, self.search.rows//others)) if others else WAIT[0]
         self.service.retarget(*slot, self.history+stones, expected=self.tokens[slot], work=work, ms=ms, samples=samples,
-                              views=1, in_flight=max(WAIT[0], min(WAIT[1], ROWS//others)), keep=1 if fresh else None)
+                              views=1, in_flight=pending, keep=1 if fresh else None)
 
     def answers(self):
         """[(slot, event)] of the searches that finish next; empty once the search is over."""
         while not self.over():
-            wait = 20. if self.budget is not None else min(20., max(0., self.end-time.monotonic())*1000)
+            wait = min(20., max(0., self.end-time.monotonic())*1000)
             found = []
             while self.service.wait(wait) and (event := self.service.event()) is not None:
                 slot, wait = (event['producer'], event['game']), 0.
@@ -151,8 +155,9 @@ class Race:
         value = float(event['edges'][:, 5] @ event['edges'][:, 3])
         return value if mover == self.side else -value
 
-    def win(self, stones):
-        self.stones, self.value, self.exact_winner = [list(map(int, s)) for s in stones][:self.remaining], 1., self.side
+    def win(self, stones, plies):
+        self.stones, self.value = [list(map(int, s)) for s in stones][:self.remaining], 1.
+        self.exact_winner, self.plies = self.side, plies
 
     def run(self):
         if not self.look() or not self.turns:
@@ -160,7 +165,7 @@ class Race:
         if len(self.turns) == 1:
             self.stones, self.value = self.turns[0].stones, self.turns[0].value
             return
-        self.publish(self.turns[0])
+        self.publish(self)
         self.began, self.before, self.promised = time.monotonic(), self.spent, 0
         self.compete()
         ms = (time.monotonic()-self.began)*1000
@@ -177,7 +182,7 @@ class Race:
         self.value, self.exact_winner = self.worth(root, self.side), root['exact_winner']
         if root['exact_winner'] >= 0:
             if root['exact_winner'] == self.side:
-                self.win(root['winning_turn'] or [root['action']])
+                self.win(root['winning_turn'] or [root['action']], root['proof_plies'])
             return False
         edges = root['edges'][root['edges'][:, 8] > 0]
         edges = edges[np.argsort(-edges[:, 2])]
@@ -199,7 +204,7 @@ class Race:
             for slot, event in found:
                 i = waiting.pop(slot)
                 if event.get('exact_winner') == self.side:
-                    self.win([stones[i], *(event['winning_turn'] or [event['action']])])
+                    self.win([stones[i], *(event['winning_turn'] or [event['action']])], event['proof_plies']+1)
                     return False
                 if event.get('exact_winner', 0) < 0:
                     after[i] = event
@@ -229,7 +234,7 @@ class Race:
             count -= 1
         self.sizes, self.work = ladder(count, finalists), {}
         self.entered, self.running = [0]*len(self.sizes), [0]*len(self.sizes)    # turns that reached a rung, are on it
-        self.racing, self.lost, self.backlog, self.free = [], [], iter(self.turns), list(self.search.slots)
+        self.backlog, self.free = iter(self.turns), list(self.search.slots)
         for _ in range(count):
             self.enter()
         while any(self.running):
@@ -281,14 +286,15 @@ class Race:
             if rung not in self.work:
                 self.work[rung] = max(self.search.least, int(self.left()/(last-rung+1.5)/self.sizes[rung]))
                 if rung:
-                    self.publish(self.best())
+                    self.publish(self)
             work = self.work[rung]
-        elif self.budget is None:
-            ms = (self.end-time.monotonic())*1000
         else:
-            work = int(self.left()/max(1, self.sizes[last]-self.entered[last]))
-        if work < 8 and ms < 2:
-            return
+            if self.budget < math.inf:
+                work = int((self.budget-self.spent-self.promised)/max(1, self.sizes[last]-self.entered[last]))
+            if self.end < math.inf:
+                ms = (self.end-time.monotonic())*1000
+            if self.budget < math.inf and work < 8 or self.end < math.inf and ms < 2:
+                return
         samples = 8 if turn.simulations < 256 else 16 if turn.simulations < 1536 else 24
         self.ask(turn.slot, turn.stones, samples, work, ms, self.sizes[rung], fresh=not rung)
         turn.rung, turn.running, turn.asked = rung, True, work
@@ -308,7 +314,7 @@ class Race:
         turn.simulations += event['completed']
         turn.value = self.worth(event, 1-self.side)
         if event['exact_winner'] == self.side:
-            self.win(turn.stones)
+            self.win(turn.stones, event['proof_plies']+len(turn.stones))
         elif event['exact_winner'] >= 0:
             turn.distance, turn.slot = event['proof_plies'], None
             self.racing.remove(turn)
@@ -325,7 +331,7 @@ class Race:
         return [((event['producer'], event['game']), event) for event in events]
 
     def best(self):
-        """The turn of highest value among those that finished the highest rung."""
+        """The turn of highest value among those that finished the highest rung, None before any did."""
         done = [(turn.rung-turn.running, turn) for turn in self.racing if turn.simulations]
         highest = max((rung for rung, _ in done), default=None)
         return max((turn for rung, turn in done if rung == highest), key=lambda turn: turn.value, default=None)

@@ -46,7 +46,9 @@ BELOW = dict(puct=1.8, urgency=.7, threat_nodes=64)
 # only the root view's visits are root visits. `choice` plays the improved policy's best move or, with 'gumbel', the last
 # pass's winner. TREE holds the graph's own settings (neural_search).
 TREE = dict(BELOW, gumbel_scale=1., q_range_floor=0., round_overlap=0, in_flight=0)
-SEARCH = dict(TREE, views=8, pass_simulations=64, root_samples=16, choice='policy')
+STONES = dict(views=8, pass_simulations=64, root_samples=16, choice='policy')
+SEARCH = TREE | STONES
+WHOLE = 4096    # simulations a turn from which whole turns compete (dense_turn)
 SETTINGS = dict(search={'enabled', 'simulations', 'max_simulations', *SEARCH},
                 solver={'enabled', 'stamps', 'workers', 'budget'})
 
@@ -185,20 +187,24 @@ def complete_candidate(history, prefix):
 
 
 def dense_turn(player, history, limits, cancel, publish=lambda result: None):
-    """One complete timed Bubble turn: the raw policy (`policy_turn`) when search is off, a search a stone (`hybrid_turn`)
-    on a CPU, up to a number of simulations or with settings of its own (SEARCH), and otherwise one of whole turns
-    (`whole_turn`)."""
-    if not player.options['search']:
-        return policy_turn(player, history, limits, cancel, publish)
-    if limits.get('simulations') is not None or limits.keys() & SEARCH.keys() or not player.evaluator.cuda:
-        return hybrid_turn(player, history, limits, cancel, publish)
-    return whole_turn(player, history, limits, cancel, publish)
+    """One complete timed Bubble turn: the raw policy (`policy_turn`) when search is off, else a search of whole turns
+    (`whole_turn`) where `turns_compete`, else one a stone (`hybrid_turn`)."""
+    turn = (policy_turn if not player.options['search'] else
+            whole_turn if turns_compete(player, limits) else hybrid_turn)
+    return turn(player, history, limits, cancel, publish)
+
+
+def turns_compete(player, limits):
+    """Whether whole turns compete for the time: on a GPU, with room for WHOLE simulations and no settings for a search
+    a stone (STONES)."""
+    cap = limits.get('simulations')
+    return player.evaluator.cuda and (cap is None or cap >= WHOLE) and not limits.keys() & STONES.keys()
 
 
 def whole_turn(player, history, limits, cancel, publish=lambda result: None):
     """A clocked turn in which complete turns compete for the time (turn_search.TurnSearch). Its graphs stay on
-    `player._whole_turn` for the game. A position whose search finds no turn, such as a lost one, gets what is left of
-    the clock from `hybrid_turn`, which plays the longest defence."""
+    `player._whole_turn` for the game while the settings (TREE) agree. A position whose search finds no turn, such as a
+    lost one, gets what is left of the clock from `hybrid_turn`, which plays the longest defence."""
     from turn_search import TurnSearch
     started = time.monotonic()
     turn_deadline = limits.get('hard_deadline', started + max(0, limits['hard_ms'])/1000)
@@ -220,24 +226,31 @@ def whole_turn(player, history, limits, cancel, publish=lambda result: None):
                       elapsed_ms=(time.monotonic()-started)*1000)
         publish(dict(result))
     emit(result['moves'])
-    search = getattr(player, '_whole_turn', None)
-    if search is None:
-        search = player._whole_turn = TurnSearch(player.evaluator, player.model_sha256, history, cache=player.cache)
-    cap = limits.get('simulations')
-    found = search.search(history, side, remaining, end=normal, simulations=cap, stopped=stopped,
-                          publish=lambda turn: turn and emit(turn.stones, win_probability=(turn.value+1)/2))
-    result.update(completed=found['simulations'], scheduler_completed=found['simulations'], evaluated=found['evaluated'])
-    if found['stones'] is None:
+    settings = {name: limits[name] for name in TREE if name in limits}
+    kept = getattr(player, '_whole_turn', None)
+    if kept is None or kept[0] != settings:
+        if kept is not None:
+            kept[1].close()
+        kept = player._whole_turn = settings, TurnSearch(player.evaluator, player.model_sha256, history,
+                                                         cache=player.cache, **settings)
+
+    def show(race):
+        turn = race.best() or race.turns[0]
+        emit(turn.stones, win_probability=(turn.value+1)/2)
+    found = kept[1].search(history, side, remaining, end=normal, simulations=limits.get('simulations'),
+                           stopped=lambda race: stopped(), publish=show)
+    result.update(completed=found.spent, scheduler_completed=found.spent, evaluated=found.evaluated)
+    if found.stones is None:
         if stopped():
             result.update(stop_reason='stop' if cancel.is_set() else 'deadline')
             return result
         rest = limits | dict(hard_deadline=turn_deadline, search_deadline=normal)
         return hybrid_turn(player, history, rest, cancel, publish)
     best = {}
-    for turn in sorted((t for t in found['turns'] if t.simulations), key=lambda t: (-t.rung, -t.value)):
+    for turn in sorted((t for t in found.turns if t.simulations), key=lambda t: (-t.rung, -t.value)):
         best.setdefault(tuple(turn.stones[0]), (turn.value+1)/2)
-    emit(complete_candidate(history, found['stones']), complete=True, win_probability=(found['value']+1)/2,
-         proof_status='PROVEN_WIN' if found['exact_winner'] == side else 'UNKNOWN',
+    emit(complete_candidate(history, found.stones), complete=True, win_probability=(found.value+1)/2,
+         proof_status='PROVEN_WIN' if found.exact_winner == side else 'UNKNOWN',
          suggestions=[dict(move=list(stone), probability=p) for stone, p in list(best.items())[:5]],
          stop_reason='stop' if cancel.is_set() else 'deadline' if stopped() else 'budget')
     return result
@@ -643,6 +656,9 @@ def _worker(connection, cancellation, config):
                 started = time.monotonic()
                 prepared = hybrid_turn(player, [[0, 0]], allowance(movetime=1000) |
                     search_limits | dict(simulations=64), cancellation)
+                if turns_compete(player, search_limits):
+                    prepared = whole_turn(player, [[0, 0]], allowance(movetime=1000) |
+                        search_limits | dict(simulations=WHOLE), cancellation)
                 player.set_history()
                 identity['scheduler_preparation'] = dict(milliseconds=(time.monotonic()-started)*1000,
                     completed=prepared['completed'], evaluated=prepared['evaluated'])

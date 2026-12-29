@@ -1148,6 +1148,61 @@ class GameGraphs(unittest.TestCase):
                     for graph in graphs:
                         graph.close()
 
+    def wide(self, history, watch=lambda n: None, live=None, **options):
+        """An evaluation of `history` with more simulations a stone than FOCUSED['most']."""
+        return self.engines.evaluate(dict(kind='bubble', path=Path(RUN.name)), '', dict(simulations=1200, solver_nodes=0),
+                                     history, watch, live=live, **options)
+
+    def test_a_seat_lets_whole_turns_compete_for_a_wide_budget(self):
+        import play
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=1024)))
+        glimpses = []
+        found, _, _ = self.wide([(0, 0)], live=glimpses.append, line='seat')
+        self.assertEqual(self.seen, [])    # no search a stone
+        first, second = found['moves']
+        self.assertEqual(found['top'][0][:2], first)
+        [later] = found['later']
+        self.assertEqual((later['history'], later['moves'], later['top'][0][:2]), ([(0, 0), tuple(first)], [second], second))
+        self.assertAlmostEqual(found['top'][0][3], found['value'], places=3)
+        self.assertGreaterEqual(found['actual_completed'], 2400)
+        self.assertTrue(glimpses and all(0 <= g['value'] <= 1 and g['top'] for g in glimpses))
+        self.wide([(0, 0)], game='board')    # the analysis board searches its game graph a stone at a time
+        self.assertEqual(len(self.seen), 2)
+
+    def test_a_search_of_whole_turns_can_be_held_and_cancelled(self):
+        import play
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=1024)))
+        rows = []
+
+        def hold(count):
+            rows.append(count)
+            return 4 < len(rows) <= 12
+
+        found, _, _ = self.wide([(0, 0)], watch=hold, line='seat')
+        self.assertEqual(len(found['moves']), 2)
+        self.assertGreater(len(rows), 12)
+
+        def cancel(count):
+            raise Cancelled()
+
+        with self.assertRaises(Cancelled):
+            self.wide([(0, 0)], watch=cancel, line='seat')
+        found, _, _ = self.wide([(0, 0), (1, 1), (3, 0)], line='seat')    # the graphs go on, in any game
+        self.assertEqual((len(found['moves']), self.seen), (2, []))
+
+    def test_a_search_of_whole_turns_shows_the_win_it_finds(self):
+        import play
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=1024)))
+        # X makes two open fours out of two threes; O can block one of them.
+        history = [(0, 0), (-5, 3), (6, -2), (1, 0), (2, 0), (-5, 8), (6, 4), (0, 5), (1, 5), (8, 1), (-3, -4), (2, 5), (-8, 1),
+                   (4, -6), (7, -7)]
+        found, _, _ = self.wide(history, line='seat')
+        self.assertEqual((found['value'], found['proof']['winner'], found['proof']['plies'], self.seen), (1., 0, 6, []))
+        self.assertEqual({r for _, r in found['moves']}, {0, 5})
+        game = Game([*history, *(tuple(p[:2]) for p in found['pv'])])
+        self.addCleanup(game.close)
+        self.assertEqual((game.winner, len(found['pv'])), (0, 6))
+
     def test_defender_proof_uses_refuted_graph_edges_propagates_and_reloads(self):
         from play import evaluate, solve, Proofs
         from neural_search import checked, native
