@@ -8,13 +8,13 @@ Kernel dimensions are runtime arguments, so an actor compiles four kernels once 
 
 ## Flat engine
 
-`--flat-engine` on the actors evaluates a frozen model's packed search batches on CUDA kernels written for the whole network, without PyTorch in the loop. A batch is one dense run of the crop cells of its positions: crops of any size share it, and no cell is padding. It takes networks of 96 channels with pre-activation blocks and a line convolution in every block (`hexnet_flat.supports`); others are refused at start.
+`--flat-engine` on the actors and the evaluator's `loop`, `match` and `calibrate` evaluates a frozen model's packed search batches on CUDA kernels written for the whole network, without PyTorch in the loop. A batch is one dense run of the crop cells of its positions: crops of any size share it, and no cell is padding. It takes networks of 96 channels with pre-activation blocks and a line convolution in every block (`hexnet_flat.supports`). The model an actor trains must be one; opponents and rated checkpoints that are not run on the network's modules.
 
 - `python/hexnet_flat.cu` holds the kernels and their data layout. Hex convolutions run on tensor cores with binary16 operands and accumulators. Each block loads the stretch of cells its outputs can see into shared memory once and gathers every tap from there. The line convolution, pooling and both heads are plain binary16 and binary32 code.
 - `python/hexnet_flat.py` packs the weights into the kernels' layout and compiles the source with the NVRTC library PyTorch ships, once per GPU architecture, into the Triton cache folder.
 - `src/hexnet_cuda.cpp` copies a batch into pinned memory, launches it through the CUDA driver on a stream of its own and decodes the results into the search's batch. It holds no Python lock, so the search threads keep working during a pass. A pass takes up to 65,536 cells; larger batches run as several.
 
-A batch with a crop too wide for the kernels' shared memory runs on the network's modules instead, as do opponents without a flat engine. The pass buffers take 43 MB of GPU memory next to the weights.
+A batch with a crop too wide for the kernels' shared memory runs on the modules too. Each loaded model's pass buffers take 43 MB of GPU memory next to its weights.
 
 Over 5,564 recorded self-play roots, its values differ from the single-precision network's by at most 0.032 on the scale from -1 to 1, and the divergence between searched policy and prior by at most 0.043 nats.
 
@@ -48,7 +48,7 @@ python -m pip install triton-windows==3.6.0.post26
 python python/bubble.py train --run runs/bubble --net-kernels fused
 ```
 
-On Linux install `triton` instead. The [Windows wheel](https://github.com/triton-lang/triton-windows) bundles its compiler; no CUDA toolkit or MSVC is needed. Started by hand, the learner, actors and evaluator each take `--net-kernels fused`, and the actors `--cuda-graphs` or `--flat-engine`.
+On Linux install `triton` instead. The [Windows wheel](https://github.com/triton-lang/triton-windows) bundles its compiler; no CUDA toolkit or MSVC is needed. Started by hand, the learner, actors and evaluator each take `--net-kernels fused`, the actors `--cuda-graphs`, and the actors and the evaluator `--flat-engine`.
 
 ## Reproduce
 

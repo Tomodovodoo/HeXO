@@ -241,7 +241,8 @@ class Model:
 
 
 def load(run, config, initial=None, source=None):
-    """Model for `resolve` under config.actor.model_source (or an explicit (checkpoint, path) `source`)."""
+    """Model for `resolve` under config.actor.model_source (or an explicit (checkpoint, path) `source`). With flat_engine a
+    source the flat kernels do not compute runs on its modules."""
     checkpoint, path = source or resolve(run, initial, config.actor.model_source, config.learner.variant)
     if path is None:
         torch.manual_seed(config.seed)
@@ -250,8 +251,12 @@ def load(run, config, initial=None, source=None):
     else:
         net, sha = hexnet.load_model(path), digest(path)
     net.set_kernels(config.actor.net_kernels)
+    flat = config.actor.flat_engine
+    if flat and source:
+        from hexnet_flat import supports
+        flat = supports(net)
     return Model(net, sha, checkpoint, config.device, config.actor.leaf_batch, config.actor.cache_positions,
-                 cuda_graphs=config.actor.cuda_graphs and source is None, flat=config.actor.flat_engine)
+                 cuda_graphs=config.actor.cuda_graphs and source is None, flat=flat)
 
 
 def position_key(history):

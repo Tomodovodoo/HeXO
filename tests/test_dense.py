@@ -4744,8 +4744,9 @@ class EvaluatorSearchTests(unittest.TestCase):
             games = [dict(seed=seed, challenger_color=colour, winner=-1)
                      for seed, colour in ((1, 0), (1, 1), (2, 0))]
             games.append(dict(seed=2, challenger_color=1, winner=-1, error='Seal unavailable'))
-            def fail(games_to_play, leaf_batch, heartbeat, schedule):
+            def fail(games_to_play, leaf_batch, heartbeat, schedule, packed):
                 self.assertEqual(schedule, dense_eval.Schedule.of(config.evaluation))
+                self.assertFalse(packed)
                 heartbeat(games)
                 raise RuntimeError('mid-run failure')
             args = SimpleNamespace(run=run, a=model.checkpoint, b='seal', games=4, sims=None,
@@ -4793,6 +4794,29 @@ class EvaluatorSearchTests(unittest.TestCase):
                 second.game.close()
                 for tree in second.trees.values():
                     tree.close()
+
+    def test_natively_packed_matches_play_legal_games_to_the_end(self):
+        models = [dense_selfplay.Model(self.model, name, 'test', 'cpu', 64, 256) for name in ('left', 'right')]
+        opening = [(0, 0), (1, 0), (-1, 0)]
+        games = [dense_eval.MatchGame(models if k % 2 else models[::-1], opening, k, 6, 3, True, 12, dict(index=k), graphs=True)
+                 for k in range(3)]
+        records = dense_eval.play(games, 64, packed=True)
+        self.assertEqual([record['index'] for record in records], [0, 1, 2])
+        for record in records:
+            self.assertEqual(record['moves'][:3], [list(move) for move in opening])
+            game = Game()
+            for move in record['moves']:
+                self.assertIn(tuple(move), game.legal_moves())
+                game.play(*move)
+            self.assertEqual(len(record['moves']), 12)
+            game.close()
+
+    def test_flat_engine_override_leaves_the_kernels_of_the_run(self):
+        config = dense_config.RunConfig(actor=dense_config.ActorSettings(net_kernels='fused', cuda_graphs=True))
+        for flat in (True, False):
+            actor = dense_eval.kernel_config(config, None, flat).actor
+            self.assertEqual((actor.flat_engine, actor.net_kernels, actor.cuda_graphs), (flat, 'fused', True))
+        self.assertEqual(dense_eval.kernel_config(config, None), config)
 
     def test_model_move_error_in_seal_match_escapes(self):
         def fail(move):
