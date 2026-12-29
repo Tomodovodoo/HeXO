@@ -298,6 +298,7 @@ private:
 // A pending leaf: its history, its legal moves in sorted order and, with tactics, the side to move's completions
 // (own) and the opponent's (threats), both restricted to fully legal ones.
 struct Path { Node* leaf=nullptr;std::vector<std::pair<Node*,int>> edges;std::vector<Cell> history;std::shared_ptr<const Moves> legal;int player=0,remaining=1,round_slot=-1,round_id=-1;std::vector<std::vector<Cell>> own,threats; };
+std::optional<packing::Crop> crop(const Path& path);
 struct Summary { int n=0,count=1;bool blind=false;double q=0,value=0;Key position;std::vector<uint64_t> excluded;std::vector<std::pair<int,uint64_t>> policy_credits;double policy_floor=0,policy_q=0; };
 struct ColouredCell {Cell cell;int player;bool operator==(const ColouredCell&)const=default;};
 struct ColouredHash {size_t operator()(const ColouredCell& c)const{return CellHash{}(c.cell)^mix(c.player+1);}};
@@ -533,6 +534,13 @@ struct Tree : Settings {
   return e.visits?e.sum/e.visits:node.value;
  }
  bool known(const EdgeState& e)const {return e.exact_winner>=0 || e.visits || (graph && e.child && e.child->n);}
+ // An expanded node's value for its mover after its visits so far. Only a graph keeps it with the node.
+ double mean(const Node& node)const {
+  if(graph)return node.evaluation();
+  double total=node.value;int count=1;
+  for(const auto* e:node.worked)if(e->eligible && e->visits){total+=e->visits*value(node,*e);count+=e->visits;}
+  return total/count;
+ }
  // The node for the tree's board as a new child: a fresh node, or with graph search the shared node of this turn
  // context, created with any outcome already proven for the position.
  void reactivate(const std::shared_ptr<Node>& node){
@@ -971,7 +979,7 @@ struct Tree : Settings {
  int select_puct(Node& node){
   node.cold_summary();int visits=1;double seen=0;
   node.each_listed([&](int i,const EdgeState& e){const int n=e.visits+e.pending;visits+=n;if(n && e.eligible)seen+=node.prior(i);});
-  const double weight=puct*std::sqrt(double(visits)),fresh=node.evaluation()-urgency*std::sqrt(seen);
+  const double weight=puct*std::sqrt(double(visits)),fresh=mean(node)-urgency*std::sqrt(seen);
   int chosen=node.cold_best;double best=chosen>=0?fresh+weight*node.prior(chosen):-std::numeric_limits<double>::infinity();
   node.each_listed([&](int i,const EdgeState& e){if(!e.eligible || (e.child && e.child->pending))return;
    const double score=(known(e)?value(node,e):fresh)+weight*node.prior(i)/(1+e.visits+e.pending);
@@ -1313,10 +1321,16 @@ struct Tree : Settings {
   materialize(path,{});
   if(node->exact_winner>=0)return finish(path,node->exact_winner==node->player?1:-1);
   }
+  const bool immediate=!path.own.empty() || !left;
+  // The network cannot judge a board wider than its largest crop. Below the root such a position counts as good as the one
+  // before it; only a root that wide stops a search. Fewer than 32 stones, each within eight cells of another, always fit.
+  if(!immediate && !path.edges.empty() && path.history.size()>=32 && !crop(path)){
+   const Node& before=*path.edges.back().first;node->value=before.player==node->player?mean(before):-mean(before);
+   return finish(path,node->value);
+  }
   node->pending=true;
   for(auto [parent,index]:path.edges)++parent->work(index).pending;
   if(!path.edges.empty()){path.round_slot=reserve_root(path.edges.front().second);path.round_id=reserved_round;}
-  const bool immediate=!path.own.empty() || !left;
   int id=next_id++;requests.emplace(id,std::move(path));
   if(immediate){
    // capture already found a legal win within this turn, or that no reply survives the next one. Materialize the

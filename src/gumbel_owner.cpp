@@ -437,7 +437,7 @@ struct Pool {
   failures.resize(num);fail(failures);return 1;
  }
  void install(const std::vector<uint64_t>& ids,const std::vector<feeding::PredictionPtr>& predictions){fail(feeding::install(feed,ids,predictions));}
- // An unencodable leaf stops its game. Other games and shared subscribers continue.
+ // An unencodable root stops its game. Other games and shared subscribers continue.
  void fail(const std::vector<void*>& trees){
   for(auto* tree:trees)for(size_t i=0;i<games.size();++i)for(auto& v:games[i]->views)if(v.tree.get()==tree){failed[i]=true;games[i]->stop();}
  }

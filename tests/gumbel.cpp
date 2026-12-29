@@ -283,10 +283,12 @@ int main(){
    for(int i=0;i<int(full.size());++i){const auto& e=n.state(i);if(!e.eligible || (e.child && e.child->pending))continue;scores[i]=std::exp(full[i]+n.logit(i)-maximum)/mass-double(e.visits+e.pending)/(1+visits);best=std::max(best,scores[i]);}
    int chosen=t.select_improved(n,sparse);assert(chosen>=0 && std::isfinite(scores[chosen]) && best-scores[chosen]<=1e-6);   // the cold mass is summed in single precision
    for(double urgency:{0.,.7}){
-    t.puct=1.5;t.urgency=urgency;double seen=0;visits=1;best=-std::numeric_limits<double>::infinity();
-    for(int i=0;i<int(full.size());++i){const auto& e=n.state(i);const int k=e.visits+e.pending;visits+=k;if(k && e.eligible)seen+=n.prior(i);}
+    t.puct=1.5;t.urgency=urgency;double seen=0,total=n.value;int backed=1;visits=1;best=-std::numeric_limits<double>::infinity();
+    for(int i=0;i<int(full.size());++i){const auto& e=n.state(i);const int k=e.visits+e.pending;visits+=k;if(k && e.eligible)seen+=n.prior(i);
+     if(e.eligible){total+=e.visits*t.value(n,e);backed+=e.visits;}}
+    if(graph)t.refresh(n);
     auto worth=[&](int i){const auto& e=n.state(i);if(!e.eligible || (e.child && e.child->pending))return -std::numeric_limits<double>::infinity();
-     return (t.known(e)?t.value(n,e):n.evaluation()-urgency*std::sqrt(seen))+1.5*n.prior(i)*std::sqrt(double(visits))/(1+e.visits+e.pending);};
+     return (t.known(e)?t.value(n,e):total/backed-urgency*std::sqrt(seen))+1.5*n.prior(i)*std::sqrt(double(visits))/(1+e.visits+e.pending);};
     for(int i=0;i<int(full.size());++i)best=std::max(best,worth(i));
     chosen=t.select_interior(n);assert(chosen>=0 && std::abs(best-worth(chosen))<=1e-9);
    }
@@ -494,6 +496,17 @@ int main(){
   for(auto c:std::vector<Cell>{{0,0},{3,4},{5,-3},{1,0},{2,0},{-4,6},{-5,3},{0,1},{0,2},{4,-6},{-3,-4},{3,0}})t.advance(c);
   t.begin(4,1);fulfill(t,t.request(),[](int,Cell c){return c==Cell{0,3}?9.:0.;});
   assert(t.request()==-1 && t.requests.empty() && t.root->exact_winner==0 && t.root->distance==5);}
+ // A board wider than the network's largest crop is judged by the position before it: the search asks for no evaluation
+ // there and goes on.
+ for(int mode:{0,1,2}){gumbel::Tree t(5);if(mode==1)assert(hxg_graph(&t,1));if(mode==2)assert(hxg_share(&t,24));
+  for(int k=0;k<31;++k)t.advance({8*k,0});
+  t.begin(64,4);int asked=0;
+  while(!t.done()){const int id=t.request();if(id<=0)continue;
+   ++asked;assert(gumbel::crop(t.requests.at(id)));const double value=t.requests.at(id).player==t.root->player?.5:-.5;
+   fulfill(t,id,[](int,Cell c){return c==Cell{248,0}?9.:0.;},[&](int){return value;});}
+  const int widest=t.root->find({248,0});assert(widest>=0 && t.completed==64 && asked<64);
+  const auto& e=t.root->state(widest);assert(e.visits>1 && !e.child->expanded && std::abs(t.value(*t.root,e)-.5)<1e-9);
+ }
  gumbel::Tree tree(1);tree.advance({0,0});tree.begin(16,4);
  assert(tree.sequence==std::vector<int>({0,0,0,0,1,1,1,1,2,2,3,3,4,4,5,5}));
  gumbel::Node n;n.value=.2;expand(n,row(3));n.work(0).visits=2;n.work(0).sum=1;
