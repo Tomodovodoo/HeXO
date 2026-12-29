@@ -25,11 +25,23 @@ static void fulfill(gumbel::Tree& t,int id,const std::function<double(int,Cell)>
   cells.push_back(c.q);cells.push_back(c.r);logits.push_back(logit?logit(i,c):0);values.push_back(value?value(i):0);}
  [[maybe_unused]] const int done=hxg_fulfill(&t,id,cells.data(),logits.data(),values.data(),int(logits.size()));assert(done);
 }
+// The keys of a position on the rules' board.
+namespace gumbel {
+static std::pair<Key,Key> keys(const Board& board){std::vector<Cell> history;for(const auto& u:board.history)history.push_back(u.c);return keys(history);}
+}
 // Moves the root to a position and expands it.
 static std::shared_ptr<gumbel::Node> visit(gumbel::Tree& t,const std::vector<Cell>& history){
  t.root_at(history);t.begin(1,1);const int id=t.request();assert(id>0);fulfill(t,id);return t.root;
 }
 int main(){
+ // An evaluation names its best moves, the first of equals first.
+ {std::mt19937_64 rng(5);
+  for(int count:{1,5,31,32,33,97,400})for(int kinds:{2,40,1<<20}){
+   std::vector<float> logits;for(int i=0;i<count;++i)logits.push_back(float(int(rng()%uint64_t(kinds)))/float(kinds)*-9);
+   std::vector<int> order(static_cast<size_t>(count));std::iota(order.begin(),order.end(),0);std::stable_sort(order.begin(),order.end(),[&](int a,int b){return logits[size_t(a)]>logits[size_t(b)];});
+   const auto p=evaluation(logits);assert(p->leaders==std::min(count,16));for(int k=0;k<p->leaders;++k)assert(p->leading[size_t(k)]==order[size_t(k)]);
+  }
+ }
  // Continuation identities include coloured stones, placement phase and the
  // network's last-turn inputs. Incremental keys must identify the actual board.
  {Board board;std::vector<Cell> history;std::mt19937_64 rng(31);

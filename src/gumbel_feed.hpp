@@ -1,5 +1,6 @@
 // What the native neural queue, its packed batches and its producers hand each other inside the library.
 #pragma once
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -7,14 +8,19 @@
 #include <utility>
 #include <vector>
 
+namespace gumbel {
+// Names a position by 128 bits, the sums of scrambled terms of its stones: different positions have different keys, but for
+// a chance nobody will meet.
+struct Key {uint64_t a=0,b=0;bool operator==(const Key&)const=default;};
+// The key of a position's full network context: its stones by colour, the stone placed earlier in this turn and the
+// opponent's last turn. It is that of a history of placements, or of a tree's pending request.
+Key context(const int64_t* history,int count);
+Key context(void* tree,int request);
+}
 namespace feeding {
-// A position's full network context: its stones by colour, the stone placed earlier in this turn and the opponent's
-// last turn. Equality compares every word; the hash only narrows the search.
-struct Context {std::vector<uint64_t> words;uint64_t hash=0;};
-using ContextPtr=std::shared_ptr<const Context>;
-struct ContextHash {size_t operator()(const ContextPtr& c)const noexcept {return size_t(c->hash);}};
-struct ContextEqual {bool operator()(const ContextPtr& a,const ContextPtr& b)const noexcept {return a==b || (a->hash==b->hash && a->words==b->words);}};
-template<class T> using ContextMap=std::unordered_map<ContextPtr,T,ContextHash,ContextEqual>;
+using gumbel::Key;
+struct KeyHash {size_t operator()(const Key& k)const noexcept {return size_t(k.a);}};
+template<class T> using KeyMap=std::unordered_map<Key,T,KeyHash>;
 
 // One evaluation, shared by every request, node, cache and queue that needs it: a logit per legal move in sorted order
 // and the mover's value. `actions` and `values` are set only when a caller listed its moves with a value each, which
@@ -23,10 +29,11 @@ template<class T> using ContextMap=std::unordered_map<ContextPtr,T,ContextHash,C
 struct Prediction {
  std::vector<float> logits;double value=0;std::vector<int64_t> actions;std::vector<double> values;double doubt=0;
  // Of complete(): the largest logit and the sum of e^(logit-top), the best move of every `block` moves with the sum of
- // e^(logit-best's) over them, and the value, or the policy's mean of `values`.
+ // e^(logit-best's) over them, the best moves of all, and the value, or the policy's mean of `values`. Of equal moves the
+ // first is the better one.
  static constexpr int block=32;
  struct Block {float mass=0;int best=-1;};
- float top=0;double mass=0;std::vector<Block> blocks;double mean=0;
+ float top=0;double mass=0;std::vector<Block> blocks;int leaders=0;std::array<uint16_t,16> leading{};double mean=0;
  // Derives the rest from logits and values; throws unless they are finite and the values within [-1, 1].
  void complete();
 };
@@ -35,7 +42,7 @@ using PredictionPtr=std::shared_ptr<const Prediction>;
 PredictionPtr listed(const int64_t* actions,const double* logits,const double* values,int64_t count);
 
 // The context of a queued or submitted task.
-ContextPtr task_context(void* feed,uint64_t task);
+Key task_context(void* feed,uint64_t task);
 // Completes submitted tasks. A prediction without logits stops the trees that asked for it: they are detached and
 // returned, for their owner to stop.
 std::vector<void*> install(void* feed,const std::vector<uint64_t>& tasks,const std::vector<PredictionPtr>& predictions);

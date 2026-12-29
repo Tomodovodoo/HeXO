@@ -50,16 +50,15 @@ inline uint64_t thread_cpu_ns(){
  timespec t{};clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);return uint64_t(t.tv_sec)*1000000000ULL+uint64_t(t.tv_nsec);
 #endif
 }
-using feeding::ContextPtr;using feeding::Prediction;using feeding::PredictionPtr;
+using feeding::Prediction;using feeding::PredictionPtr;
 // A position of one model. Equal positions of different models never share a forward.
-struct RowKey {int model;ContextPtr context;};
-struct RowHash {size_t operator()(const RowKey& k)const noexcept {return size_t(k.context->hash+uint64_t(k.model)*0x9e3779b97f4a7c15ULL);}};
-struct RowEqual {bool operator()(const RowKey& a,const RowKey& b)const noexcept {return a.model==b.model && feeding::ContextEqual{}(a.context,b.context);}};
+struct RowKey {int model;gumbel::Key context;bool operator==(const RowKey&)const=default;};
+struct RowHash {size_t operator()(const RowKey& k)const noexcept {return size_t(k.context.a+uint64_t(k.model)*0x9e3779b97f4a7c15ULL);}};
 struct SnapshotDeleter {void operator()(void* p)const{if(p)hxgp_free(p);}};
 struct Producer;
 struct Job {
  std::shared_ptr<Producer> owner;std::unique_ptr<void,SnapshotDeleter> snapshot;
- std::vector<uint64_t> ids;std::vector<ContextPtr> keys;
+ std::vector<uint64_t> ids;std::vector<gumbel::Key> keys;
  std::vector<PredictionPtr> results;
  std::vector<bool> installed;
  int remaining=0;bool completion_queued=false;Clock::time_point published{};
@@ -102,7 +101,7 @@ struct Broker {
  // Stable registry slots; old immutable jobs can retain a joined producer.
  // Model IDs never change identity, even after its last producer retires.
  std::vector<std::shared_ptr<Producer>> producers{16};std::map<int,std::string> models;
- std::unordered_map<RowKey,std::shared_ptr<Task>,RowHash,RowEqual> tasks;
+ std::unordered_map<RowKey,std::shared_ptr<Task>,RowHash> tasks;
  // Rows waiting for a device batch by model, oldest first. A withdrawn row stays, dead, until it reaches the front.
  struct Queue {std::deque<std::shared_ptr<Task>> rows;int live=0;};
  std::map<int,Queue> ready;
@@ -362,7 +361,7 @@ struct Broker {
    if(!version || p.pool.model!=version || !source->shared || source->state->scheduler_owner || !source->requests.empty() || count!=int(source->board.history.size()) ||
       std::any_of(source->state->pins.begin(),source->state->pins.end(),[&](const auto& pin){return pin.first!=source;}))
     throw std::runtime_error("Replacement requires a fresh graph of the slot's frozen model");
-   for(int i=0;i<count;++i)if(source->board.history[i].c!=Cell{cells[2*i],cells[2*i+1]})throw std::runtime_error("Replacement history mismatch");
+   for(int i=0;i<count;++i)if(source->board.cells[i]!=Cell{cells[2*i],cells[2*i+1]})throw std::runtime_error("Replacement history mismatch");
    command.kind=2;command.replacement=source->state;command.settings=*source;command.seed=seed;command.proof_enabled=proof_enabled;
   }
   p.commands.push_back(std::move(command));p.requested[game]=true;p.progress[game]={};
