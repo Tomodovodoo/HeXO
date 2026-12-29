@@ -66,7 +66,7 @@ python python/strip_live.py --run runs/bubble --source runs/small/checkpoints/14
 python python/bubble.py train --run runs/bubble
 ```
 
-The first command, needed once, gives the run a strip network as its next checkpoint. From then on `bubble.py train` starts `strip_live.py` as the learner. It works in cycles: the actors play until their new searched positions, each used `samples_per_row` times, pay for the steps of a cycle; then they leave the GPU, the learner trains for some minutes, exports `checkpoints/<variant>/<step>` and hands the GPU back. The evaluator, the dashboard and the actors treat that checkpoint like any other.
+The first command, needed once, exports the strip network as `runs/bubble/checkpoints/strip/014500` and has every service of the run follow that variant (`live-variant.json`; `--variant` gives it another name). From then on `bubble.py train` starts `strip_live.py` as the learner. It works in cycles: the actors play until their new searched positions, each used `samples_per_row` times, pay for the steps of a cycle; then they leave the GPU, the learner trains for some minutes, exports the next checkpoint and hands the GPU back. The evaluator, the dashboard and the actors treat it like any other.
 
 `runs/bubble/strip` holds the training state, the store and the settings; a cycle reads `config.json` there when it starts. Games from before the switch stay out of the store. To train on other games as well, pack them into `runs/bubble/strip/store` with `replay.py` before the first command.
 
