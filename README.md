@@ -57,7 +57,7 @@ Other engines go in `models/` (or `--models`), then use the rescan button in the
 
 ## Build
 
-Requirements: Python 3.10 or newer, CMake 3.20 or newer with a C++20 compiler, PyTorch 2.11 or newer. Install the CUDA build of PyTorch for your card from the [PyTorch selector](https://pytorch.org/get-started/locally/); `requirements/tested.txt` pins the versions used for the released weights. With MinGW on Windows, add `-G "MinGW Makefiles"` to the configure command and keep `g++` on `PATH`.
+Requirements: Python 3.10 or newer, CMake 3.20 or newer with a C++20 compiler, PyTorch 2.11 or newer. Install the CUDA build of PyTorch for your card from the [PyTorch selector](https://pytorch.org/get-started/locally/); `requirements/tested.txt` pins the versions used for the released weights. With MinGW on Windows, add `-G "MinGW Makefiles"` to the configure command and keep `g++` on `PATH`. GCC and Clang build Bubble's search for AVX2 when the machine has it, so build where it will run.
 
 The tactical solver needs Rust and Cargo with edition 2024 support:
 
