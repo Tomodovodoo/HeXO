@@ -204,7 +204,7 @@ class HexNet2(nn.Module):
         x = hexstrip.activate(strip, self.trunk(strip), *self.norm())
         pooled = hexstrip.pooled(strip, x)
         hidden = F.linear(x, self.policy_hidden.weight.to(x.dtype), self.policy_hidden.bias.to(x.dtype))
-        hidden = F.relu(hidden+self.policy_context(pooled).to(x.dtype)[strip.layout.sample]).to(pooled.dtype)
+        hidden = F.relu(hidden+hexstrip.spread(strip, self.policy_context(pooled), x)).to(pooled.dtype)
         columns = slice(0, 1 if policy_only else None)
         return dict(spatial=F.linear(hidden, self.spatial.weight[columns], self.spatial.bias[columns]),
                     far=self.far(pooled), value=self.value(F.relu(self.value_hidden(pooled))))

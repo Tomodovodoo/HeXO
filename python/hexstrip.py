@@ -71,6 +71,11 @@ class Layout:
         """The sample of every cell, int64 [N]."""
         return self.rows[:, 0].long().repeat_interleave(self.width, output_size=self.cells)
 
+    def total(self, x, how='sum'):
+        """[samples, ...] the sum, or the 'max', of x [N, ...] over the cells of every sample. On CUDA it takes a fraction of
+        the time of index_add, whose atomic additions to a few rows wait for each other."""
+        return torch.segment_reduce(x, how, offsets=self.first, axis=0, unsafe=True)    # unsafe: skips a check that waits for the GPU
+
     @functools.cached_property
     def neighbours(self):
         """[N, 7] cell under each tap, N outside the strip."""
@@ -108,7 +113,7 @@ class Strip:
         self.layout, self.codes = layout, codes
         self.mask = (codes & CROP).ne(0).to(torch.uint8)
         if count is None:
-            count = torch.zeros(layout.samples, device=codes.device).index_add_(0, layout.sample, self.mask.float()).clamp_min(1)
+            count = layout.total(self.mask.float()).clamp_min(1)
         self.count = count
 
     def __len__(self):
@@ -260,6 +265,17 @@ def pack(weight, transposed=False):
     return out
 
 
+def kept(weight, make, *options):
+    """make(weight, *options), kept on the weight until its next update: all strips of a training step share it."""
+    version, made = getattr(weight, 'made', (None, None))
+    if version != weight._version:
+        made = {}
+        weight.made = weight._version, made
+    if (make, *options) not in made:
+        made[make, *options] = make(weight, *options)
+    return made[make, *options]
+
+
 def pack_taps(taps):
     """Line taps [C, 3, 11] as the fp16 [3, 11, C] array `line` reads."""
     return torch.empty((3, 11, len(taps)), device=taps.device, dtype=torch.float16).copy_(taps.permute(1, 2, 0))
@@ -389,12 +405,12 @@ class _Block(torch.autograd.Function):
     def forward(ctx, strip, x, scale1, bias1, weight1, taps, pool_weight, pool_bias, scale2, bias2, weight2):
         c = x.shape[1]
         stats = ties = shift = None
-        y = conv(strip, x, pack(weight1), c, scale1, bias1)
+        y = conv(strip, x, kept(weight1, pack), c, scale1, bias1)
         if pool_weight is not None:
             stats, ties = pool(strip, y)
             shift = F.linear(stats, pool_weight, pool_bias)
-        z = line(strip, y, pack_taps(taps), shift)
-        out = conv(strip, z, pack(weight2), c, scale2, bias2, add=x)
+        z = line(strip, y, kept(taps, pack_taps), shift)
+        out = conv(strip, z, kept(weight2, pack), c, scale2, bias2, add=x)
         ctx.strip = strip
         ctx.save_for_backward(x, y, z, stats, ties, shift, scale1, bias1, weight1, taps, pool_weight, scale2, bias2, weight2)
         return out
@@ -407,9 +423,9 @@ class _Block(torch.autograd.Function):
         top = getattr(grad, 'peak', None)    # set below by the next block: autograd passes the same tensor on
         top = peak(grad) if top is None else top
         d_weight2 = conv_weight_grad(strip, z, grad, scale2, bias2, top)
-        d_z, top, d_scale2, d_bias2 = conv_input_grad(strip, grad, pack(weight2, True), z, scale2, bias2, top=top)
+        d_z, top, d_scale2, d_bias2 = conv_input_grad(strip, grad, kept(weight2, pack, True), z, scale2, bias2, top=top)
         d_taps = line_taps_grad(strip, y, d_z, shift, top)
-        d_y, top = line_input_grad(strip, d_z, pack_taps(taps), top)
+        d_y, top = line_input_grad(strip, d_z, kept(taps, pack_taps), top)
         del d_z
         d_pool_weight = d_pool_bias = None
         if pool_weight is not None:
@@ -418,7 +434,7 @@ class _Block(torch.autograd.Function):
             top = add_pool_grad(strip, y, stats, ties, d_pool_bias @ pool_weight, d_y)
             d_pool_bias = d_pool_bias.sum(0)
         d_weight1 = conv_weight_grad(strip, x, d_y, scale1, bias1, top)
-        d_x, d_x_peak, d_scale1, d_bias1 = conv_input_grad(strip, d_y, pack(weight1, True), x, scale1, bias1, add=grad, top=top)
+        d_x, d_x_peak, d_scale1, d_bias1 = conv_input_grad(strip, d_y, kept(weight1, pack, True), x, scale1, bias1, add=grad, top=top)
         d_x.peak = d_x_peak
         return (None, d_x, d_scale1, d_bias1, d_weight1, d_taps, d_pool_weight, d_pool_bias, d_scale2, d_bias2, d_weight2)
 
@@ -443,7 +459,7 @@ class _Stem(torch.autograd.Function):
     def forward(ctx, strip, x, weight):
         ctx.strip = strip
         ctx.save_for_backward(x)
-        return conv(strip, x, pack(weight), len(weight))
+        return conv(strip, x, kept(weight, pack), len(weight))
 
     @staticmethod
     @torch.autograd.function.once_differentiable
@@ -466,6 +482,18 @@ class _Pool(torch.autograd.Function):
         out = torch.zeros_like(y)
         add_pool_grad(ctx.strip, y, stats, ties, grad, out)
         return None, out
+
+
+class _Spread(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, strip, values):
+        ctx.strip = strip
+        return values.to(torch.bfloat16)[strip.layout.sample]
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        return None, sample_sum(ctx.strip, grad)    # in fp32; indexing alone would add up thousands of cells in bf16
 
 
 def _activate(strip, x, scale, bias, linear=0):
@@ -590,6 +618,11 @@ def activate(strip, x, scale, bias):
     if halved(x):
         return _activate(strip, x, scale, bias)
     return _Activate.apply(strip, x, scale, bias) if fused(x) else F.relu(x*scale+bias)*strip.mask[:, None]
+
+
+def spread(strip, values, like):
+    """values [samples, C] on every cell of their sample, in the dtype of `like`; no gradient from padding cells."""
+    return _Spread.apply(strip, values) if fused(like) else values.to(like.dtype)[strip.layout.sample]
 
 
 def pooled(strip, y):

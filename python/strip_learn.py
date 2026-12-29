@@ -230,12 +230,11 @@ class Batch:
 def cell_softmax(logits, strip, far, far_cells):
     """The policy of each board, fp32: probabilities of its legal cells [N] and of all legal cells outside together
     [samples], whose logit is `far` where there are any."""
-    sample, samples = strip.layout.sample, strip.layout.samples
-    logits = logits.float().masked_fill((strip.codes & LEGAL).eq(0), -math.inf)
+    sample, logits = strip.layout.sample, logits.float().masked_fill((strip.codes & LEGAL).eq(0), -math.inf)
     far = far.float().masked_fill(far_cells.eq(0), -math.inf)
-    top = far.index_reduce(0, sample, logits, 'amax')
+    top = torch.maximum(far, strip.layout.total(logits, 'max'))
     inside, outside = (logits-top[sample]).exp(), (far-top).exp()
-    total = outside.index_add(0, sample, inside)
+    total = outside+strip.layout.total(inside)
     return inside/total[sample], outside/total
 
 
@@ -281,7 +280,7 @@ def teach(teacher, item, device):
         drawn = (x >= 0) & (x < width) & (y >= 0) & (y < height)
         inside = torch.where(drawn, cells[torch.where(drawn, first+y*stride+x, 0)], outside[index][layout.sample])
         inside = torch.where((strip.codes & LEGAL).ne(0) & (stride > 0), inside, 0)
-        return inside, (1-torch.zeros(layout.samples, device=device).index_add(0, layout.sample, inside)).clamp_min(0), value[index]
+        return inside, (1-layout.total(inside)).clamp_min(0), value[index]
     return lesson
 
 
@@ -289,16 +288,15 @@ def teach(teacher, item, device):
 
 def objective(out, b, s):
     """(the summed loss of a batch, {name: (sum, weight)} of its unweighted parts)."""
-    strip, sample = b.strip, b.strip.layout.sample
+    strip, sample, total = b.strip, b.strip.layout.sample, b.strip.layout.total
     spatial, codes = out['spatial'].float(), strip.codes
     n = len(POLICIES)
 
     # Policies: a softmax per position over its legal cells on the board and one entry for all legal cells outside.
     logits = spatial[:, :n].masked_fill((codes & LEGAL).eq(0)[:, None], -math.inf)
     far = out['far'].float().masked_fill(b.far_cells.eq(0)[:, None], -math.inf)
-    top = far.detach().index_reduce(0, sample, logits.detach(), 'amax').clamp_min(-1e9)
-    total = (far-top).exp().index_add(0, sample, (logits-top[sample]).exp())
-    normaliser = top+total.log()
+    top = torch.maximum(far.detach(), total(logits.detach(), 'max')).clamp_min(-1e9)
+    normaliser = top+((far-top).exp()+total((logits-top[sample]).exp())).log()
     heads = len(replay.HEADS)
     owner, head = b.entry_head//heads, b.entry_head % heads
     gathered = torch.zeros(b.samples*heads, device=spatial.device).index_add(0, b.entry_head, spatial[b.entry_cell, head]*b.entry_prob)
@@ -325,12 +323,10 @@ def objective(out, b, s):
         for name, column in (('teacher', 0), ('teacher_soft', POLICIES.index('soft'))):
             if column:
                 target, rest = (torch.where(v < 1e-4, 0, v)**.25 for v in (target, rest))
-                mass = rest.index_add(0, sample, target).clamp_min(1e-9)
+                mass = (rest+total(target)).clamp_min(1e-9)
                 target, rest = target/mass[sample], rest/mass
-            cross = normaliser[:, column]-torch.zeros_like(rest).index_add(0, sample, spatial[:, column]*target)
-            cross = cross-torch.where(rest > 0, far[:, column].clamp_min(-1e9), 0)*rest
-            entropy_of_target = torch.special.entr(rest).index_add(0, sample, torch.special.entr(target))
-            lessons[name] = cross-entropy_of_target, b.taught, s.soft if column else s.policy
+            cross = normaliser[:, column]-total(spatial[:, column]*target)-torch.where(rest > 0, far[:, column].clamp_min(-1e9), 0)*rest
+            lessons[name] = cross-torch.special.entr(rest)-total(torch.special.entr(target)), b.taught, s.soft if column else s.policy
 
     # Values. The error to expect of the shortest average, and from it KataGo's optimistic policy: that of the positions
     # whose next search values beat the prediction by more than about 1.5 expected errors.
@@ -348,13 +344,13 @@ def objective(out, b, s):
     maps = spatial[:, n:]
     target = torch.stack([(when > 0) & (when <= h) & (mine if k == 0 else ~mine) for h in (6, 20) for k in (0, 1)], 1).float()
     cells = F.binary_cross_entropy_with_logits(maps[:, :4], target, reduction='none')*empty[:, None]
-    occupancy = torch.zeros(b.samples, 4, device=spatial.device).index_add(0, sample, cells)/100
+    occupancy = total(cells)/100
     horizon = b.known[:, [0, 0, 1, 1]]
     winner = b.known[:, 2]
     line = ((codes & LINE) > 0)[:, None] & torch.stack((winner > 0, winner < 0), 1)[sample]
     inside = strip.mask[:, None].float()
     lines = F.binary_cross_entropy_with_logits(maps[:, 4:], line.float(), reduction='none')*inside
-    lines = torch.zeros(b.samples, 2, device=spatial.device).index_add(0, sample, lines)/100
+    lines = total(lines)/100
 
     parts = dict(policy=(entropy[:, 0], own, s.policy), partner=(entropy[:, 1], b.weight[:, 1], s.partner),
                  reply=(entropy[:, 2], b.weight[:, 2], s.reply), soft=(soft, own, s.soft),
@@ -568,12 +564,12 @@ class Learner:
 def quality(out, b):
     """Validation only: the entropy of the search policies, which their cross entropy cannot go below, the teacher's cross
     entropy with them, agreement on the best move, squared value errors."""
-    heads, sample = len(replay.HEADS), b.strip.layout.sample
+    heads = len(replay.HEADS)
     entropy = torch.zeros(b.samples*heads, device=b.far.device).index_add(0, b.entry_head, torch.special.entr(b.entry_prob))
     entropy = entropy.view(-1, heads)[:, 0]+torch.special.entr(b.far[:, 0])
     has = b.weight[:, 0]
     logits = out['spatial'][:, 0].float().masked_fill((b.strip.codes & LEGAL).eq(0), -math.inf)
-    best = torch.full((b.samples,), -math.inf, device=logits.device).index_reduce(0, sample, logits, 'amax')
+    best = b.strip.layout.total(logits, 'max')
     first = b.entry_head % heads == 0
     prob = torch.where(first, b.entry_prob, 0)
     owner = b.entry_head//heads
