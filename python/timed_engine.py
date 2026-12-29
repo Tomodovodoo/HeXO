@@ -41,11 +41,11 @@ def proof_settings(solver):
 READY_ROWS = 24  # queued rows at which a turn's owner stops gathering views and exports a batch
 # How Bubble's searches in play select below their root, and what the threat solver spends on a new position (neural_search)
 BELOW = dict(puct=1.8, urgency=.7, threat_nodes=64)
-# A clocked turn's search. Its graph owner runs `views` searches, its root and positions below it, each in passes of at
-# most `pass_simulations`; a pass is one Gumbel sequential halving from `root_samples` moves, and only the root view's
-# visits are root visits. `choice` plays the improved policy's best move or, with 'gumbel', the last pass's winner. TREE
-# holds the graph's own settings (neural_search).
-TREE = dict(BELOW, gumbel_scale=1., q_range_floor=0., round_overlap=0)
+# A clocked turn's search a stone (hybrid_turn). Its graph owner runs `views` searches, its root and positions below it,
+# each in passes of at most `pass_simulations`; a pass is one Gumbel sequential halving from `root_samples` moves, and
+# only the root view's visits are root visits. `choice` plays the improved policy's best move or, with 'gumbel', the last
+# pass's winner. TREE holds the graph's own settings (neural_search).
+TREE = dict(BELOW, gumbel_scale=1., q_range_floor=0., round_overlap=0, in_flight=0)
 SEARCH = dict(TREE, views=8, pass_simulations=64, root_samples=16, choice='policy')
 SETTINGS = dict(search={'enabled', 'simulations', 'max_simulations', *SEARCH},
                 solver={'enabled', 'stamps', 'workers', 'budget'})
@@ -185,11 +185,62 @@ def complete_candidate(history, prefix):
 
 
 def dense_turn(player, history, limits, cancel, publish=lambda result: None):
-    """One complete timed Bubble turn: a hybrid search (`hybrid_turn`), or the raw policy (`policy_turn`) when
-    search is off."""
-    if player.options['search']:
+    """One complete timed Bubble turn: the raw policy (`policy_turn`) when search is off, a search a stone (`hybrid_turn`)
+    on a CPU, up to a number of simulations or with settings of its own (SEARCH), and otherwise one of whole turns
+    (`whole_turn`)."""
+    if not player.options['search']:
+        return policy_turn(player, history, limits, cancel, publish)
+    if limits.get('simulations') is not None or limits.keys() & SEARCH.keys() or not player.evaluator.cuda:
         return hybrid_turn(player, history, limits, cancel, publish)
-    return policy_turn(player, history, limits, cancel, publish)
+    return whole_turn(player, history, limits, cancel, publish)
+
+
+def whole_turn(player, history, limits, cancel, publish=lambda result: None):
+    """A clocked turn in which complete turns compete for the time (turn_search.TurnSearch). Its graphs stay on
+    `player._whole_turn` for the game. A position whose search finds no turn, such as a lost one, gets what is left of
+    the clock from `hybrid_turn`, which plays the longest defence."""
+    from turn_search import TurnSearch
+    started = time.monotonic()
+    turn_deadline = limits.get('hard_deadline', started + max(0, limits['hard_ms'])/1000)
+    normal = min(turn_deadline-limits['reserve_ms']/1000,
+                 limits.get('search_deadline', started + limits['normal_ms']/1000))
+    game = Game(history)
+    side, remaining = game.player, game.remaining
+    game.close()
+    result = dict(moves=legal_turn(history), backend='dense', checkpoint=player.checkpoint,
+                  model_sha256=player.model_sha256, player=side, win_probability=None, suggestions=[], winning_line=[],
+                  threat=None, proof_status='UNKNOWN', solver_status='off', settings=dict(player.options),
+                  completed=0, scheduler_completed=0, evaluated=0, solver_nodes=0, stones=[], root_searches=[])
+
+    def stopped():
+        return cancel.is_set() or time.monotonic() >= normal
+
+    def emit(moves, complete=False, **updates):
+        result.update(updates, moves=legal_turn(history, moves), turn_complete=complete,
+                      elapsed_ms=(time.monotonic()-started)*1000)
+        publish(dict(result))
+    emit(result['moves'])
+    search = getattr(player, '_whole_turn', None)
+    if search is None:
+        search = player._whole_turn = TurnSearch(player.evaluator, player.model_sha256, history, cache=player.cache)
+    cap = limits.get('simulations')
+    found = search.search(history, side, remaining, end=normal, simulations=cap, stopped=stopped,
+                          publish=lambda turn: turn and emit(turn.stones, win_probability=(turn.value+1)/2))
+    result.update(completed=found['simulations'], scheduler_completed=found['simulations'], evaluated=found['evaluated'])
+    if found['stones'] is None:
+        if stopped():
+            result.update(stop_reason='stop' if cancel.is_set() else 'deadline')
+            return result
+        rest = limits | dict(hard_deadline=turn_deadline, search_deadline=normal)
+        return hybrid_turn(player, history, rest, cancel, publish)
+    best = {}
+    for turn in sorted((t for t in found['turns'] if t.simulations), key=lambda t: (-t.rung, -t.value)):
+        best.setdefault(tuple(turn.stones[0]), (turn.value+1)/2)
+    emit(complete_candidate(history, found['stones']), complete=True, win_probability=(found['value']+1)/2,
+         proof_status='PROVEN_WIN' if found['exact_winner'] == side else 'UNKNOWN',
+         suggestions=[dict(move=list(stone), probability=p) for stone, p in list(best.items())[:5]],
+         stop_reason='stop' if cancel.is_set() else 'deadline' if stopped() else 'budget')
+    return result
 
 
 def policy_turn(player, history, limits, cancel, publish=lambda result: None):

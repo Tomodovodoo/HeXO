@@ -51,7 +51,7 @@ for name, result, args in (
     ('pause', C.c_int, [ptr, C.c_int]), ('paused', C.c_int, [ptr]),
     ('installed', C.c_uint64, [ptr]),
     ('retarget', C.c_int, [ptr, C.c_int, C.c_int, C.c_uint64, ptr, C.c_int,
-                         C.c_uint64, C.c_double, C.c_int, C.c_int, C.c_double, C.c_double, C.c_double]),
+                         C.c_uint64, C.c_double, C.c_int, C.c_int, C.c_double, C.c_double, C.c_double, C.c_int, C.c_int]),
     ('release', C.c_int, [ptr, C.c_int, C.c_int, C.c_uint64]),
     ('replace', C.c_int, [ptr, C.c_int, C.c_int, C.c_uint64, ptr, C.c_char_p, ptr, C.c_int,
                          C.c_uint64, C.c_double, C.c_int, C.c_int, C.c_double, C.c_double, C.c_double, C.c_uint64]),
@@ -764,13 +764,15 @@ class InferenceService:
         checked(native.hxb_start(self.ptr, ms))
 
     def retarget(self, producer, game, history, *, expected=0, work=0, ms=0, samples=16, views=8, noise=0.,
-                 concentration=0., temperature=1.):
+                 concentration=0., temperature=1., in_flight=None, keep=None):
         """Copy a next-root command to its native graph owner, never mutate it here. `noise`, `concentration` and
-        `temperature` are the root's noise share, Dirichlet concentration and sampling temperature
-        (neural_search.NeuralSearch)."""
+        `temperature` are the root's noise share, Dirichlet concentration and sampling temperature; `in_flight`, when
+        given, is its limit of pending evaluations from now on (neural_search.NeuralSearch), and `keep` how many expanded
+        nodes the graph may take along from its earlier searches, at least the root."""
         cells = np.ascontiguousarray(history, np.int64).reshape(-1, 2)
         checked(native.hxb_retarget(self.ptr, producer, game, expected, cells.ctypes.data,
-                                    len(cells), work, ms, samples, views, noise, concentration, temperature))
+                                    len(cells), work, ms, samples, views, noise, concentration, temperature,
+                                    -1 if in_flight is None else in_flight, -1 if keep is None else keep))
 
     def release(self, producer, game, *, expected):
         """Retire one game; its immutable completion includes all late proof effort."""

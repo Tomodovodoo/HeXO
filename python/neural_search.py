@@ -43,6 +43,7 @@ bind('hxg_root_concentration', C.c_int, ptr, C.c_double)
 bind('hxg_root_temperature', C.c_int, ptr, C.c_double)
 bind('hxg_round_barrier', C.c_int, ptr, C.c_int)
 bind('hxg_round_overlap', C.c_int, ptr, C.c_int)
+bind('hxg_in_flight', C.c_int, ptr, C.c_int)
 bind('hxg_census', C.c_int, ptr, ptr)
 bind('hxg_exact', C.c_int, ptr)
 bind('hxg_distance', C.c_int, ptr)
@@ -77,7 +78,7 @@ PV_DROP = .05       # completed-Q fall (value units, -1 to 1) of the chosen ston
 # How a tree searches (see NeuralSearch): each setting with its native setter.
 SETTINGS = {name: getattr(native, 'hxg_'+name) for name in (
     'q_range_floor', 'gumbel_scale', 'puct', 'urgency', 'threat_nodes', 'root_noise', 'root_concentration',
-    'root_temperature', 'round_barrier', 'round_overlap')}
+    'root_temperature', 'round_barrier', 'round_overlap', 'in_flight')}
 
 def checked(ok):
     if not ok:
@@ -134,8 +135,9 @@ class NeuralSearch:
     payload/index byte allowance (at least 64 KiB); it does not bound allocator residency or the active graph.
     `archive_forward` releases opposite-colour conflicts with the primary played board at safe owner points;
     leave it false when retaining analysis for undo. `round_barrier` keeps sampled root candidates fixed
-    within each halving round while permitting concurrent work across visit layers; default false. `settings` are
-    those named above and `round_overlap`, as `configure` takes them."""
+    within each halving round while permitting concurrent work across visit layers; default false. `in_flight` n > 0 then
+    leaves at most n evaluations of a search pending, so that later simulations know more of the earlier ones. `settings`
+    are those named above and `round_overlap`, as `configure` takes them."""
     def __init__(self, evaluator, model_version, history=(), seed=0, cache=None,
                  tactics=False, proof_solver=None, proof_ms=100, graph=False, limit=None, archive_bytes=0,
                  archive_forward=False, **settings):

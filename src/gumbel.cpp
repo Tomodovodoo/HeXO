@@ -444,6 +444,7 @@ struct Settings {
  double root_temperature=1;    // divides the logits the root's candidate sampling draws on (sampling, draw_noise)
  bool round_barrier=false;     // halving rounds with fixed members that may have several simulations in flight (select_round)
  int round_overlap=0;          // a new halving round may start while at most this many root requests are pending (0: none)
+ int in_flight=0;              // a search asks for no further evaluation while this many are pending (0: no limit)
  int threat_nodes=0;           // above 0, with tactics: the threat solver's budget for a position the search comes back to (study)
  bool solves()const {return tactics && threat_nodes;}
 };
@@ -1392,7 +1393,7 @@ struct Tree : Settings {
   proof_root();if(board.winner>=0 || (root->expanded && root->exact_winner>=0))return 0;
   prepare_root();
   if(hold && started==last)return requests.empty()?-3:0;
-  if(started>=budget)return 0;
+  if(started>=budget || (in_flight && int(requests.size())>=in_flight))return 0;
   // Descends by make on the tree's own board; Restore undoes every placement on return.
   Restore restore(board);Node* node=root.get();Path path;path.leaf=node;std::vector<int> blocked;
   path.history.reserve(board.history.size()+16);for(auto& u:board.history)path.history.push_back(u.c);
@@ -1796,6 +1797,8 @@ HX_API int hxg_urgency(void* p,double reduction){if(!(reduction>=0 && std::isfin
 // Sets the uniform share of the root's candidate sampling (Tree::sampling; 0, the default, samples by the prior)
 // for every later search; 0 with no change unless 0 <= `noise` < 1.
 HX_API int hxg_round_overlap(void* p,int requests){if(requests<0){gumbel::error="Invalid round overlap";return 0;}static_cast<gumbel::Tree*>(p)->round_overlap=requests;return 1;}
+// At most `requests` evaluations of a search may be pending at once; 0, the default, sets no limit.
+HX_API int hxg_in_flight(void* p,int requests){if(requests<0){gumbel::error="Invalid limit of pending evaluations";return 0;}static_cast<gumbel::Tree*>(p)->in_flight=requests;return 1;}
 HX_API int hxg_round_barrier(void* p,int enabled){try{auto& t=*static_cast<gumbel::Tree*>(p);t.owner_access();
  if((enabled!=0 && enabled!=1) || t.started || !t.requests.empty())throw std::runtime_error("Configure rounds before search work");
  if(t.round_barrier!=bool(enabled))t.root_sessions.clear();t.round_barrier=enabled;if(t.budget)t.schedule(t.selectable());return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}

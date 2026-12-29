@@ -2353,6 +2353,23 @@ class HybridScheduler(unittest.TestCase):
         self.finish(pool)
         self.assertEqual(pool.games[0].stats()['completed'], 16)
 
+    def test_a_search_keeps_to_its_limit_of_pending_evaluations(self):
+        for limit, most in ((0, 16), (5, 5)):
+            graph = GameGraph(Uniform(), 'scheduler', [(0, 0)], limit=512, round_barrier=True, in_flight=limit)
+            self.addCleanup(graph.close)
+            pool = self.pool([graph], quantum=128, views=1, work=128, cache=0)
+            pending = []
+            while not pool.done():
+                pool.step()
+                pending.append(pool.feed.stats()['pending_requests'])
+                batch = pool.feed.take(256)
+                if batch is not None:
+                    self.answer(pool, batch)
+            self.assertEqual(pool.games[0].stats()['root_completed'], 128)
+            self.assertGreaterEqual(max(pending), most)
+            if limit:
+                self.assertLessEqual(max(pending), limit)
+
     def test_model_and_illegal_retarget_rejection_do_not_change_existing_search(self):
         from hybrid_scheduler import SearchPool
         a, b = self.graph(version='a'), self.graph(version='b')
