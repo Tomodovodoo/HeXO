@@ -87,6 +87,7 @@ class Settings:
     parts: list = field(default_factory=lambda: [asdict(Part('*', 1.))])
     batch: int = 512
     steps: int = 10000            # of one cycle
+    until: float = 0.             # or the time.time() at which this cycle ends: its rate then follows the clock
     warmup: int = 500
     lr: float = 1e-3              # peak rate of Muon's matrices
     vector_lr: float = 5e-4       # peak rate of everything else (AdamW)
@@ -94,6 +95,7 @@ class Settings:
     weight_decay: float = .02
     clip: float = 4.              # of the global gradient norm
     ema: float = .999
+    turned: float = .5            # share of the boards drawn in any symmetry: three times as many views as the evaluators'
     max_cells: int = 110000       # of one strip: bounds the memory of its activations
     held_out: float = .02         # share of games kept for validation
     validation: int = 4096        # held-out positions per part
@@ -154,9 +156,14 @@ class Item:
     weights: np.ndarray
 
 
-def symmetries(store, rows, rng):
-    """[2, positions]: a tight symmetry for the board of every position and, independently, one for its lesson."""
-    return np.stack([store.tighten(rows, k) for k in rng.integers(0, 12, (2, len(rows)))])
+def symmetries(store, rows, rng, turned=0.):
+    """[2, positions]: a tight symmetry, as evaluators use, for the board of every position and, independently, for its lesson.
+    A share `turned` of the boards takes any of the twelve instead, unless that makes the longer side half as long again."""
+    out = np.stack([store.tighten(rows, k) for k in rng.integers(0, 12, (2, len(rows)))])
+    if turned:
+        other, longer = rng.integers(0, 12, len(rows)), lambda k: store.sides(rows, k).max(1)
+        out[0] = np.where((rng.random(len(rows)) < turned) & (longer(other) <= 1.5*longer(out[0])), other, out[0])
+    return out
 
 
 def render(store, rows, symmetry, weights, margin, lesson_margin, max_cells):
@@ -182,7 +189,7 @@ class Feed:
 
     def batch(self, step):
         rows = np.concatenate([e.take(step*n, n) for e, n in zip(self.epochs, self.counts.tolist())])
-        symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)))
+        symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)), self.s.turned)
         weights = self.weights.copy()
         weights[:, 0] *= self.store.trust[rows]
         return render(self.store, rows, symmetry, weights, *self.margins, self.s.max_cells)
@@ -444,11 +451,10 @@ class Muon:
         self.vectors.load_state_dict(state['vectors'])
 
 
-def rate(step, s):
-    """Learning rate over its peak at `step` of a cycle: linear warm-up, then a cosine to `floor`."""
-    if step < s.warmup:
-        return (step+1)/s.warmup
-    return s.floor+(1-s.floor)*.5*(1+math.cos(math.pi*min(1, (step-s.warmup)/max(1, s.steps-s.warmup))))
+def rate(step, over, s):
+    """Learning rate over its peak at `step` of a cycle of which the share `over` is done: a cosine to `floor` after a linear
+    warm-up."""
+    return min(1, (step+1)/s.warmup)*(s.floor+(1-s.floor)*.5*(1+math.cos(math.pi*over)))
 
 
 # Runs
@@ -465,7 +471,8 @@ class Learner:
         self.teacher = hexnet2.from_checkpoint(torch.load(self.run/'teacher.pt', map_location='cpu', weights_only=True), self.device,
                                                kernels).requires_grad_(False).eval() if taught else None
         self.margins = self.model.config.margin, (self.teacher or self.model).config.margin
-        self.optimiser, self.at, self.begin = Muon(self.model), state['step'], state['begin']    # of the current cycle
+        self.optimiser, self.at = Muon(self.model), state['step']
+        self.begin, self.over = state['begin'], state.get('over', 0.)    # of the current cycle: its first step, the share done
         if self.device.type == 'cuda':
             self._reserve()
         if state['optimiser']:
@@ -482,8 +489,8 @@ class Learner:
     def save(self):
         """The whole training state, replaced atomically."""
         from hexnet import save_file
-        save_file(self.run/'state.pt', dict(step=self.at, begin=self.begin, model=hexnet2.checkpoint(self.model), average=hexnet2.checkpoint(self.average),
-                                            optimiser=self.optimiser.state_dict()))
+        save_file(self.run/'state.pt', dict(step=self.at, begin=self.begin, over=self.over, model=hexnet2.checkpoint(self.model),
+                                            average=hexnet2.checkpoint(self.average), optimiser=self.optimiser.state_dict()))
 
     def log(self, **values):
         with open(self.run/'log.jsonl', 'a', encoding='utf-8') as file:
@@ -518,26 +525,36 @@ class Learner:
         self.at += 1
         return norm, totals
 
-    def train(self, steps=None, log_every=50, save_every=1000, stop=lambda: False):
+    def advance(self, seconds):
+        """Count a step that took `seconds` towards the current cycle."""
+        if self.s.until:    # what was left of the cycle shrinks as the time left does
+            left = max(0., self.s.until-time.time())
+            self.over += (1-self.over)*seconds/(left+seconds)
+        else:
+            self.over = (self.at-self.begin)/self.s.steps
+        if self.over > 1-1e-9:
+            self.over = 1.
+
+    def train(self, steps=None, log_every=50, save_every=500, stop=lambda: False):
         """Finish the current cycle, or `steps` steps of it. The end of a cycle exports and validates the averaged weights,
         and the next step begins another one, whose length may differ."""
         s, store = self.s, replay.Store(self.s.store)
-        feed, end = Feed(store, s, self.margins, self.at), max(self.begin+s.steps, self.at+1)
-        if steps is not None:
-            end = min(end, self.at+steps)
+        feed, last = Feed(store, s, self.margins, self.at), math.inf if steps is None else self.at+steps
         seen, skipped, waited, sums, t = 0, 0, 0., {}, time.time()
         try:
-            while self.at < end and not stop():
+            while self.over < 1 and self.at < last and not stop():
                 w = time.time()
                 item = next(feed)
                 waited += time.time()-w
-                norm, totals = self.step(item, rate(self.at-self.begin, s))
+                scale = rate(self.at-self.begin, self.over, s)
+                norm, totals = self.step(item, scale)
+                self.advance(time.time()-w)
                 seen, skipped = seen+s.batch, skipped+(not math.isfinite(norm))
                 for name, (total, weight) in totals.items():
                     a = sums.setdefault(name, [0., 0.])
                     a[0], a[1] = a[0]+total, a[1]+weight
-                if self.at % log_every == 0 or self.at == end:
-                    self.log(lr=s.lr*rate(self.at-1-self.begin, s), norm=round(norm, 3), skipped=skipped,
+                if self.at % log_every == 0 or self.over == 1 or self.at == last:
+                    self.log(lr=s.lr*scale, over=round(self.over, 4), norm=round(norm, 3), skipped=skipped,
                              **{k: round(float(a)/max(float(b), 1e-9), 4) for k, (a, b) in sums.items()},
                              rate=round(seen/(time.time()-t)), waiting=round(waited/(time.time()-t), 3))
                     if skipped > log_every//5:
@@ -545,13 +562,13 @@ class Learner:
                     seen, skipped, waited, sums, t = 0, 0, 0., {}, time.time()
                 if self.at % save_every == 0:
                     self.save()
-                if (self.at-self.begin) % s.check == 0 and self.at < self.begin+s.steps:
+                if (self.at-self.begin) % s.check == 0 and self.over < 1:
                     self.export('averages', store)
         finally:
             feed.close()
-        if self.at >= self.begin+s.steps:
+        if self.over == 1:
             self.export('checkpoints', store)
-            self.begin = self.at
+            self.begin, self.over = self.at, 0.
         self.save()
 
     def export(self, folder, store):
@@ -627,7 +644,7 @@ def initialise(run, source, settings, channels, blocks, pools=(), attention=(), 
     (run/'config.json').write_text(json.dumps(asdict(settings), indent=1), encoding='utf-8')
     hexnet2.save_model(run/'teacher.pt', teacher)
     data = hexnet2.checkpoint(model)
-    save_file(run/'state.pt', dict(step=0, begin=0, model=data, average=data, optimiser=None))
+    save_file(run/'state.pt', dict(step=0, begin=0, over=0., model=data, average=data, optimiser=None))
     return model
 
 

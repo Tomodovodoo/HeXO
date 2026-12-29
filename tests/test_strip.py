@@ -291,6 +291,14 @@ class Data(unittest.TestCase):
             side = [int((np.ptp(moves @ m, axis=0)).max()) for m in hexcrop.SYMMETRIES]
             self.assertEqual(set(choices), {k for k in range(12) if side[k] == min(side)})
             self.assertIn(hexcrop.encode(moves.tolist(), rectangular=True).symmetry, choices)
+        boards, lessons = strip_learn.symmetries(self.store, rows, np.random.default_rng(1), turned=.9)
+        self.assertTrue(all(k in choices for k, choices in zip(lessons, drawn)))
+        self.assertTrue(any(k not in choices for k, choices in zip(boards, drawn)))
+        for row, k, tight, sides in zip(rows, boards, drawn[:, 0], self.store.sides(rows, boards)):
+            stones = self.store.moves[self.store.start[self.store.games(np.array([row]))[0]]:row].astype(int)
+            box = [(np.ptp(stones @ hexcrop.SYMMETRIES[j], axis=0)+1)[::-1] for j in (k, tight)]
+            self.assertEqual(sides.tolist(), box[0].tolist())
+            self.assertLessEqual(max(box[0]), 1.5*max(box[1]))
 
     def test_policies_keep_the_largest_entries_of_the_legal_list(self):
         for i in range(0, len(self.legal), 7):
