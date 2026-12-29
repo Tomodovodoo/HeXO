@@ -54,6 +54,17 @@ class Tiered(Uniform):
         return [dict(p, logits=np.array([0., -7., -16.])[self.tier(np.arange(len(p['actions'])))])
                 for p in super().evaluate(histories)]
 
+class Favour(Uniform):
+    """Logit 10 for two cells that are one turn after [(0,0),(1,2),(2,1)], so both orders of it are searched, 0 for the rest."""
+    history, cells = [(0,0),(1,2),(2,1)], [(-1,-1),(-2,1)]
+
+    def evaluate(self, histories):
+        predictions = super().evaluate(histories)
+        for prediction in predictions:
+            for cell in self.cells:
+                prediction['logits'][(prediction['actions'] == cell).all(axis=1)] = 10.
+        return predictions
+
 def take_owed(service, limit, *out):
     """hxb_take for a batch the producers owe: retries its 1 s wait until a batch or an error, or PATIENCE runs out."""
     import time
@@ -555,19 +566,10 @@ class NeuralTree(unittest.TestCase):
         self.assertEqual(result['actions'][np.flatnonzero(result['policy'])].tolist(), [[5,0]])
         self.assertEqual(result['action'], [5,0])
     def test_graph_search_shares_both_orders_of_a_turn(self):
-        # The prior favours the same two cells for either stone, so the tree expands the turn twice.
-        history = [(0,0),(1,2),(2,1)]
-        favoured = [(-1,-1),(-2,1)]
-        class Favour(Uniform):
-            def evaluate(self, histories):
-                predictions = super().evaluate(histories)
-                for prediction in predictions:
-                    for cell in favoured:
-                        prediction['logits'][(prediction['actions'] == cell).all(axis=1)] = 10.
-                return predictions
+        # The tree expands the favoured turn twice.
         found = {}
         for graph in (False, True):
-            search = NeuralSearch(Favour(), 'orders', history, 3, tactics=True, graph=graph)
+            search = NeuralSearch(Favour(), 'orders', Favour.history, 3, tactics=True, graph=graph)
             self.addCleanup(search.close)
             found[graph] = search.search(24, root_samples=2, batch_size=1), search.census()
         (tree, tree_census), (shared, graph_census) = found[False], found[True]
@@ -960,8 +962,8 @@ class SharedGraph(unittest.TestCase):
             for _ in range(40):
                 result = graph.search(32, root_samples=8, batch_size=16)
                 memory = graph.memory()
-                # An Edge is 40 bytes; the rest pays for the visited edges' states.
-                self.assertLessEqual(memory['bytes'], 64*memory['edges'], memory)
+                # A move, its logit and its state's number take ten bytes; the rest pays for the states of visited moves.
+                self.assertLessEqual(memory['bytes'], 32*memory['edges'], memory)
                 self.assertEqual(edge_bytes()-before, memory['bytes'])
                 graph.advance(tuple(int(v) for v in result['action']))
         finally:
@@ -1358,6 +1360,22 @@ class SharedGraph(unittest.TestCase):
             self.assertEqual(result['completed'], 8)
             candidates.append(result['actions'][graph.credits() > 0].tolist())
         self.assertEqual(candidates[0], candidates[1])
+
+    def test_a_playout_ends_where_another_order_has_searched_more(self):
+        # Without the shared turn every playout ends on a position of its own.
+        apart = self.graph(Ranked(), Favour.history).search(24, root_samples=2, batch_size=1)
+        graph = self.graph(Favour(), Favour.history)
+        shared = graph.search(24, root_samples=2, batch_size=1)
+        ended = lambda r: r['evaluated']+r['cache_hits']-1   # apart from the root's own evaluation
+        self.assertEqual((ended(apart), apart['completed'], shared['completed']), (24, 24, 24))
+        self.assertLess(ended(shared), 24)
+        # The reused position is worth the same by either order.
+        first, second = Favour.cells
+        values = {}
+        for x, y in (first, second), (second, first):
+            graph.at([*Favour.history, x])
+            values[x] = float(graph.result(0, 0, 0, 0)['completed_q'][self.edge(graph.result(0, 0, 0, 0), y)])
+        self.assertAlmostEqual(values[first], values[second])
 
     def test_a_search_counts_toward_the_order_of_its_own_history(self):
         # Both orders of A's turn reach C; a search at C reached by one order counts at that order's first stone only.

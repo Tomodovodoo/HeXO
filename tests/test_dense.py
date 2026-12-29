@@ -71,6 +71,32 @@ def legal(history):
         game.close()
 
 
+def packed_rows(test, histories):
+    """A native_dense.PackedRows of the network inputs of `histories`, one row each, which `test` closes."""
+    from native_dense import PackedRows
+    from neural_search import GameGraph, native, checked
+    trees = [GameGraph(None, 'packed', h, tactics=False) for h in histories]
+    try:
+        for tree in trees:
+            checked(native.hxg_begin(tree.ptr, 1, 1))
+        rows = PackedRows([t.ptr for t in trees], [native.hxg_next(t.ptr) for t in trees], 0)
+    finally:
+        for tree in trees:
+            tree.close()
+    test.addCleanup(rows.close)
+    return rows
+
+
+def packed_outputs(rows):
+    """The (logits, values) of every row of a decoded PackedRows, in legal order."""
+    import ctypes as C
+    offsets, _, logits, values = rows.outputs()
+    offsets = np.ctypeslib.as_array(C.cast(offsets, C.POINTER(C.c_int64)), shape=(rows.count+1,))
+    logits, values = (np.ctypeslib.as_array(C.cast(p, C.POINTER(C.c_double)), shape=(int(offsets[-1]),)).copy()
+                      for p in (logits, values))
+    return [(logits[a:b], values[a:b]) for a, b in zip(offsets[:-1], offsets[1:])]
+
+
 def random_game(rng, plies, local=True):
     """Random legal placements; `local` prefers cells within distance 2 of the last stone (compact games)."""
     game, history = Game(), []
@@ -297,8 +323,45 @@ class HexcropTests(unittest.TestCase):
             sample=samples[i];cells=sample.cells
             expected=np.where(cells<0,123-np.log(max(1,sample.far)),
                               cells//sample.size*canvases[row]+cells%sample.size)
-            np.testing.assert_array_equal(logits[offsets[row]:offsets[row+1]],expected)
+            np.testing.assert_allclose(logits[offsets[row]:offsets[row+1]],expected,rtol=1e-7)
             np.testing.assert_allclose(values[offsets[row]:offsets[row+1]],np.tanh(.2),atol=1e-8)
+
+    def test_crops_hold_the_planes_and_decode_without_a_canvas(self):
+        import ctypes as C
+        from native_dense import PackingCosts
+        from neural_search import native, checked, bind, ptr
+        bind('hxgp_crop', ptr, ptr, C.c_int, ptr)
+        bind('hxgp_crop_decode', C.c_int, ptr, C.c_int, ptr, C.c_float, C.c_float)
+        # An empty board, a compact and a long position, and one with legal moves outside its crop.
+        histories = [[], [(0, 0), (1, 0)], line_history(9, 4), line_history(31)]
+        samples = [hexcrop.encode(h) for h in histories]
+        self.assertGreater(samples[-1].far, 0)
+        rows, expected = packed_rows(self, histories), []
+        for row, sample in enumerate(samples):
+            shape = np.empty(3, np.int32)
+            pointer = native.hxgp_crop(rows.ptr, row, shape.ctypes.data)
+            height, width, remaining = map(int, shape)
+            crop = np.ctypeslib.as_array(C.cast(pointer, C.POINTER(C.c_uint8)), shape=(height, width))
+            ys, xs = (np.flatnonzero(sample.planes[3].any(axis)) for axis in (1, 0))
+            self.assertEqual((height, width, remaining), (len(ys), len(xs), sample.remaining))
+            for plane, bit in ((0, 1), (1, 2), (2, 4), (6, 8), (7, 16)):
+                np.testing.assert_array_equal((crop & bit) > 0, sample.planes[plane][np.ix_(ys, xs)] > 0)
+            y, x = np.divmod(sample.cells, sample.size)
+            expected.append(np.where(sample.cells < 0, 5-np.log(max(1, sample.far)), (y-ys[0])*width+x-xs[0]))
+        # Reading crops leaves the canvases open: an engine that declines a batch hands it on unchanged.
+        costs = PackingCosts()
+        self.addCleanup(costs._free)
+        groups = rows.groups
+        rows.plan(costs, [], 128)
+        self.assertEqual(rows.groups, groups)
+        for row, logits in enumerate(expected):
+            policy = np.arange(256*256, dtype=np.float32)
+            checked(native.hxgp_crop_decode(rows.ptr, row, policy.ctypes.data, 5., .4))
+            with self.assertRaisesRegex(ValueError, 'Duplicate'):
+                checked(native.hxgp_crop_decode(rows.ptr, row, policy.ctypes.data, 5., .4))
+        for (logits, values), wanted in zip(packed_outputs(rows), expected):
+            np.testing.assert_allclose(logits, wanted, rtol=1e-6)
+            np.testing.assert_allclose(values, np.tanh(.2), atol=1e-7)
 
     def test_native_cost_planner_retains_rows_and_minimizes_capture_cost(self):
         import ctypes as C
@@ -1178,6 +1241,46 @@ class FusedCudaTests(unittest.TestCase):
             self.assertTrue(actual.is_contiguous(memory_format=torch.channels_last))
             torch.testing.assert_close(actual, expected, atol=.005, rtol=.005)
             self.assertEqual(float(actual[0].abs().max()), 0.)
+
+    def test_flat_engine_evaluates_mixed_crops_like_the_network(self):
+        import native_dense
+        torch.manual_seed(3072)
+        model = hexnet.HexNet(hexnet.HexNetConfig(blocks=3, pool_every=2)).eval()
+        exact = hexnet.DenseEvaluator(model, 'cpu', 'exact')
+        evaluator = hexnet.DenseEvaluator(model, 'cuda', 'flat', flat=True)
+        self.addCleanup(evaluator.flat.close)
+        def check(histories, flight, tolerance):
+            rows = flight.collect()
+            for (logits, values), wanted in zip(packed_outputs(rows), exact.evaluate(histories)):
+                np.testing.assert_allclose(logits, wanted['logits'], atol=tolerance)
+                np.testing.assert_allclose(values, wanted['q'], atol=tolerance)
+        # Crops of one cell, a few hundred and several thousand cells share a pass.
+        mixed = [[], [(0, 0)], line_history(9, 4), [], line_history(3), *POSITIONS[4:40]]
+        flights = [evaluator.flat.submit(packed_rows(self, h)) for h in (mixed, mixed[:1], mixed[::-1])]
+        self.assertNotIn(None, flights)
+        flights.pop(1).close()                      # abandoned: its slot is free again
+        for histories, flight in zip((mixed, mixed[::-1]), flights):
+            check(histories, flight, .01)
+        self.assertGreater(evaluator.flat.stats()['cells'], 0)
+        # A crop too wide for the kernels' shared memory sends its batch to the network's own modules.
+        wide = [line_history(26), *mixed[:3]]
+        self.assertIsNone(evaluator.flat.submit(packed_rows(self, wide)))
+        flight = native_dense.submit(evaluator, packed_rows(self, wide))
+        self.assertIsInstance(flight, native_dense.Forward)
+        check(wide, flight, .1)
+
+    def test_play_searches_on_the_flat_engine_where_the_network_allows(self):
+        import hexnet_flat
+        from play import Bubble
+        for blocks, config, flat in ((2, {}, True), (1, dict(channels=32), False)):
+            model = hexnet.HexNet(hexnet.HexNetConfig(blocks=blocks, **config)).eval()
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)/'model.pt'
+                hexnet.save_model(path, model)
+                evaluator = Bubble(path, 'cuda').scheduler()
+            self.assertEqual((hexnet_flat.available(model, 'cuda'), evaluator.flat is not None), (flat, flat))
+            if flat:
+                evaluator.flat.close()
 
     def test_actor_graph_captures_while_another_thread_runs_cuda_work(self):
         # The actor's launcher thread captures new canvases while its main
@@ -4725,8 +4828,9 @@ class EvaluatorSearchTests(unittest.TestCase):
             games = [dict(seed=seed, challenger_color=colour, winner=-1)
                      for seed, colour in ((1, 0), (1, 1), (2, 0))]
             games.append(dict(seed=2, challenger_color=1, winner=-1, error='Seal unavailable'))
-            def fail(games_to_play, leaf_batch, heartbeat, schedule):
+            def fail(games_to_play, leaf_batch, heartbeat, schedule, packed):
                 self.assertEqual(schedule, dense_eval.Schedule.of(config.evaluation))
+                self.assertFalse(packed)
                 heartbeat(games)
                 raise RuntimeError('mid-run failure')
             args = SimpleNamespace(run=run, a=model.checkpoint, b='seal', games=4, sims=None,
@@ -4774,6 +4878,29 @@ class EvaluatorSearchTests(unittest.TestCase):
                 second.game.close()
                 for tree in second.trees.values():
                     tree.close()
+
+    def test_natively_packed_matches_play_legal_games_to_the_end(self):
+        models = [dense_selfplay.Model(self.model, name, 'test', 'cpu', 64, 256) for name in ('left', 'right')]
+        opening = [(0, 0), (1, 0), (-1, 0)]
+        games = [dense_eval.MatchGame(models if k % 2 else models[::-1], opening, k, 6, 3, True, 12, dict(index=k), graphs=True)
+                 for k in range(3)]
+        records = dense_eval.play(games, 64, packed=True)
+        self.assertEqual([record['index'] for record in records], [0, 1, 2])
+        for record in records:
+            self.assertEqual(record['moves'][:3], [list(move) for move in opening])
+            game = Game()
+            for move in record['moves']:
+                self.assertIn(tuple(move), game.legal_moves())
+                game.play(*move)
+            self.assertEqual(len(record['moves']), 12)
+            game.close()
+
+    def test_flat_engine_override_leaves_the_kernels_of_the_run(self):
+        config = dense_config.RunConfig(actor=dense_config.ActorSettings(net_kernels='fused', cuda_graphs=True))
+        for flat in (True, False):
+            actor = dense_eval.kernel_config(config, None, flat).actor
+            self.assertEqual((actor.flat_engine, actor.net_kernels, actor.cuda_graphs), (flat, 'fused', True))
+        self.assertEqual(dense_eval.kernel_config(config, None), config)
 
     def test_model_move_error_in_seal_match_escapes(self):
         def fail(move):
@@ -6034,8 +6161,7 @@ class EngineTests(unittest.TestCase):
                 self.assertTrue(all(game.stats()['completed']==16 and game.stats()['pending']==0 for game in pool.games))
                 self.assertTrue(all(int(game.evidence()['lifetime_credits'].sum())==16 for game in pool.games))
 
-    def test_inference_service_rejected_manual_prediction_can_be_fenced_and_abandoned(self):
-        import ctypes
+    def test_inference_service_rejected_batch_can_be_fenced_and_abandoned(self):
         from hybrid_scheduler import InferenceService
         from tests.test_neural_search import HybridScheduler
         evaluator = dense_selfplay.Evaluator(hexnet.HexNet(TINY),'cpu',model_version='scheduler',max_batch=128)
@@ -6044,17 +6170,13 @@ class EngineTests(unittest.TestCase):
         self.addCleanup(service.close)
         service.start()
         token, model, rows = ready(service)
-        for index, (side, count) in enumerate(rows.groups):
-            predictions = np.zeros((count,side*side+2),np.float32)
-            rows.decode(index,0,predictions)
-        ctypes.c_double.from_address(rows.outputs()[2]).value = float('nan')
-        with self.assertRaisesRegex(ValueError,'Invalid inference prediction'):
+        with self.assertRaisesRegex(ValueError,'Incomplete packed batch'):
             service.complete(token,rows)
         self.assertIsNotNone(rows.ptr)
         self.assertEqual(service.stats()['inflight_batches'],1)
         with self.assertRaisesRegex(ValueError,'abandon_fenced'):
             service.close()
-        # No GPU was launched; the manually decoded batch is already fenced.
+        # No GPU was launched, so the batch is already fenced.
         service.abandon_fenced(token)
         service.close()
         self.assertIsNone(rows.ptr)
@@ -11345,8 +11467,8 @@ class SlowDenseTests(unittest.TestCase):
 
 
 class DenseTimedWorker(unittest.TestCase):
-    def test_clocked_turn_keeps_gumbel_finalist_separate_from_policy_target(self):
-        from timed_engine import hybrid_turn, legal_turn, check_settings
+    def test_clocked_turn_plays_the_improved_policy_or_the_gumbel_finalist(self):
+        from timed_engine import graph_key, hybrid_turn, legal_turn, check_settings
         from time_control import allowance
         import threading
         history = [[0,0]]
@@ -11355,10 +11477,11 @@ class DenseTimedWorker(unittest.TestCase):
                     unittest.mock.patch('hybrid_scheduler.InferenceService') as service_type, \
                     unittest.mock.patch('timed_engine.time.monotonic', side_effect=lambda: clock[0]):
                 clock = [0.]
-                first = [1,0] if choice == 'policy' else [0,1]
+                first = [0,1] if choice == 'gumbel' else [1,0]
                 pool = unittest.mock.Mock(proofs=None)
                 player = SimpleNamespace(options=dict(solver=False), model_sha256='fixed', checkpoint='fixed',
-                    prover=None, evaluator=None, _timed_hybrid=(None, pool, ('fixed', False, False, 0., 2, 1., 8, 64, 0)))
+                    prover=None, evaluator=None)
+                player._timed_hybrid = None, pool, graph_key(player, {})
                 frames = [dict(producer=0, game=0, model=0, token=1, history=history, context='first',
                     action=[0,1], exact_winner=-1, root_completed=20, completed=20,
                     edges=np.array([[1,0,0,0,.2,.99,1,1,1], [0,1,0,0,.4,.01,40,15,1]], float)),
@@ -11380,25 +11503,27 @@ class DenseTimedWorker(unittest.TestCase):
             self.assertEqual(legal_turn(history, result['moves']), result['moves'])
             self.assertEqual(result['suggestions'][0]['move'], [1,0])
             self.assertEqual(result['suggestions'][0]['probability'], .99)
-            self.assertEqual(result['stones'][0]['selection'], choice or 'gumbel')
-            self.assertEqual(result['settings']['search_choice'], choice or 'gumbel')
-            self.assertEqual(result['stones'][0]['move_comparison_credits'], 1 if choice == 'policy' else 15)
+            self.assertEqual(result['stones'][0]['selection'], choice or 'policy')
+            self.assertEqual(result['settings']['search_choice'], choice or 'policy')
+            self.assertEqual(result['stones'][0]['move_comparison_credits'], 15 if choice == 'gumbel' else 1)
             self.assertEqual(service.retarget.call_args_list[1].args[2], history+[first])
             self.assertEqual(result['proof_status'], 'UNKNOWN')
         check_settings({'choice':'gumbel'}, {'enabled':False})
         check_settings({'choice':'policy'}, {'enabled':False})
-        with self.assertRaisesRegex(ValueError, 'search.choice'):
-            check_settings({'choice':'visits'}, {'enabled':False})
+        for wrong in ({'choice':'visits'}, {'puct':-1.}, {'urgency':float('nan')}, {'gumbel_scale':'none'}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, f'search.{next(iter(wrong))}'):
+                check_settings(wrong, {'enabled':False})
 
     def test_clocked_turn_revisits_first_stone_when_its_continuation_loses(self):
-        from timed_engine import hybrid_turn, legal_turn
+        from timed_engine import graph_key, hybrid_turn, legal_turn
         from time_control import allowance
         import threading
         history = [[0, 0]]
         clock = [0.]
         pool = unittest.mock.Mock(proofs=None)
         player = SimpleNamespace(options=dict(solver=False), model_sha256='fixed', checkpoint='fixed',
-            prover=None, evaluator=None, _timed_hybrid=(None, pool, ('fixed', False, False, 0., 2, 1., 8, 64, 0)))
+            prover=None, evaluator=None)
+        player._timed_hybrid = None, pool, graph_key(player, {})
         frames = [
             dict(producer=0, game=0, model=0, token=1, history=history, context='first',
                  action=[1, 0], exact_winner=-1, root_completed=2, completed=3,
@@ -11472,7 +11597,7 @@ class DenseTimedWorker(unittest.TestCase):
 
     def test_unsearched_completion_preserves_candidate_and_exact_evidence(self):
         from types import SimpleNamespace
-        from timed_engine import hybrid_turn, legal_turn
+        from timed_engine import graph_key, hybrid_turn, legal_turn
         from time_control import allowance
         import threading
         history = [[0, 0]]
@@ -11487,8 +11612,8 @@ class DenseTimedWorker(unittest.TestCase):
                 clock = [0.]
                 pool = unittest.mock.Mock(proofs=None)
                 player = SimpleNamespace(options=dict(solver=False),
-                    model_sha256='fixed', checkpoint='fixed', prover=None, evaluator=None,
-                    _timed_hybrid=(None, pool, ('fixed', False, False, 0., 2, 1., 8, 64, 0)))
+                    model_sha256='fixed', checkpoint='fixed', prover=None, evaluator=None)
+                player._timed_hybrid = None, pool, graph_key(player, {})
                 service = service_type.return_value
                 service.stats.return_value = dict(launched_rows=80)
                 service.progress.return_value = None

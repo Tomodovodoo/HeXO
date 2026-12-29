@@ -31,6 +31,13 @@ class Cancelled extends Error {}
  * WebAssembly time grows with the rows, so a cancel there still lands within a short batch. */
 const BATCH = {webgpu: 64, wasm: 16};
 
+/** How a stone's simulations are spent, in slices of `quantum` (python/play.py FOCUSED and WIDE). On WebAssembly they
+ * all compare the position's best moves, and a visit knows nearly all before it. WebGPU needs full batches: `views`
+ * positions at once, root candidates drawn anew for each slice, a whole halving round in flight. */
+const PUCT = {puct: 1.8, urgency: .7};
+const FOCUSED = {quantum: 128, views: 1, samples: 8, tree: {...PUCT, roundBarrier: false, gumbelScale: 0}};
+const WIDE = {quantum: 32, views: 8, samples: 16, tree: {...PUCT, roundBarrier: true, gumbelScale: 1}};
+
 /** `promise`, or a Cancelled rejection as soon as job `id` is cancelled; the promise itself runs on. */
 function unlessCancelled(id, promise) {
   return new Promise((resolve, reject) => {
@@ -269,7 +276,7 @@ async function proveRoot(id, history, player, {ms, workers, facts, stamps, batch
       nodes = Math.min(4 * nodes, 10000000);
     }
   })().catch(error => { if (!(error instanceof Cancelled)) throw error; });
-  const graph = new GameGraph(native, {seed: 1740, tactics: true, model: network.version, roundBarrier: true, history: history.map(p => [...p])});
+  const graph = new GameGraph(native, {seed: 1740, tactics: true, model: network.version, ...WIDE.tree, history: history.map(p => [...p])});
   let result = null, shown = 0, frontier = 0, busy = 0, frontierNodes = 0, checked = 0;
   try {
     const owner = new NativeOwner(graph, {work: 0, ms});
@@ -322,8 +329,8 @@ async function turn(request) {
 }
 
 /** The search of `turn`: each stone searches a GameGraph with a NativeOwner (the hybrid scheduler) for `simulations`
- * completed simulations over all its views, in quanta of 64, or of the stone's work when that is smaller (4 at
- * least). `line` (a seat's or the analysis board's game, see GameGraphs) searches that game's graph; without it the
+ * completed simulations, spent as FOCUSED or WIDE says; a wide search's slices are at most half of them (4 at least).
+ * `line` (a seat's or the analysis board's game, see GameGraphs) searches that game's graph; without it the
  * turn searches a graph of its own. With `solverNodes` the owner's proof frontier runs concurrently on
  * `solverWorkers` workers, at the actors' 0.1 owner-time share. Ordinary play has no preliminary root queries.
  * `known` (Proofs.list() of the game's table, or null) answers a position it proves won for the mover without solver
@@ -347,7 +354,8 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
   }
   let moves = [], top = [], value = null, proof = null, pv = [], threat = [], solved = true, completed = 0, solverUsed = 0, tree = null, touched = null;
   let solverStats = null;
-  const scheduler = [], graphOptions = {seed: 1740, tactics: true, qRangeFloor, model: network.version, roundBarrier: true};
+  const scheduler = [], graphOptions = {seed: 1740, tactics: true, qRangeFloor, model: network.version};
+  const shape = device.provider === 'wasm' ? FOCUSED : WIDE;
   if (line != null) tree = games.graph(line, history, graphOptions);
   const merged = new Map((tree?.facts() || []).map(f => [proofKey(f.history), f]));
   for (const fact of table?.facts(history) || []) {
@@ -425,8 +433,9 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
         if (line != null && edges.size) touched = tree.id;
         check();
         let searchedResult;
-        const owner = new NativeOwner(tree, {quantum: Math.max(4, Math.min(32, Math.floor(simulations / 2))), work: simulations, views: 8,
-          ms: timed ? Math.max(1, stoneEnd - performance.now()) : 0});
+        tree.configure(shape.tree);
+        const owner = new NativeOwner(tree, {quantum: shape === WIDE ? Math.max(4, Math.min(WIDE.quantum, Math.floor(simulations / 2))) : FOCUSED.quantum,
+          views: shape.views, samples: shape.samples, work: simulations, ms: timed ? Math.max(1, stoneEnd - performance.now()) : 0});
         try {
           searchedResult = await owner.search({network, batchSize, choice,
             proofs: proofPool && {budget: .1, workers: solverWorkers, slice: solverSlice, table: solverTable, stamps: proofStamps,

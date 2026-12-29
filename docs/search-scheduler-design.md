@@ -275,7 +275,9 @@ the start when the solver cannot begin there (the mover completes now, or the
 defender's attacker has no two-stone completion); premise changes reopen only
 the mover. A task inside its retry delay ranks behind every other eligible task,
 and only a worker idle at the refill continues it with the doubled slice, so
-retries never queue ahead of fresh positions. A full frontier drops exact
+retries never queue ahead of fresh positions. A refill looks at one game after
+another, beginning behind the last one served, until it has seen 256 tasks and
+found one for every free slot. A full frontier drops exact
 entries and entries closed under the current facts before open ones. The
 desktop pool uses native worker instances, continuation affinity and work
 stealing rather than leaving a worker idle because its preferred continuation

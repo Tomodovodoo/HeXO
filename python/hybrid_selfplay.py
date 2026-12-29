@@ -1,6 +1,7 @@
 """Hybrid-scheduler self-play: played roots through persistent native graph owners and one GPU queue."""
 from collections import deque
 import numpy as np
+from dense_config import search_options
 from hybrid_scheduler import SearchPool, InferenceService, ProofWorkers
 from dense_selfplay import record_network_values
 from neural_search import checked, native
@@ -283,7 +284,7 @@ class HybridGames:
         placeholders = {}
         for index,game in enumerate(self.games):
             s = game.settings
-            source = model.tree([],game.seed+index,s.tactics,s.search_graph,s.q_range_floor,s.graph_nodes)
+            source = model.tree([],game.seed+index,s.tactics,s.search_graph,s.graph_nodes,**search_options(s))
             if s.hybrid_round_barrier:
                 checked(native.hxg_round_barrier(source.ptr, 1))
             placeholders[index] = source

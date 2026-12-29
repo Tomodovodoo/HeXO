@@ -1417,14 +1417,12 @@ class Bundle(unittest.TestCase):
         self.assertLess(result['ms'], 1000 + 500)
         self.assertGreater(result['actual_completed'], 256)
 
-    def test_a_refresh_budget_below_one_quantum_still_searches(self):
-        result = node(dict(kind='worker-turn', history=[[0,0]], simulations=2, nodes=0))
-        self.assertEqual(len(result['moves']), 2)
-        self.assertTrue(all(stats['completed'] >= 2 for stats in result['scheduler']))
-        for budget in (16,64):
-            result = node(dict(kind='worker-turn',history=[[0,0]],simulations=budget,nodes=0))
-            self.assertTrue(all(stats['completed']==budget for stats in result['scheduler']))
-            self.assertTrue(all(stats['views']>1 for stats in result['scheduler']))
+    def test_a_stone_gets_its_simulations_at_the_position_and_below_it_too_on_webgpu(self):
+        for budget, provider, wide in ((2, 'wasm', False), (2, 'webgpu', False), (64, 'wasm', False), (64, 'webgpu', True)):
+            result = node(dict(kind='worker-turn', history=[[0,0]], simulations=budget, nodes=0, provider=provider))
+            self.assertEqual(len(result['moves']), 2)
+            self.assertEqual([stats['completed'] for stats in result['scheduler']], [budget]*2)
+            self.assertEqual([stats['views'] > 1 for stats in result['scheduler']], [wide]*2)
 
     def test_native_browser_owner_stops_split_forwards_at_cancellation_or_proof(self):
         for control in (dict(cancel=True, cancelAfter=3), dict(stopAfter=3), dict(prove=True, proveAfter=3)):
@@ -2072,7 +2070,7 @@ class Bundle(unittest.TestCase):
         self.assertEqual(sum(again['visits']), sum(back['visits'])+32)
 
     def test_search_matches_native(self):
-        """Same seed, position, budget, Q range floor, root noise and evaluations: the same actions, visits and policy
+        """Same seed, position, budget, search settings and evaluations: the same actions, visits and policy
         as the native library, on trees and on a shared game graph whose root moves to the position after the turn
         it chose and back. The fast tier checks one position of each kind; the slow tier adds a third of the
         exported games, four tactical positions and a 512-simulation search."""
@@ -2081,15 +2079,15 @@ class Bundle(unittest.TestCase):
         games = export_web.histories(every=9)
         tactical = list(json.loads((ROOT/'tests'/'fixtures'/'tactical_positions.json').read_text())['positions'].values())[:4]
         cases = []
-        positions = ([(h, 64, None, 0., 0.) for h in games[::3]]+[(h, 128, None, 0., 0.) for h in tactical]
-                     + [(games[5], 512, None, 0., 0.)] if SLOW else [(games[0], 64, None, 0., 0.)])
-        positions += [(games[5], 64, 'gumbel', 0., 0.), (tactical[0], 128, 'gumbel', 0., 0.)]
-        positions += [(games[5], 128, None, .5, 0.), (games[27], 128, 'gumbel', 0., .25)]
-        positions += [(games[5], 128, None, 0., 0., 'lost'), (games[5], 64, None, 0., 0., 'wins')]
-        for history, simulations, choice, floor, noise, *marked in positions:
+        positions = ([(h, 64, None, {}) for h in games[::3]]+[(h, 128, None, {}) for h in tactical]
+                     + [(games[5], 512, None, {})] if SLOW else [(games[0], 64, None, {})])
+        positions += [(games[5], 64, 'gumbel', {}), (tactical[0], 128, 'gumbel', {})]
+        positions += [(games[5], 128, None, dict(q_range_floor=.5)), (games[27], 128, 'gumbel', dict(root_noise=.25)),
+                      (games[5], 128, None, dict(gumbel_scale=0., puct=1.8, urgency=.7))]
+        positions += [(games[5], 128, None, {}, 'lost'), (games[5], 64, None, {}, 'wins')]
+        for history, simulations, choice, settings, *marked in positions:
             recorder, steps, results = Recorder(model), [], []
-            tree = NeuralSearch(recorder, 'test', history, seed=1740, cache=EvaluationCache(), tactics=True,
-                                q_range_floor=floor, root_noise=noise)
+            tree = NeuralSearch(recorder, 'test', history, seed=1740, cache=EvaluationCache(), tactics=True, **settings)
             try:
                 for _ in range(2 if len(history) % 2 else 1):
                     option = dict(choice=choice) if choice else {}
@@ -2114,7 +2112,7 @@ class Bundle(unittest.TestCase):
                     tree.advance(tuple(result['action']))
             finally:
                 tree.close()
-            cases.append((dict(history=history, seed=1740, tactics=True, q_range_floor=floor, root_noise=noise, steps=steps,
+            cases.append((dict(history=history, seed=1740, tactics=True, settings=settings, steps=steps,
                                batches=recorder.batches), results))
         recorder, history, steps, results = Recorder(model), games[5], [], []
         graph = GameGraph(recorder, 'test', history, seed=1740, cache=EvaluationCache(), tactics=True, limit=4096)

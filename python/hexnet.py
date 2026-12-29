@@ -671,9 +671,10 @@ class DenseEvaluator:
 
     evaluate(histories) returns, in input order, dicts with 'actions' int64 [N, 2]
     in native legal order, 'logits' float32 [N], 'q' float32 [N] (V(s) broadcast),
-    'player', 'remaining' and 'model_version'.
+    'player', 'remaining' and 'model_version'. With `flat`, batches packed by the native search queues
+    (native_dense.submit) run on hexnet_flat's kernels.
     """
-    def __init__(self, model, device='cuda', model_version=None, max_batch=512, cuda_graphs=False):
+    def __init__(self, model, device='cuda', model_version=None, max_batch=512, cuda_graphs=False, flat=False):
         model = copy.deepcopy(model).requires_grad_(False)
         self.model_version = model_version or model_digest(model)
         self.device = torch.device(device)
@@ -686,9 +687,14 @@ class DenseEvaluator:
         self.model = model.to(self.device, memory_format=self.memory_format).eval()
         self.max_batch = max_batch
         self.staging = {}
+        self.free = []  # staging sets of finished split forwards; one in flight keeps its own until it is collected
         self.graph = None
         if cuda_graphs and self.cuda and not hasattr(model, 'launch'):    # hexnet2 prepares its own launches
             self.graph = graph_class()(self.model)
+        self.flat = None
+        if flat and self.cuda:
+            from hexnet_flat import Engine
+            self.flat = Engine(self.model, self.device)
 
     def predict(self, planes):
         with torch.autocast(self.device.type, torch.bfloat16, enabled=self.cuda):

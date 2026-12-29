@@ -221,7 +221,7 @@ export class BrowserSession extends OfflineSession {
     const entry = this.entries.get(spec.engine), budget = spec.budget || {};
     // A Bubble or Six budget in time keeps its own evaluations (python/play.py search_key).
     const search = formKind(entry) && budget.ms ? `~ms${budget.ms}` : '';
-    const protocol = formKind(entry) === 'bubble' ? '~hybrid-frontier-v1' : '';
+    const protocol = formKind(entry) === 'bubble' ? '~hybrid-frontier-v2' : '';
     return [spec.engine, spec.checkpoint, (entry?.version || '') + protocol + search, entry?.models?.[spec.checkpoint ?? ''] ?? ''].join('|');
   }
   cacheKey(history, spec) { return `${this.engineKey(spec)}|${JSON.stringify(spec.budget)}|${position(history)}`; }

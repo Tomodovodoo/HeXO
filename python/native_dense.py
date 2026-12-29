@@ -201,6 +201,10 @@ class Forward:
 
 @torch.inference_mode()
 def submit(evaluator, rows, max_cells=48*48*48):
+    if getattr(evaluator, 'flat', None) is not None:
+        flight = evaluator.flat.submit(rows)
+        if flight is not None:
+            return flight
     handle = Forward(evaluator, rows)
     copy_predictions = getattr(evaluator, 'copy_predictions', None)
     launch = getattr(getattr(evaluator, 'model', None), 'launch', None)

@@ -1114,12 +1114,16 @@ class GameGraphs(unittest.TestCase):
     def graph(self, line):
         return self.engines.graphs[('seat', line)][1]
 
-    def test_small_work_budgets_admit_descendant_views_without_extra_sims(self):
+    def test_a_search_compares_moves_at_its_root_until_it_is_wide(self):
+        """Each root gets exactly its simulations: all at the root itself while no root asks for more than
+        its device's FOCUSED['most'], beyond that partly at the positions below it."""
         import play
         from hybrid_scheduler import SearchPool
         from neural_search import GameGraph
         bubble = self.engines.bubble(None)
-        for budgets, candidates in (((16,), (8,)), ((64,), (16,)), ((16, 64), (8, 8))):
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=32)))
+        for budgets, candidates, wide in (((16,), (8,), False), ((32, 4), (8, 4), False), ((64,), (16,), True),
+                                          ((16, 64), (8, 8), True)):
             with self.subTest(budgets=budgets):
                 graphs = [GameGraph(bubble.evaluator, bubble.sha256, [(0, 0), (1, 1), (3, 0)], seed=i)
                           for i in range(len(budgets))]
@@ -1137,9 +1141,9 @@ class GameGraphs(unittest.TestCase):
                     self.assertEqual(sampled, list(candidates))
                     for budget, measured in zip(budgets, stats):
                         self.assertEqual(measured['completed'], budget)
-                        self.assertGreater(measured['created'], 1)
-                        self.assertGreater(measured['depth'], 0)
-                        self.assertLess(measured['root_completed'], budget)
+                        self.assertEqual(measured['created'] > 1, wide)
+                        self.assertEqual(measured['depth'] > 0, wide)
+                        self.assertEqual(measured['root_completed'] < budget, wide)
                 finally:
                     for graph in graphs:
                         graph.close()
@@ -3153,7 +3157,7 @@ class Registry(unittest.TestCase):
         self.assertEqual(list(found), ['bubble:alpha', 'bubble:flat', 'drip:Drip'])
         self.assertNotIn('q_range_floor', found['bubble:alpha'])
         self.assertEqual(found['bubble:flat']['q_range_floor'], .5)
-        self.assertEqual([play.search_key('ab', e) for e in (found['bubble:alpha'], found['bubble:flat'])], ['ab~hybrid-frontier-v1', 'ab~q0.5~hybrid-frontier-v1'])
+        self.assertEqual([play.search_key('ab', e) for e in (found['bubble:alpha'], found['bubble:flat'])], ['ab~hybrid-frontier-v2', 'ab~q0.5~hybrid-frontier-v2'])
         self.assertNotEqual(*(play.search_key('ab', dict(q_range_floor=x)) for x in (.5000001, .5000002)))
         bubble = unittest.mock.Mock(sha256='ab'*32)
         with unittest.mock.patch('neural_search.GameGraph') as tree:

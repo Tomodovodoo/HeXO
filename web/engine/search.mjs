@@ -86,19 +86,22 @@ export class EvaluationCache {
   }
 }
 
+/** The settings of how a tree searches, with their native setters: python/neural_search.py's of the same names. */
+const SETTINGS = {qRangeFloor: '_hxg_q_range_floor', gumbelScale: '_hxg_gumbel_scale', puct: '_hxg_puct', urgency: '_hxg_urgency',
+  rootNoise: '_hxg_root_noise', roundBarrier: '_hxg_round_barrier'};
+
 /**
- * One persistent search tree, read and settled from JavaScript and searched by a NativeOwner. `qRangeFloor` is
- * the least Q range of the completed-Q rescale (0 keeps mctx's) and `rootNoise` the uniform share of the root's
- * candidate sampling (0 samples by the prior), as python/neural_search.py's q_range_floor and root_noise. `limit`,
- * when given, makes the tree a shared game graph keeping at most that many expanded nodes (see GameGraph).
+ * One persistent search tree, read and settled from JavaScript and searched by a NativeOwner. `settings` are those
+ * of `configure`. `limit`, when given, makes the tree a shared game graph keeping at most that many expanded nodes (see GameGraph).
  * `archiveBytes` optionally retains up to 256 dormant expansions under a payload/index allowance of at least 64 KiB;
  * active nodes and allocator residency are separate. `archiveForward` releases permanent colour conflicts with
  * the primary played board at safe owner points; leave it false to retain analysis for undo.
  */
 export class NeuralSearch {
-  constructor(native, {seed = 1740, tactics = false, graph = false, qRangeFloor = 0, rootNoise = 0, history = [], limit = null, archiveBytes = 0, archiveForward = false, roundBarrier = false} = {}) {
+  constructor(native, {seed = 1740, tactics = false, graph = false, history = [], limit = null, archiveBytes = 0, archiveForward = false, model = null, ...settings} = {}) {
     this.n = native;
     this.m = native.m;
+    this.model = model;
     this.ptr = this.m._hxg_new(BigInt(seed));
     if (!this.ptr) throw new Error('Native tree allocation failed');
     this.history = [];
@@ -107,10 +110,15 @@ export class NeuralSearch {
     if (limit !== null) native.checked(this.m._hxg_share(this.ptr, BigInt(limit)));
     if (archiveBytes) native.checked(this.m._hxg_archive(this.ptr, BigInt(archiveBytes)));
     if (archiveForward) native.checked(this.m._hxg_archive_forward(this.ptr, 1));
-    native.checked(this.m._hxg_q_range_floor(this.ptr, qRangeFloor));
-    native.checked(this.m._hxg_root_noise(this.ptr, rootNoise));
-    native.checked(this.m._hxg_round_barrier(this.ptr, roundBarrier ? 1 : 0));
+    this.configure(settings);
     for (const point of history) this.advance(point);
+  }
+  /** Changes how the tree searches, from its next search on; its other settings stay. */
+  configure(settings) {
+    for (const [name, value] of Object.entries(settings)) {
+      if (!(name in SETTINGS)) throw new TypeError(`Unknown search setting ${name}`);
+      this.n.checked(this.m[SETTINGS[name]](this.ptr, Number(value)));
+    }
   }
   close() {
     if (this.nativeOwner) throw new Error('Close the native owner before its graph');
@@ -369,16 +377,17 @@ export class NativeBatch {
 }
 
 /** The desktop C++ scheduler in one browser graph-owner worker. JavaScript
- * crosses the boundary per neural batch or immutable proof slice. */
+ * crosses the boundary per neural batch or immutable proof slice. A root comparison spends
+ * `quantum` simulations on up to `samples` candidates. */
 export class NativeOwner {
-  constructor(graph, {capacity = 4096, quantum = 32, views = 8, depth = 8, work = 0, ms = 1000, seed = 1740} = {}) {
+  constructor(graph, {capacity = 4096, quantum = 32, views = 8, depth = 8, samples = 16, work = 0, ms = 1000, seed = 1740} = {}) {
     if (!(graph instanceof GameGraph) || !graph.ptr || graph.nativeOwner) throw new Error('A free game graph is required');
     if (!work && !(ms > 0)) throw new Error('A work allowance or positive clock is required');
     this.graph = graph; this.n = graph.n; this.m = graph.m; this.batches = new Set(); this.busy = false; this.proofs = null;
     const source = this.n.alloc(4), version = new TextEncoder().encode(String(graph.model || 'web') + '\0'), name = this.n.alloc(version.length);
     try {
       this.n.view(Uint32Array, source, 1)[0] = graph.ptr; this.n.view(Uint8Array, name, version.length).set(version);
-      this.pool = this.m._hxgm_new(source, 1, capacity, quantum, views, depth, BigInt(work || quantum), name, BigInt(seed));
+      this.pool = this.m._hxgm_new(source, 1, capacity, quantum, views, depth, BigInt(work || quantum), name, BigInt(seed), samples);
       this.n.checked(this.pool);
       if (ms && work) {
         const history = this.n.cells(graph.history);

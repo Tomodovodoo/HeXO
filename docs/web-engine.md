@@ -15,9 +15,12 @@ before the turn, the root solver beside a native owner whose frontier feeds the 
 verified proof (`proveRoot` in `worker.mjs`).
 
 Every Bubble search on the page runs the hybrid scheduler, for analysis, review, refreshes, seats and matches. That
-is the native graph owner (`NativeOwner` in `search.mjs`, `src/gumbel_owner.cpp`) on the game's `GameGraph`, with the
-served page's settings of 8 views, depth 8, 16 root samples and the round barrier on. The preset's simulations are
-the owner's work per stone, counted as completed simulations over all its views, in quanta of at most 32, or half the selected stone budget when smaller, at least 4. Playing chooses the highest improved-policy move, as in league evaluation; actors use Gumbel for training. With solver nodes above 0 the owner's proof frontier runs concurrently at
+is the native graph owner (`NativeOwner` in `search.mjs`, `src/gumbel_owner.cpp`) on the game's `GameGraph`. The
+preset's simulations are the owner's work per stone, counted as completed simulations over all its views, and it
+spends them in one of the served page's two ways (`FOCUSED` and `WIDE` in `worker.mjs`,
+[play.md](play.md#how-bubble-searches)): focused on WebAssembly, where a batch takes as long as its rows, and wide on
+WebGPU, where 64 rows take hardly longer than 16. Playing chooses the highest improved-policy move, as in league
+evaluation; actors use Gumbel for training. With solver nodes above 0 the owner's proof frontier runs concurrently at
 0.1 owner-time share; no preliminary win, threat or defence checks delay ordinary search. Zero solver nodes
 means no proof work. Deep Solve explicitly requests a separate proof clock.
 There are `PROOF_WORKERS` proof workers

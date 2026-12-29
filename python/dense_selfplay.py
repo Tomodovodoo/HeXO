@@ -138,10 +138,6 @@ class Evaluator(hexnet.DenseEvaluator):
     Host staging: each handle owns one set of pinned buffers (an input and an output buffer per crop size, grown
     to the largest group seen) that collect returns to `free`, so the pipelined Engine cycles two sets."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.free = []
-
     @torch.inference_mode()
     def submit_leaves(self, leaves):
         return self.submit(hexcrop.encode_leaves(native, leaves, allow_span=True, rectangular=True))
@@ -229,23 +225,22 @@ class Evaluator(hexnet.DenseEvaluator):
 class Model:
     """A frozen evaluator, its identity and its position cache; trees of one Model share GPU batches."""
 
-    def __init__(self, net, sha, checkpoint, device, max_batch, cache_positions, cuda_graphs=False):
+    def __init__(self, net, sha, checkpoint, device, max_batch, cache_positions, cuda_graphs=False, flat=False):
         self.sha, self.checkpoint, self.config = sha, checkpoint, net.config
-        self.evaluator = Evaluator(net, device, sha, max_batch, cuda_graphs=cuda_graphs)
+        self.evaluator = Evaluator(net, device, sha, max_batch, cuda_graphs=cuda_graphs, flat=flat)
         self.cache = EvaluationCache(cache_positions)
 
-    def tree(self, history, seed, tactics, graph=False, q_range_floor=0., limit=0):
-        """A search tree from `history`: a GameGraph keeping at most `limit` expanded nodes when `limit` > 0, else a
-        NeuralSearch (a transposition graph with `graph`)."""
+    def tree(self, history, seed, tactics, graph=False, limit=0, **options):
+        """A search tree from `history` with NeuralSearch's `options`: a GameGraph keeping at most `limit` expanded
+        nodes when `limit` > 0, else a NeuralSearch (a transposition graph with `graph`)."""
         if limit:
-            return GameGraph(self.evaluator, self.sha, history, seed, self.cache, tactics, q_range_floor=q_range_floor,
-                             limit=limit)
-        return NeuralSearch(self.evaluator, self.sha, history, seed, self.cache, tactics, graph=graph,
-                            q_range_floor=q_range_floor)
+            return GameGraph(self.evaluator, self.sha, history, seed, self.cache, tactics, limit=limit, **options)
+        return NeuralSearch(self.evaluator, self.sha, history, seed, self.cache, tactics, graph=graph, **options)
 
 
 def load(run, config, initial=None, source=None):
-    """Model for `resolve` under config.actor.model_source (or an explicit (checkpoint, path) `source`)."""
+    """Model for `resolve` under config.actor.model_source (or an explicit (checkpoint, path) `source`). With flat_engine a
+    source the flat kernels do not compute runs on its modules."""
     checkpoint, path = source or resolve(run, initial, config.actor.model_source, config.learner.variant)
     if path is None:
         torch.manual_seed(config.seed)
@@ -254,8 +249,12 @@ def load(run, config, initial=None, source=None):
     else:
         net, sha = hexnet.load_model(path), digest(path)
     net.set_kernels(config.actor.net_kernels)
+    flat = config.actor.flat_engine
+    if flat and source:
+        from hexnet_flat import supports
+        flat = supports(net)
     return Model(net, sha, checkpoint, config.device, config.actor.leaf_batch, config.actor.cache_positions,
-                 cuda_graphs=config.actor.cuda_graphs and source is None)
+                 cuda_graphs=config.actor.cuda_graphs and source is None, flat=flat)
 
 
 def position_key(history):
@@ -751,7 +750,7 @@ class SelfPlayGame:
         if self.deep_side is not None:
             graph = int(graph*settings.deep_multiplier)  # the deep side's turns would evict mid-search at the usual cap
         self.trees = {model: model.tree([tuple(m) for m in forced], seed+k, settings.tactics, settings.search_graph,
-                                        settings.q_range_floor, graph)
+                                        graph, **dense_config.search_options(settings))
                       for k, model in enumerate(dict.fromkeys(sides))}
         if settings.hybrid_round_barrier:
             for tree in self.trees.values():

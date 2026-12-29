@@ -1,0 +1,330 @@
+// The flat HexNet engine: packed search batches through hexnet_flat.cu's kernels, launched by the CUDA driver.
+//
+// submit() copies a batch's crop rectangles into pinned memory, queues every kernel on the engine's own stream and
+// returns; collect() waits for that flight and decodes it into the batch. Neither touches Python, so a caller that
+// releases its interpreter lock keeps the device fed while other threads run. Weights and activations live in device
+// memory the caller allocates and keeps for the engine's lifetime.
+//
+// The driver library is resolved at run time: building needs no CUDA toolkit, and hosts without a GPU only fail when
+// they construct an engine.
+#include "hexo.hpp"
+#include "thread_error.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+extern "C" int hxgp_rows(void*);
+extern "C" const uint8_t* hxgp_crop(void*,int,int*);
+extern "C" int hxgp_crop_decode(void*,int,const float*,float,float);
+
+namespace flat {
+using Address=unsigned long long;   // CUdeviceptr
+using Clock=std::chrono::steady_clock;
+
+struct Driver {
+ int (*init)(unsigned);
+ int (*get_device)(int*,int);
+ int (*device_attribute)(int*,int,int);
+ int (*set_function_attribute)(void*,int,int);
+ int (*retain)(void**,int);
+ int (*release)(int);
+ int (*push)(void*);
+ int (*pop)(void**);
+ int (*load_module)(void**,const void*);
+ int (*unload_module)(void*);
+ int (*get_function)(void**,void*,const char*);
+ int (*launch)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);
+ int (*create_stream)(void**,unsigned);
+ int (*destroy_stream)(void*);
+ int (*synchronize_stream)(void*);
+ int (*create_event)(void**,unsigned);
+ int (*destroy_event)(void*);
+ int (*record_event)(void*,void*);
+ int (*query_event)(void*);
+ int (*synchronize_event)(void*);
+ int (*allocate_host)(void**,size_t,unsigned);
+ int (*free_host)(void*);
+ int (*upload)(Address,const void*,size_t,void*);
+ int (*download)(void*,Address,size_t,void*);
+ int (*error_name)(int,const char**);
+
+ static const Driver& get(){static const Driver driver;return driver;}
+ void check(int status) const {
+  if(!status)return;
+  const char* name=nullptr;error_name(status,&name);
+  throw std::runtime_error(std::string("CUDA driver: ")+(name?name:"unknown error"));
+ }
+private:
+ template<class F> static void resolve(F& function,const char* name){
+#ifdef _WIN32
+  static HMODULE library=LoadLibraryA("nvcuda.dll");
+  void* found=library?reinterpret_cast<void*>(GetProcAddress(library,name)):nullptr;
+#else
+  static void* library=dlopen("libcuda.so.1",RTLD_NOW);
+  void* found=library?dlsym(library,name):nullptr;
+#endif
+  if(!found)throw std::runtime_error(std::string("The CUDA driver does not provide ")+name);
+  std::memcpy(&function,&found,sizeof found);
+ }
+ Driver(){
+  resolve(init,"cuInit");resolve(get_device,"cuDeviceGet");resolve(device_attribute,"cuDeviceGetAttribute");
+  resolve(set_function_attribute,"cuFuncSetAttribute");
+  resolve(retain,"cuDevicePrimaryCtxRetain");resolve(release,"cuDevicePrimaryCtxRelease_v2");
+  resolve(push,"cuCtxPushCurrent_v2");resolve(pop,"cuCtxPopCurrent_v2");
+  resolve(load_module,"cuModuleLoadData");resolve(unload_module,"cuModuleUnload");resolve(get_function,"cuModuleGetFunction");
+  resolve(launch,"cuLaunchKernel");
+  resolve(create_stream,"cuStreamCreate");resolve(destroy_stream,"cuStreamDestroy_v2");resolve(synchronize_stream,"cuStreamSynchronize");
+  resolve(create_event,"cuEventCreate");resolve(destroy_event,"cuEventDestroy_v2");resolve(record_event,"cuEventRecord");
+  resolve(query_event,"cuEventQuery");resolve(synchronize_event,"cuEventSynchronize");
+  resolve(allocate_host,"cuMemHostAlloc");resolve(free_host,"cuMemFreeHost");
+  resolve(upload,"cuMemcpyHtoDAsync_v2");resolve(download,"cuMemcpyDtoHAsync_v2");resolve(error_name,"cuGetErrorName");
+ }
+};
+
+constexpr int CHANNEL_BYTES=96*2,GROUPS=12,FEATURE_BYTES=32*2,REACH=5,ALIGN=256;   // hexnet_flat.cu's layout
+constexpr int64_t aligned(int64_t bytes){return (bytes+ALIGN-1)/ALIGN*ALIGN;}
+struct Position { uint32_t offset,height,width,remaining; };   // hexnet_flat.cu's table entry
+// The kernels' block shapes, as hexnet_flat.py compiled them.
+struct Shape { int conv_cells,conv_threads,run,line_threads; };
+
+// Device buffers of one pass. Passes run in stream order, so all flights share them.
+struct Arena {
+ int64_t table,geo,features,trunk,inner,lines,biases,output,bytes;
+ Arena(int64_t cell_limit,int64_t position_limit){
+  int64_t at=0;auto take=[&](int64_t size){int64_t start=at;at+=aligned(size);return start;};
+  // Uploaded in one copy: the table's count+1 entries, then the cells.
+  table=take((position_limit+1)*int64_t(sizeof(Position))+cell_limit);
+  geo=take(4*cell_limit);features=take(FEATURE_BYTES*cell_limit);
+  trunk=take(CHANNEL_BYTES*cell_limit);inner=take(CHANNEL_BYTES*cell_limit);lines=take(CHANNEL_BYTES*cell_limit);
+  biases=take(CHANNEL_BYTES*position_limit);
+  output=take(4*(cell_limit+2*position_limit));   // policy per cell, then far and win per position
+  bytes=at;
+ }
+};
+
+struct Pass { int first,count,cells,width;int64_t input,output; };   // offsets into the flight's pinned buffers
+
+struct Flight {
+ uint8_t *input=nullptr,*output=nullptr;size_t input_bytes=0,output_bytes=0;
+ void *event=nullptr,*batch=nullptr;bool busy=false;
+ std::vector<int> rows;std::vector<const uint8_t*> cells;std::vector<Position> positions;std::vector<Pass> passes;
+};
+
+class Engine {
+ enum Kernel { EXPAND,STEM,CONV,CONV_ADD,LINE,LINE_BIAS,POOL,VALUE,POLICY,KERNELS };
+ // Where a block's weights start; `pool` only means something when the block is `pooled`.
+ struct Block { Address norm1,conv1,pool,line,norm2,conv2;bool pooled; };
+
+ const Driver& cuda=Driver::get();
+ int device=0;void *context=nullptr,*module=nullptr,*stream=nullptr,*functions[KERNELS]={};
+ const Address base;const Arena arena;const int cell_limit,position_limit;const Shape shape;int shared_limit=0;
+ Address stem=0,norm=0,policy=0,policy_tail=0,value=0;std::vector<Block> blocks;
+ std::mutex mutex;std::vector<std::unique_ptr<Flight>> flights;
+ int64_t batches=0,rows=0,cells=0,passes=0,submit_ns=0,wait_ns=0,decode_ns=0;
+
+ struct Current {   // The calling thread uses the device's primary context within this scope.
+  const Driver& cuda;
+  Current(const Driver& driver,void* context):cuda(driver){cuda.check(cuda.push(context));}
+  ~Current(){void* previous;cuda.pop(&previous);}
+ };
+
+ template<class... Arguments> void launch(Kernel kernel,int blocks_x,int threads,int shared,Arguments... arguments){
+  void* pointers[]={&arguments...};
+  cuda.check(cuda.launch(functions[kernel],unsigned(blocks_x),1,1,unsigned(threads),1,1,unsigned(shared),stream,pointers,nullptr));
+ }
+
+ // Shared memory per block for crops up to `width`: the cells a block's outputs can see, sixteen bytes per cell and
+ // group, or the block's outputs where those need more.
+ int stride(int width) const {return shape.conv_cells+2*width+1;}
+ int conv_bytes(int groups,int width) const {return 16*std::max(groups*stride(width),GROUPS*shape.conv_cells);}
+ int reach(int width) const {return REACH*(width+1);}
+ int line_bytes(int width) const {return 16*(shape.run*shape.line_threads+2*reach(width));}
+
+ void run(const Pass& pass){
+  const int n=pass.cells,count=pass.count;auto blocks_of=[n](int cells){return (n+cells-1)/cells;};
+  const int tiles=blocks_of(shape.conv_cells),lines=GROUPS*blocks_of(shape.run*shape.line_threads),step=stride(pass.width);
+  const Address table=base+arena.table,input=table+(count+1)*sizeof(Position),geo=base+arena.geo,features=base+arena.features;
+  const Address x=base+arena.trunk,y=base+arena.inner,z=base+arena.lines,biases=base+arena.biases,output=base+arena.output;
+  const Address far_logits=output+4*Address(n),win_logits=far_logits+4*Address(count),none=0;
+  const int narrow=conv_bytes(FEATURE_BYTES/16,pass.width),wide=conv_bytes(GROUPS,pass.width),slab=line_bytes(pass.width);
+  launch(EXPAND,blocks_of(256),256,0,input,table,count,geo,features);
+  launch(STEM,tiles,shape.conv_threads,narrow,features,stem,none,geo,x,n,step);
+  for(const auto& block:blocks){
+   launch(CONV,tiles,shape.conv_threads,wide,x,block.conv1,block.norm1,geo,y,n,step);
+   if(block.pooled)launch(POOL,count,384,0,y,block.pool,table,biases);
+   launch(block.pooled?LINE_BIAS:LINE,lines,shape.line_threads,slab,y,block.line,biases,geo,z,n,reach(pass.width));
+   launch(CONV_ADD,tiles,shape.conv_threads,wide,z,block.conv2,block.norm2,geo,x,n,step);
+  }
+  launch(POLICY,blocks_of(128),256,0,x,norm,policy,policy_tail,output,n);
+  launch(VALUE,count,384,0,x,norm,value,table,far_logits,win_logits);
+ }
+
+ void reserve(uint8_t*& buffer,size_t& capacity,size_t bytes){
+  if(bytes<=capacity)return;
+  if(buffer){void* old=buffer;buffer=nullptr;capacity=0;cuda.check(cuda.free_host(old));}
+  size_t size=1<<16;while(size<bytes)size*=2;
+  void* fresh=nullptr;cuda.check(cuda.allocate_host(&fresh,size,0));buffer=static_cast<uint8_t*>(fresh);capacity=size;
+ }
+
+ Flight& available(int& id){
+  for(id=0;id<int(flights.size());++id)if(!flights[id]->busy)return *flights[id];
+  auto flight=std::make_unique<Flight>();cuda.check(cuda.create_event(&flight->event,1|2));   // blocking wait, no timing
+  flights.push_back(std::move(flight));return *flights.back();
+ }
+
+ // Splits the batch's encodable rows into passes within the arena; false when the kernels cannot take a row.
+ bool layout(Flight& flight,void* batch) const {
+  flight.rows.clear();flight.cells.clear();flight.positions.clear();flight.passes.clear();
+  int64_t input=0,output=0;
+  auto seal=[&]{if(!flight.passes.empty()){auto& p=flight.passes.back();
+   input+=aligned((p.count+1)*int64_t(sizeof(Position))+p.cells);output+=aligned(4*(int64_t(p.cells)+2*p.count));}};
+  for(int row=0,count=hxgp_rows(batch);row<count;++row){
+   int extent[3];const auto* crop=hxgp_crop(batch,row,extent);if(!crop)continue;
+   const int height=extent[0],width=extent[1],size=std::max(height*width,shape.run);   // short positions get filler cells
+   if(size>cell_limit || (width<shape.run && height>1) || conv_bytes(GROUPS,width)>shared_limit || line_bytes(width)>shared_limit)return false;
+   if(flight.passes.empty() || flight.passes.back().cells+size>cell_limit || flight.passes.back().count==position_limit){
+    seal();flight.passes.push_back({int(flight.rows.size()),0,0,0,input,output});
+   }
+   auto& pass=flight.passes.back();
+   flight.rows.push_back(row);flight.cells.push_back(crop);flight.positions.push_back({uint32_t(pass.cells),uint32_t(height),uint32_t(width),uint32_t(extent[2])});
+   ++pass.count;pass.cells+=size;pass.width=std::max(pass.width,width);
+  }
+  seal();return true;
+ }
+
+public:
+ // `offsets` name the weight blob's parts in launch order: stem; norm1, conv1, pool (-1 without), line, norm2, conv2
+ // for each block; norm, policy, policy_tail, value.
+ Engine(const void* image,Address weights,const int64_t* offsets,int count,Address memory,int cells_,int positions_,Shape shape_,int ordinal):
+  base(memory),arena(cells_,positions_),cell_limit(cells_),position_limit(positions_),shape(shape_){
+  cuda.check(cuda.init(0));cuda.check(cuda.get_device(&device,ordinal));cuda.check(cuda.retain(&context,device));
+  try {
+   Current current(cuda,context);
+   cuda.check(cuda.load_module(&module,image));
+   const char* names[KERNELS]={"expand","conv_stem","conv","conv_add","line","line_bias","pool","value_head","policy_head"};
+   for(int i=0;i<KERNELS;++i)cuda.check(cuda.get_function(&functions[i],module,names[i]));
+   // The neighbour slabs grow with the widest crop, past the 48 KB a launch may use by default.
+   cuda.check(cuda.device_attribute(&shared_limit,97,device));   // MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
+   for(int i:{STEM,CONV,CONV_ADD,LINE,LINE_BIAS})cuda.check(cuda.set_function_attribute(functions[i],8,shared_limit));   // MAX_DYNAMIC_SHARED_SIZE_BYTES
+   cuda.check(cuda.create_stream(&stream,1));
+  } catch(...){close();throw;}
+  auto next=[&]{return weights+Address(*offsets++);};
+  stem=next();
+  for(int i=0;i<count;++i){Block b{};b.norm1=next();b.conv1=next();b.pooled=*offsets>=0;b.pool=next();b.line=next();b.norm2=next();b.conv2=next();blocks.push_back(b);}
+  norm=next();policy=next();policy_tail=next();value=next();
+ }
+ Engine(const Engine&)=delete;
+ ~Engine(){close();}
+ void close() noexcept {
+  if(!context)return;
+  if(cuda.push(context)==0){
+   if(stream)cuda.synchronize_stream(stream);
+   for(auto& f:flights){if(f->event)cuda.destroy_event(f->event);if(f->input)cuda.free_host(f->input);if(f->output)cuda.free_host(f->output);}
+   flights.clear();
+   if(stream)cuda.destroy_stream(stream);
+   if(module)cuda.unload_module(module);
+   void* previous;cuda.pop(&previous);
+  }
+  cuda.release(device);context=nullptr;
+ }
+
+ // The flight's id, or -1 when the kernels cannot take a row. The batch must outlive its flight.
+ int submit(void* batch){
+  std::lock_guard<std::mutex> lock(mutex);const auto began=Clock::now();
+  Current current(cuda,context);
+  int id;Flight& flight=available(id);
+  if(!layout(flight,batch))return -1;
+  size_t input=0,output=0;
+  if(!flight.passes.empty()){const auto& last=flight.passes.back();
+   input=size_t(last.input+(last.count+1)*int64_t(sizeof(Position))+last.cells);output=size_t(last.output+4*(int64_t(last.cells)+2*last.count));}
+  reserve(flight.input,flight.input_bytes,input);reserve(flight.output,flight.output_bytes,output);
+  flight.batch=batch;flight.busy=true;
+  try {
+   for(const auto& pass:flight.passes){
+    auto* table=flight.input+pass.input;auto* bytes=table+(pass.count+1)*sizeof(Position);
+    std::memcpy(table,flight.positions.data()+pass.first,pass.count*sizeof(Position));
+    const Position end{uint32_t(pass.cells),0,0,0};std::memcpy(table+pass.count*sizeof(Position),&end,sizeof end);
+    for(int i=pass.first;i<pass.first+pass.count;++i){const auto& at=flight.positions[i];const size_t size=size_t(at.height)*at.width;
+     std::memcpy(bytes+at.offset,flight.cells[i],size);if(size<size_t(shape.run))std::memset(bytes+at.offset+size,0,shape.run-size);}
+    cuda.check(cuda.upload(base+arena.table,table,(pass.count+1)*sizeof(Position)+pass.cells,stream));
+    run(pass);
+    cuda.check(cuda.download(flight.output+pass.output,base+arena.output,4*(size_t(pass.cells)+2*size_t(pass.count)),stream));
+    cells+=pass.cells;
+   }
+   cuda.check(cuda.record_event(flight.event,stream));
+  } catch(...){
+   // Queued work may still use the pinned buffers.
+   cuda.synchronize_stream(stream);flight.busy=false;throw;
+  }
+  ++batches;rows+=int64_t(flight.rows.size());passes+=int64_t(flight.passes.size());
+  submit_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-began).count();
+  return id;
+ }
+
+ bool ready(int id){
+  void* event=claim(id).event;Current current(cuda,context);
+  const int status=cuda.query_event(event);if(status==600)return false;   // CUDA_ERROR_NOT_READY
+  cuda.check(status);return true;
+ }
+
+ void wait(int id){void* event=claim(id).event;Current current(cuda,context);cuda.check(cuda.synchronize_event(event));}
+
+ // Waits for the flight, then decodes it into its batch unless it is abandoned, and frees it.
+ void collect(int id,bool decode){
+  Flight& flight=claim(id);const auto began=Clock::now();
+  {Current current(cuda,context);cuda.check(cuda.synchronize_event(flight.event));}
+  const auto landed=Clock::now();
+  struct Free { Engine& engine;Flight& flight;~Free(){std::lock_guard<std::mutex> lock(engine.mutex);flight.batch=nullptr;flight.busy=false;} } free{*this,flight};
+  if(decode)for(const auto& pass:flight.passes){
+   const auto* policy=reinterpret_cast<const float*>(flight.output+pass.output),*far_logits=policy+pass.cells,*win_logits=far_logits+pass.count;
+   int bad=0;
+   for(int i=0;i<pass.cells+2*pass.count;++i){uint32_t bits;std::memcpy(&bits,policy+i,4);bad|=(bits&0x7f800000u)==0x7f800000u;}
+   if(bad)throw std::runtime_error("Nonfinite dense model predictions");
+   for(int i=0;i<pass.count;++i)
+    if(!hxgp_crop_decode(flight.batch,flight.rows[pass.first+i],policy+flight.positions[pass.first+i].offset,far_logits[i],win_logits[i]))throw std::runtime_error(gumbel::error);
+  }
+  const auto done=Clock::now();std::lock_guard<std::mutex> lock(mutex);
+  wait_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(landed-began).count();
+  decode_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(done-landed).count();
+ }
+
+ void stats(int64_t* out){std::lock_guard<std::mutex> lock(mutex);const int64_t v[]={batches,rows,cells,passes,submit_ns,wait_ns,decode_ns};std::copy(std::begin(v),std::end(v),out);}
+
+private:
+ Flight& claim(int id){
+  std::lock_guard<std::mutex> lock(mutex);
+  if(id<0 || id>=int(flights.size()) || !flights[id]->busy)throw std::runtime_error("Unknown inference flight");
+  return *flights[id];
+ }
+};
+}
+
+extern "C" {
+// Device bytes an engine needs for passes of at most `cells` crop cells and `positions` rows.
+HX_API int64_t hxf_arena(int cells,int positions){return flat::Arena(cells,positions).bytes;}
+// `shape`: cells and threads of a convolution block, cells per thread and threads of a line block.
+HX_API void* hxf_new(const void* image,uint64_t weights,const int64_t* offsets,int blocks,uint64_t arena,int cells,int positions,const int* shape,int device){
+ try{return new flat::Engine(image,weights,offsets,blocks,arena,cells,positions,{shape[0],shape[1],shape[2],shape[3]},device);}
+ catch(const std::exception& e){gumbel::error=e.what();return nullptr;}}
+HX_API void hxf_free(void* p){delete static_cast<flat::Engine*>(p);}
+// A flight id from 1; -1 when the kernels cannot take a row, leaving the batch untouched; 0 with the error set.
+HX_API int hxf_submit(void* p,void* batch){try{int id=static_cast<flat::Engine*>(p)->submit(batch);return id<0?-1:id+1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+// 1 when the flight's predictions have landed, 0 before, -1 with the error set.
+HX_API int hxf_ready(void* p,int flight){try{return static_cast<flat::Engine*>(p)->ready(flight-1);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
+// Waits for the predictions without decoding them; 0 with the error set.
+HX_API int hxf_wait(void* p,int flight){try{static_cast<flat::Engine*>(p)->wait(flight-1);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+// Waits, decodes into the batch (or, with decode 0, only waits) and releases the flight; 0 with the error set.
+HX_API int hxf_collect(void* p,int flight,int decode){try{static_cast<flat::Engine*>(p)->collect(flight-1,decode!=0);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+// Batches, rows, crop cells, passes, then nanoseconds in submit, waiting and decoding.
+HX_API void hxf_stats(void* p,int64_t* out){static_cast<flat::Engine*>(p)->stats(out);}
+}
