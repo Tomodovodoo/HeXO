@@ -59,7 +59,7 @@ for name, result, args in (
     bind('hxb_'+name, result, *args)
 FALLBACK = C.CFUNCTYPE(C.c_int, C.c_uint64, C.c_int, ptr, C.c_int)
 for name, result, args in (
-    ('new', ptr, [ptr, C.c_int, FALLBACK]), ('engine', C.c_int, [ptr, C.c_int, ptr]), ('start', C.c_int, [ptr]),
+    ('new', ptr, [ptr, C.c_int, C.c_int, FALLBACK]), ('engine', C.c_int, [ptr, C.c_int, ptr]), ('start', C.c_int, [ptr]),
     ('check', C.c_int, [ptr]), ('counts', None, [ptr, ptr]), ('stop', None, [ptr]), ('free', None, [ptr]),
 ):
     bind('hxl_'+name, result, *args)
@@ -568,7 +568,7 @@ class _NativeLauncher:
             finally:
                 rows.ptr = None    # the launcher frees it
         self.error, self.callback = None, FALLBACK(compute)
-        self.ptr = native.hxl_new(service.ptr, service.batch_size, self.callback)
+        self.ptr = native.hxl_new(service.ptr, service.batch_size, service.flight_limit, self.callback)
         for model, evaluator in enumerate(service.models):
             self.engine(model, evaluator)
 

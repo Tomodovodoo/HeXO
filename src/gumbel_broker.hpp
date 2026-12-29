@@ -550,7 +550,8 @@ struct Broker {
     // Control events do not wait for a batch that is accumulating behind
     // an existing flight. An idle queue has already dispatched above.
     if(profile_enabled)++schedule[14];
-    if(called() || !wait_ms)return 0;wake.wait_until(lock,std::min(until,due));
+    // A timed wait here can end a tick of the Windows timer late, which is 16 ms.
+    if(called() || !wait_ms)return 0;lock.unlock();std::this_thread::yield();lock.lock();
    }else{
     if(called() || done_locked() || Clock::now()>=until)return 0;wake.wait_until(lock,until);
    }
