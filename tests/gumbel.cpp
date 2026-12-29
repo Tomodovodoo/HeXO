@@ -281,7 +281,16 @@ int main(){
    for(int i=0;i<int(full.size());++i)if(n.state(i).eligible)mass+=std::exp(full[i]+n.logit(i)-maximum);
    std::vector<double> scores(full.size(),-std::numeric_limits<double>::infinity());double best=-std::numeric_limits<double>::infinity();
    for(int i=0;i<int(full.size());++i){const auto& e=n.state(i);if(!e.eligible || (e.child && e.child->pending))continue;scores[i]=std::exp(full[i]+n.logit(i)-maximum)/mass-double(e.visits+e.pending)/(1+visits);best=std::max(best,scores[i]);}
-   int chosen=t.select_interior(n,sparse);assert(chosen>=0 && std::isfinite(scores[chosen]) && best-scores[chosen]<=1e-6);   // the cold mass is summed in single precision
+   int chosen=t.select_improved(n,sparse);assert(chosen>=0 && std::isfinite(scores[chosen]) && best-scores[chosen]<=1e-6);   // the cold mass is summed in single precision
+   for(double urgency:{0.,.7}){
+    t.puct=1.5;t.urgency=urgency;double seen=0;visits=1;best=-std::numeric_limits<double>::infinity();
+    for(int i=0;i<int(full.size());++i){const auto& e=n.state(i);const int k=e.visits+e.pending;visits+=k;if(k && e.eligible)seen+=n.prior(i);}
+    auto worth=[&](int i){const auto& e=n.state(i);if(!e.eligible || (e.child && e.child->pending))return -std::numeric_limits<double>::infinity();
+     return (t.known(e)?t.value(n,e):n.evaluation()-urgency*std::sqrt(seen))+1.5*n.prior(i)*std::sqrt(double(visits))/(1+e.visits+e.pending);};
+    for(int i=0;i<int(full.size());++i)best=std::max(best,worth(i));
+    chosen=t.select_interior(n);assert(chosen>=0 && std::abs(best-worth(chosen))<=1e-9);
+   }
+   t.puct=0;
    assert(n.cold_best>=0 && n.state(n.cold_best).cold() && n.cold_mass>=1 && std::isfinite(n.cold_mass));
    int cold=0;for(int i=0;i<97;++i)cold+=n.state(i).cold();assert(cold==n.cold_edges);
   }

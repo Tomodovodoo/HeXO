@@ -32,6 +32,12 @@ With tactics on, the network is asked only where the mover has a choice. A leaf 
 
 `NeuralSearch(..., root_temperature=T)` divides the logits the root's candidate sampling draws on by T before the noise is mixed in, and the shaped noise reads the same tempered prior, as KataGo's root policy temperature does. Halving, the final choice and the improved policy target keep the raw logits. KataGo tempers the prior because PUCT visit counts come out sharper than the prior when moves are equally good. The completed-Q target keeps the prior's ratios between equal moves, so tempering it would only flatten every generation's policy. On the sampling side the temperature still spreads the 16 samples over more moves. The actor settings `root_temperature_early` and `root_temperature`, both 1 by default, set the temperature at ply 0 and the value it decays toward with a half-life of `root_temperature_halflife` placements (38: KataGo's 19 moves, counted as two-stone turns). Full searches use the schedule and cheap searches keep T = 1, as KataGo's fast searches do.
 
+`NeuralSearch(..., gumbel_scale=g)` (evaluation setting `gumbel_scale`, 1 by default) multiplies the root's Gumbel draws. At 0 nothing is drawn: the root compares the moves with the highest logits and plays the improved policy's best. That is for playing. Training needs the draws, since its targets should cover moves the prior ranks lower. Checkpoint 565000 gained 65 ± 19 Elo without them at 64 simulations (95 percent, 619 pairs of games).
+
+`NeuralSearch(..., puct=c, urgency=u)` (actor and evaluation settings `puct` and `urgency`, 0 by default) selects below the root by PUCT instead of the improved policy: the move with the largest Q + c * P * sqrt(1 + N) / (1 + n), for prior P, n visits of the move and N of its node. A move without a value counts as its node's value less u * sqrt(the prior mass of the visited moves), so a visit goes to a new move only when the visited ones disappoint or its prior is large. The root's halving, the final choice and the policy target stay as they are. With `puct` 1.8 and `urgency` 0.7 checkpoint 565000 played as well as with the improved policy at 256 simulations (+11 ± 25 Elo, 332 pairs) and asked for 14 percent fewer evaluations.
+
+`configure(...)` changes these settings between searches.
+
 `milliseconds` is a cooperative cap checked between batches. `action` is `None` only when no simulation started.
 
 ## Game graphs

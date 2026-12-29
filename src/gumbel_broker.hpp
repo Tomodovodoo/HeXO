@@ -80,7 +80,7 @@ struct RootEvent {
   void timing(const char* name,double ms){text.pop_back();text+=",\""+std::string(name)+"\":"+std::to_string(ms)+'}';}
 };
 struct Command {int game,samples,views;uint64_t token,work;double ms,noise,concentration,temperature;std::vector<int64_t> cells;
- int kind=0;std::shared_ptr<gumbel::GameStore> replacement;bool tactics=false,proof_enabled=true;double range=0;uint64_t seed=0;Clock::time_point queued{};};
+ int kind=0;std::shared_ptr<gumbel::GameStore> replacement;gumbel::Settings settings;bool proof_enabled=true;uint64_t seed=0;Clock::time_point queued{};};
 struct Producer:std::enable_shared_from_this<Producer> {
  Broker& broker;owner::Pool& pool;int model,index,worker_request=0;
  std::atomic<bool> retiring=false;
@@ -363,7 +363,7 @@ struct Broker {
       std::any_of(source->state->pins.begin(),source->state->pins.end(),[&](const auto& pin){return pin.first!=source;}))
     throw std::runtime_error("Replacement requires a fresh graph of the slot's frozen model");
    for(int i=0;i<count;++i)if(source->board.history[i].c!=Cell{cells[2*i],cells[2*i+1]})throw std::runtime_error("Replacement history mismatch");
-   command.kind=2;command.replacement=source->state;command.tactics=source->tactics;command.range=source->range_floor;command.seed=seed;command.proof_enabled=proof_enabled;
+   command.kind=2;command.replacement=source->state;command.settings=*source;command.seed=seed;command.proof_enabled=proof_enabled;
   }
   p.commands.push_back(std::move(command));p.requested[game]=true;p.progress[game]={};
   // A successful replacement transfers the source Tree. Destroy its caller
@@ -633,8 +633,7 @@ inline void Producer::run()noexcept{
      retiring[command.game]=command.token;continue;
     }
     if(command.kind==2){
-     gumbel::Tree source(command.seed,command.replacement);source.shared=source.graph=true;
-     source.tactics=command.tactics;source.range_floor=command.range;
+     gumbel::Tree source(command.seed,command.replacement);source.shared=source.graph=true;source.configure(command.settings);
      std::vector<Cell> history;for(size_t i=0;i<command.cells.size();i+=2)history.push_back({command.cells[i],command.cells[i+1]});source.root_at(history);
      auto retired=pool.replace(command.game,source,command.samples,command.views,command.work,command.ms,command.noise,command.concentration,command.temperature,command.seed,command.proof_enabled);
      broker.reclaim_owner(*this,std::move(retired));

@@ -34,6 +34,23 @@ class ModelSettings:
 HYBRID_GAME_GRAPH = 1024
 
 
+# Settings of actors and evaluation that a search tree takes by name (neural_search.NeuralSearch).
+SEARCH = 'q_range_floor', 'gumbel_scale', 'puct', 'urgency'
+
+
+def search_options(settings):
+    """The SEARCH settings that differ from their defaults, as a tree's keywords."""
+    return {f.name: getattr(settings, f.name) for f in fields(settings)
+            if f.name in SEARCH and getattr(settings, f.name) != f.default}
+
+
+def check_search(settings):
+    if not 0 <= settings.q_range_floor <= 2:
+        raise ValueError('q_range_floor must lie in [0, 2]')
+    if any(not 0 <= value < float('inf') for value in search_options(settings).values()):
+        raise ValueError(f'{", ".join(SEARCH[1:])} must be finite and nonnegative')
+
+
 @dataclass(frozen=True)
 class ActorSettings:
     games_in_flight: int = 128
@@ -71,6 +88,8 @@ class ActorSettings:
     search_graph: bool = False   # share transposed turn contexts and proven positions (neural_search graph)
     search_choice: str = 'gumbel'  # final move: Gumbel score or highest improved search policy ('policy')
     q_range_floor: float = 0.    # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
+    puct: float = 0.             # > 0: PUCT with this constant selects below the root (neural_search)
+    urgency: float = 0.          # PUCT's first-play reduction (neural_search)
     root_noise: float = 0.       # full searches' noise share of root sampling, [0, 1) (neural_search); 0 = prior
     root_noise_concentration: float = 0.  # 0: uniform noise; > 0: shaped Dirichlet noise of this total concentration
     # Full searches' root sampling temperature (dense_selfplay.root_temperature): root_temperature_early at ply 0,
@@ -207,8 +226,7 @@ class ActorSettings:
             raise ValueError('search_budget_jitter must lie in [0, 1)')
         if not 0 <= self.solver_free_fraction <= 1 or self.solver_free_fraction and not self.hybrid_scheduler:
             raise ValueError('solver_free_fraction must lie in [0, 1] and requires hybrid_scheduler')
-        if not 0 <= self.q_range_floor <= 2:
-            raise ValueError('q_range_floor must lie in [0, 2]')
+        check_search(self)
         if not 0 <= self.root_noise < 1:
             raise ValueError('root_noise must lie in [0, 1)')
         if not 0 <= self.root_noise_concentration < float('inf'):
@@ -353,6 +371,9 @@ class EvaluationSettings:
     search_graph: bool = False    # share transposed turn contexts and proven positions (neural_search graph)
     search_choice: str = 'policy'  # final move: highest improved search policy or Gumbel score
     q_range_floor: float = 0.     # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
+    gumbel_scale: float = 1.      # the root's Gumbel draws: 1 samples its candidates, 0 takes the best (neural_search)
+    puct: float = 0.              # > 0: PUCT with this constant selects below the root (neural_search)
+    urgency: float = 0.           # PUCT's first-play reduction (neural_search)
     anchor_every: int = 5         # the champion owes anchor_games more vs Seal per N checkpoints rated during its reign
     anchor_games: int = 100       # champion vs Seal, played before optional work; 0 = never
     anchor_session_games: int = 20  # most Seal anchor games before a pending trial gets its turn
@@ -424,8 +445,7 @@ class EvaluationSettings:
     def __post_init__(self):
         if self.search_choice not in ('gumbel', 'policy'):
             raise ValueError('search_choice must be gumbel or policy')
-        if not 0 <= self.q_range_floor <= 2:
-            raise ValueError('q_range_floor must lie in [0, 2]')
+        check_search(self)
         name = self.external_name
         if self.external_engine and (not name or name == 'seal' or name.rpartition('-')[2].isdigit() or
                                      not name[0].isalpha() or

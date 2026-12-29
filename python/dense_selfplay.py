@@ -230,14 +230,12 @@ class Model:
         self.evaluator = Evaluator(net, device, sha, max_batch, cuda_graphs=cuda_graphs, flat=flat)
         self.cache = EvaluationCache(cache_positions)
 
-    def tree(self, history, seed, tactics, graph=False, q_range_floor=0., limit=0):
-        """A search tree from `history`: a GameGraph keeping at most `limit` expanded nodes when `limit` > 0, else a
-        NeuralSearch (a transposition graph with `graph`)."""
+    def tree(self, history, seed, tactics, graph=False, limit=0, **options):
+        """A search tree from `history` with NeuralSearch's `options`: a GameGraph keeping at most `limit` expanded
+        nodes when `limit` > 0, else a NeuralSearch (a transposition graph with `graph`)."""
         if limit:
-            return GameGraph(self.evaluator, self.sha, history, seed, self.cache, tactics, q_range_floor=q_range_floor,
-                             limit=limit)
-        return NeuralSearch(self.evaluator, self.sha, history, seed, self.cache, tactics, graph=graph,
-                            q_range_floor=q_range_floor)
+            return GameGraph(self.evaluator, self.sha, history, seed, self.cache, tactics, limit=limit, **options)
+        return NeuralSearch(self.evaluator, self.sha, history, seed, self.cache, tactics, graph=graph, **options)
 
 
 def load(run, config, initial=None, source=None):
@@ -752,7 +750,7 @@ class SelfPlayGame:
         if self.deep_side is not None:
             graph = int(graph*settings.deep_multiplier)  # the deep side's turns would evict mid-search at the usual cap
         self.trees = {model: model.tree([tuple(m) for m in forced], seed+k, settings.tactics, settings.search_graph,
-                                        settings.q_range_floor, graph)
+                                        graph, **dense_config.search_options(settings))
                       for k, model in enumerate(dict.fromkeys(sides))}
         if settings.hybrid_round_barrier:
             for tree in self.trees.values():

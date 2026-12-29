@@ -420,7 +420,19 @@ struct RootSession {
  int budget=0,started=0,completed=0,samples=0,last=0;uint64_t issued=0,cancelled=0;
  std::vector<int> sequence;std::vector<Cell> priority;std::map<Cell,double> defence;RootRound round;
 };
-struct Tree {
+// How a tree searches. Every view of a game takes its game's settings (Tree::configure).
+struct Settings {
+ bool tactics=false;
+ double range_floor=0;         // least Q range of the completed-Q rescale (transformed)
+ double gumbel_scale=1;        // of the root's Gumbel draws; at 0 the best candidates are taken instead of sampled
+ double puct=0,urgency=0;      // above 0: PUCT with these constants selects below the root, not the improved policy (select_puct)
+ double root_noise=0;          // noise share of the root's candidate sampling distribution (sampling)
+ double root_concentration=0;  // 0: uniform noise; > 0: shaped Dirichlet noise of this total concentration (draw_noise)
+ double root_temperature=1;    // divides the logits the root's candidate sampling draws on (sampling, draw_noise)
+ bool round_barrier=false;     // halving rounds with fixed members that may have several simulations in flight (select_round)
+ int round_overlap=0;          // a new halving round may start while at most this many root requests are pending (0: none)
+};
+struct Tree : Settings {
  Board board;std::shared_ptr<Node> root;std::map<int,Path> requests;
  // Graph search (opt-in): nodes shared by turn-context key, proven outcomes shared by
  // position key. Tree search gives every edge its own child and keeps both tables empty.
@@ -440,16 +452,12 @@ struct Tree {
  // Shared graph: the visits and value (for its mover) of evicted nodes, by context, for a node created again there;
  // evict keeps at most four times `limit` of them, those with the most visits.
  decltype(GameStore::evicted_stats)& evicted_stats;
- std::mt19937_64 rng;int budget=0,started=0,completed=0,next_id=1,samples=0,last=0;bool tactics=false,hold=false;std::vector<int> sequence;
+ std::mt19937_64 rng;int budget=0,started=0,completed=0,next_id=1,samples=0,last=0;bool hold=false;std::vector<int> sequence;
  // Root actions sampled first in the opening phase of the current search; ordering only (set_priority).
  std::vector<Cell> priority;
  std::map<Cell,double> defence;
- double range_floor=0;  // least Q range of the completed-Q rescale (transformed)
-  bool round_barrier=false;RootRound round;
-  int round_overlap=0;  // a new halving round may start while at most this many root requests are pending (0: none)
-  double root_noise=0;   // noise share of the root's candidate sampling distribution (sampling)
-  double root_concentration=0;  // 0: uniform noise; > 0: shaped Dirichlet noise of this total concentration (draw_noise)
-  double root_temperature=1;    // divides the logits the root's candidate sampling draws on (sampling, draw_noise)
+ RootRound round;
+ void configure(const Settings& settings){static_cast<Settings&>(*this)=settings;}
  double bonus(Cell action)const {if(defence.empty())return 0;auto i=defence.find(action);return i==defence.end()?0:i->second;}
  std::vector<double> work;
  std::vector<double> opening;uint64_t opening_changes=0;  // opening_logits, and the root's eligibility_changes they hold for
@@ -478,11 +486,14 @@ struct Tree {
   root_edges.assign(size_t(root->size()),{});opening.clear();
   // Reading a cold view's metrics must not consume its future sampling randomness, and noise follows the network's policy.
   if(!budget || (root->blind && root->exact_winner<0))return;
-  for(auto& e:root_edges){double u=std::generate_canonical<double,53>(rng);e.gumbel=-std::log(-std::log(std::clamp(u,1e-15,1-1e-15)));}
+  draw_gumbels();
   if(root_noise>0 && root_concentration>0)draw_noise();
   root_prepared=true;
   schedule(selectable());
   refresh_root();
+ }
+ void draw_gumbels(){
+  if(gumbel_scale>0)for(auto& e:root_edges){double u=std::generate_canonical<double,53>(rng);e.gumbel=-gumbel_scale*std::log(-std::log(std::clamp(u,1e-15,1-1e-15)));}
  }
  // The root's actions that search may select, or its legal moves before it is expanded.
  int selectable()const {
@@ -951,7 +962,24 @@ struct Tree {
   if(lo>hi)lo=hi=0;
   return {this,&node,mixed,lo,std::max(std::max(1e-8,range_floor),hi-lo),(50+maximum)*.1};
  }
- int select_interior(Node& node,const SelectionQ& q){
+ // The action a visit takes below the root: that of the improved policy whose share of the visits lags most behind its
+ // probability, or PUCT's. An action whose child awaits its evaluation is passed over.
+ int select_interior(Node& node){return puct>0?select_puct(node):select_improved(node,selection_q(node));}
+ // PUCT: the largest value + puct * prior * sqrt(1 + visits of the node) / (1 + visits of the action). An action without
+ // a value counts as the node's less urgency * sqrt(prior mass of the visited actions), so a visit goes to a new action
+ // only when the visited ones disappoint or its prior is large.
+ int select_puct(Node& node){
+  node.cold_summary();int visits=1;double seen=0;
+  node.each_listed([&](int i,const EdgeState& e){const int n=e.visits+e.pending;visits+=n;if(n && e.eligible)seen+=node.prior(i);});
+  const double weight=puct*std::sqrt(double(visits)),fresh=node.evaluation()-urgency*std::sqrt(seen);
+  int chosen=node.cold_best;double best=chosen>=0?fresh+weight*node.prior(chosen):-std::numeric_limits<double>::infinity();
+  node.each_listed([&](int i,const EdgeState& e){if(!e.eligible || (e.child && e.child->pending))return;
+   const double score=(known(e)?value(node,e):fresh)+weight*node.prior(i)/(1+e.visits+e.pending);
+   if(score>best || (score==best && (chosen<0 || i<chosen))){best=score;chosen=i;}
+  });
+  return chosen;
+ }
+ int select_improved(Node& node,const SelectionQ& q){
   node.cold_summary();int visits=0;double maxlog=node.cold_best>=0?q.unknown()+node.logit(node.cold_best):-std::numeric_limits<double>::infinity();
   node.each_listed([&](int i,const EdgeState& e){visits+=e.visits+e.pending;if(e.eligible)maxlog=std::max(maxlog,q(e)+node.logit(i));});
   if(!std::isfinite(maxlog))return -1;
@@ -1231,8 +1259,9 @@ struct Tree {
   while(node->expanded && !(node==root.get() && node->blind)){
    if(graph && !shared)inherit_half_losses(*node);
    if(shared){current(*node);node->used=clock;}
-   auto q=selection_q(*node);int chosen=-1;double best=-1e300;
+   int chosen=-1;
    if(node==root.get()){
+    const auto q=selection_q(*node);double best=-1e300;
     if(round_barrier)chosen=select_round(*node,q,blocked);
     else {
     int considered=sequence[started];
@@ -1255,7 +1284,7 @@ struct Tree {
     if(chosen<0)for(int i=0;i<size;++i){const int epoch=root_edges[i].epoch;if(!node->state(i).eligible)continue;
      const double x=score(i);if(epoch<least || (epoch==least && x>best)){least=epoch;best=x;chosen=i;}}
     }
-   } else chosen=select_interior(*node,q);
+   } else chosen=select_interior(*node);
    if(chosen<0){
     if(!round_barrier || path.edges.empty())return 0;
     blocked.push_back(path.edges.front().second);for(size_t i=0;i<path.edges.size();++i)board.undo();
@@ -1323,8 +1352,7 @@ struct Tree {
   auto& node=*path.leaf;const bool at_root=&node==root.get();
   node.expand(path.legal,prediction);node.remaining=path.remaining;
   if(at_root){
-   root_edges.assign(path.legal->size(),{});opening.clear();root_prepared=true;
-   for(auto& e:root_edges){double u=std::generate_canonical<double,53>(rng);e.gumbel=-std::log(-std::log(std::clamp(u,1e-15,1-1e-15)));}
+   root_edges.assign(path.legal->size(),{});opening.clear();root_prepared=true;draw_gumbels();
   }
   if(graph && path.remaining==1 && !path.history.empty())node.first=path.history.back();
   // A retained proven loss covers every legal continuation even if this node had not needed expansion yet.
@@ -1573,6 +1601,12 @@ HX_API int hxg_q(void* p,double* out){auto& t=*static_cast<gumbel::Tree*>(p);aut
 // Sets the least Q range of the completed-Q rescale (0, the default, keeps 1e-8) for every later search and target;
 // 0 with no change when `floor` is negative or not finite.
 HX_API int hxg_q_range_floor(void* p,double floor){if(!std::isfinite(floor) || floor<0){gumbel::error="Invalid Q range floor";return 0;}static_cast<gumbel::Tree*>(p)->range_floor=floor;return 1;}
+// Multiplies the root's Gumbel draws of every later search; 1 is the default, at 0 the best candidates are taken.
+HX_API int hxg_gumbel_scale(void* p,double scale){if(!(scale>=0 && std::isfinite(scale))){gumbel::error="Invalid Gumbel scale";return 0;}static_cast<gumbel::Tree*>(p)->gumbel_scale=scale;return 1;}
+// Selects below the root by PUCT with this constant (Tree::select_puct) from the next selection on; at 0, the default,
+// by the improved policy. `urgency` is PUCT's reduction for an action without a value.
+HX_API int hxg_puct(void* p,double constant){if(!(constant>=0 && std::isfinite(constant))){gumbel::error="Invalid PUCT constant";return 0;}static_cast<gumbel::Tree*>(p)->puct=constant;return 1;}
+HX_API int hxg_urgency(void* p,double reduction){if(!(reduction>=0 && std::isfinite(reduction))){gumbel::error="Invalid urgency";return 0;}static_cast<gumbel::Tree*>(p)->urgency=reduction;return 1;}
 // Sets the uniform share of the root's candidate sampling (Tree::sampling; 0, the default, samples by the prior)
 // for every later search; 0 with no change unless 0 <= `noise` < 1.
 HX_API int hxg_round_overlap(void* p,int requests){if(requests<0){gumbel::error="Invalid round overlap";return 0;}static_cast<gumbel::Tree*>(p)->round_overlap=requests;return 1;}
@@ -1707,8 +1741,7 @@ extern "C" HX_API void* hxg_view(void* source,const int64_t* history,int count,u
  try{
   auto& original=*static_cast<gumbel::Tree*>(source);
   if(!original.shared || count<0)throw std::runtime_error("View needs a shared graph and valid history");
-  auto view=std::make_unique<gumbel::Tree>(seed,original.state);view->shared=view->graph=true;
-  view->tactics=original.tactics;view->range_floor=original.range_floor;view->root_noise=original.root_noise;view->root_concentration=original.root_concentration;view->root_temperature=original.root_temperature;view->round_barrier=original.round_barrier;view->round_overlap=original.round_overlap;
+  auto view=std::make_unique<gumbel::Tree>(seed,original.state);view->shared=view->graph=true;view->configure(original);
   std::vector<Cell> h;for(int i=0;i<count;++i)h.push_back({history[2*i],history[2*i+1]});view->root_at(h);
   return view.release();
  }catch(const std::exception& e){gumbel::error=e.what();return nullptr;}
