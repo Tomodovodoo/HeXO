@@ -385,7 +385,7 @@ int main(){
  // Graph search: both orders of each turn meet in one node; another turn partition of the same stones is another
  // context but inherits the proven outcome of the position.
  {gumbel::Tree t(0);t.graph=true;
-  auto play=[&](std::vector<Cell> moves){t.board=gumbel::TreeBoard{};for(auto c:moves)t.board.make(c);return t.child_here();};
+  auto play=[&](std::vector<Cell> moves){t.board=gumbel::TreeBoard{};for(auto c:moves)t.board.make(c);return t.child_here(gumbel::keys(t.board));};
   auto first=play({{0,0},{1,0},{2,0},{0,1},{0,2},{3,0},{4,0}});
   auto live=play({{0,0},{1,0},{3,0},{0,1},{0,2},{2,0},{4,0}});
   first->exact_winner=1;first->distance=3;t.learn(*first);
@@ -412,14 +412,14 @@ int main(){
   for(int i=0;i<u.root->size();++i)assert(u.root->state(i).eligible==(u.root->action(i)==Cell{5,0}));}
  // A second equally short win proven in one expanded context reaches an expanded peer, though the outcome is unchanged.
  {gumbel::Tree t(0);t.graph=true;
-  auto make=[&](std::vector<Cell> moves){t.board=gumbel::TreeBoard{};for(auto c:moves)t.board.make(c);auto n=t.child_here();expand(*n,{{9,0},{9,1},{9,2}});return n;};
+  auto make=[&](std::vector<Cell> moves){t.board=gumbel::TreeBoard{};for(auto c:moves)t.board.make(c);auto n=t.child_here(gumbel::keys(t.board));expand(*n,{{9,0},{9,1},{9,2}});return n;};
   auto one=make({{0,0},{1,0},{2,0},{0,1},{0,2},{3,0},{4,0}}),two=make({{0,0},{1,0},{3,0},{0,1},{0,2},{2,0},{4,0}});
   for(int i:{0,1}){one->verdict(i,{0,2});t.settle(*one);t.learn(*one);}
   assert(two->exact_winner==0 && two->state(0).eligible && two->state(1).eligible && !two->state(2).eligible);}
  // A two-stone certificate whose witness context already has a node gives that node the second stone.
  {gumbel::Tree t(0);t.graph=true;t.root->position=gumbel::keys(t.board).first;
   for(auto c:std::vector<Cell>{{0,0},{1,0},{2,0}})t.advance(c);
-  t.board.make({3,3});auto existing=t.child_here();t.board.undo();
+  t.board.make({3,3});auto existing=t.child_here(gumbel::keys(t.board));t.board.undo();
   t.begin(4,2);int id=t.request();auto h=t.requests.at(id).history;std::vector<int64_t> hist;for(auto c:h){hist.push_back(c.q);hist.push_back(c.r);}
   int64_t moves[]={3,3,3,4};t.prove(id,hist.data(),int(h.size()),0,2,moves,2,2);
   assert(t.root->state(t.root->find({3,3})).child==existing && existing->exact_winner==0 && existing->distance==5 && existing->bound);
@@ -430,7 +430,7 @@ int main(){
  // Expanding another context of a proven loss takes a live peer's exact resistances, not only the shared bound.
  {gumbel::Tree t(0);t.graph=true;
   for(auto c:std::vector<Cell>{{0,0},{1,0},{2,0},{0,1},{0,2},{3,0}})t.advance(c);
-  t.board.make({4,0});auto peer=t.child_here();auto legal=t.board.legal_moves();t.board.undo();
+  t.board.make({4,0});auto peer=t.child_here(gumbel::keys(t.board));auto legal=t.board.legal_moves();t.board.undo();
   expand(*peer,legal);peer->remaining=2;for(int i=0;i<peer->size();++i)peer->verdict(i,{1,i==0?9:3});
   t.settle(*peer);t.learn(*peer);assert(peer->exact_winner==1 && peer->distance==9 && !peer->bound);
   // With the peer alive, and after it is gone (the shared outcome keeps the per-move resistances).
