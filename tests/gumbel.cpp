@@ -4,13 +4,15 @@
 #include <cassert>
 #include <iostream>
 #include <functional>
+#include <set>
 #include <thread>
-static feeding::PredictionPtr evaluation(std::vector<float> logits){
+static std::shared_ptr<feeding::Prediction> evaluation(std::vector<float> logits){
  auto p=std::make_shared<feeding::Prediction>();p->logits=std::move(logits);p->complete();return p;
 }
-// Expands a node with these legal moves, given in order; without logits they are equally likely.
+// Expands a node with these legal moves, given in order, and an evaluation that is its value so far; without logits the
+// moves are equally likely.
 static void expand(gumbel::Node& n,const std::vector<Cell>& moves,std::vector<float> logits={}){
- n.expand(gumbel::shared_moves(moves),logits.empty()?nullptr:evaluation(std::move(logits)));
+ logits.resize(moves.size());auto p=evaluation(std::move(logits));p->mean=n.value;n.expand(gumbel::shared_moves(moves),p);
 }
 static std::vector<Cell> row(int count){std::vector<Cell> out;for(int i=0;i<count;++i)out.push_back({i,0});return out;}
 // Completes a request with a logit and a value for every legal move, 0 unless given.
@@ -433,7 +435,7 @@ int main(){
   edge.child.reset();t.refresh(*p);assert(std::abs(p->q-1.25/3)<1e-12);
   child=std::make_shared<gumbel::Node>(p->memory);child->player=p->player;t.attach(*p,last,child);t.refresh(*p);
   assert(edge.visits==0 && edge.sum==0 && p->q==.25);
-  gumbel::Path path;path.leaf=child.get();path.edges={{p.get(),last}};edge.pending=1;t.backup(path,.8);
+  gumbel::Path path;path.leaf=child.get();path.edges={{p.get(),last}};edge.pending=1;child->value=.8;t.backup(path,child->value);
   assert(edge.visits==1 && edge.pending==0 && std::abs(p->q-.525)<1e-12);
   child->exact_winner=1-p->player;child->distance=3;t.propagate(*child,nullptr);
   assert(edge.exact_winner==child->exact_winner && edge.distance==4 && !edge.eligible && p->exact_winner==-1);
@@ -442,6 +444,47 @@ int main(){
   for(int i=0;i<last;++i)p->verdict(i,{child->exact_winner,2});
   t.settle(*p);assert(p->exact_winner==child->exact_winner && p->distance==4);
  }
+ // The search asks for no evaluation where the mover has one reply or none to the opponent's threats: it plays the reply
+ // and judges what follows, so the position passed through counts for nothing itself. A root is always evaluated, also
+ // one that an earlier search passed through.
+ for(int mode:{0,1,2}){   // a tree, a graph, a shared graph that evicts
+  gumbel::Tree t(5);t.tactics=true;if(mode==1)assert(hxg_graph(&t,1));if(mode==2)assert(hxg_share(&t,24));
+  for(auto c:std::vector<Cell>{{0,0},{0,5},{5,-5},{1,0},{2,0},{-5,5},{0,-5}})t.advance(c);
+  auto cornered=[](Board board){   // fewer than two of the mover's replies leave the opponent no win next turn
+   const int opponent=1-board.player;const auto threats=board.completions(opponent);if(threats.empty())return false;
+   std::set<std::pair<Cell,Cell>> replies;const bool pair=board.remaining==2;
+   for(Cell a:threats[0]){board.make(a);
+    if(!pair){if(board.completions(opponent).empty())replies.insert({a,a});}
+    else for(Cell b:board.legal_moves()){board.make(b);if(board.completions(opponent).empty())replies.insert(std::minmax(a,b));board.undo();}
+    board.undo();}
+   return replies.size()<2;
+  };
+  auto play=[&]{
+   while(!t.done()){
+    const int id=t.request();if(id<=0)continue;
+    const auto& path=t.requests.at(id);Board board;for(auto c:path.history)board.make(c);
+    if(!path.edges.empty())assert(board.completions(board.player,board.remaining).empty() && !cornered(board));
+    const double value=board.player==0?.5:-.5;
+    fulfill(t,id,[](int,Cell c){return c.r==0 && std::abs(c.q)<8?4.:0.;},[&](int){return value;});
+   }};
+  t.begin(200,8);play();
+  std::vector<Cell> passed,line;std::set<const gumbel::Node*> seen;
+  std::function<void(const gumbel::Node&)> walk=[&](const gumbel::Node& node){
+   if(!node.expanded || node.exact_winner>=0 || !seen.insert(&node).second)return;
+   if(mode && !node.dirty)assert(std::abs(std::abs(node.q)-.5)<1e-9);
+   if(node.blind){assert(&node!=t.root.get() && !node.prediction);passed=line;}
+   for(const auto* e:node.worked)if(e->child){line.push_back(node.action(e->action));walk(*e->child);line.pop_back();}
+  };
+  walk(*t.root);assert(!passed.empty());
+  for(auto c:passed)t.advance(c);
+  assert(t.root->blind);t.begin(16,2);const int id=t.request();
+  assert(id>0 && t.requests.at(id).edges.empty() && t.request()==0);
+  fulfill(t,id);assert(!t.root->blind && t.root->prediction);play();assert(t.completed==16 || t.root->exact_winner>=0);
+ }
+ {gumbel::Tree t(5);t.tactics=true;   // two open fours leave no reply
+  for(auto c:std::vector<Cell>{{0,0},{3,4},{5,-3},{1,0},{2,0},{-4,6},{-5,3},{0,1},{0,2},{4,-6},{-3,-4},{3,0}})t.advance(c);
+  t.begin(4,1);fulfill(t,t.request(),[](int,Cell c){return c==Cell{0,3}?9.:0.;});
+  assert(t.request()==-1 && t.requests.empty() && t.root->exact_winner==0 && t.root->distance==5);}
  gumbel::Tree tree(1);tree.advance({0,0});tree.begin(16,4);
  assert(tree.sequence==std::vector<int>({0,0,0,0,1,1,1,1,2,2,3,3,4,4,5,5}));
  gumbel::Node n;n.value=.2;expand(n,row(3));n.work(0).visits=2;n.work(0).sum=1;

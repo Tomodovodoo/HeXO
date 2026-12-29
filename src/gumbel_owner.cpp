@@ -125,7 +125,7 @@ struct Owner {
  }
  void discover(View& v){
   auto begin=std::chrono::steady_clock::now();auto& t=*v.tree;auto& node=*t.root;
-  if(!node.expanded || node.exact_winner>=0 || v.depth>=max_depth)return;
+  if(!node.expanded || node.blind || node.exact_winner>=0 || v.depth>=max_depth)return;
   if(candidates.size()>=14336)reclaimed+=candidates.drop(2048);
   t.current(node);auto& share=t.transformed(node);double maximum=-1e300,total=0;int legal=0;
   for(int i=0;i<node.size();++i){if(!node.state(i).eligible){share[i]=-std::numeric_limits<double>::infinity();continue;}share[i]+=node.logit(i);maximum=std::max(maximum,share[i]);++legal;}
