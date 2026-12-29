@@ -142,6 +142,7 @@ class Network(unittest.TestCase):
             net = hexnet2.grow(hexnet2.convert(random_hexnet()), full_strip(self.planes), channels, 5, pools=(3,), **heads)
             for name, value in net.named_parameters():    # what growth leaves at zero
                 value.data += torch.randn_like(value)*.01
+            net.value.weight.data[4] *= 30    # doubts far enough apart to tell the rows by them
             return net
         small = grow(64, policy_hidden=16, value_hidden=32)
         for net, device, tolerance in ((small, 'cpu', 1e-4), (small, 'cuda', .03), (grow(96, policy_hidden=32, value_hidden=128), 'cuda', .03),
@@ -162,8 +163,8 @@ class Network(unittest.TestCase):
                 np.testing.assert_allclose(values[a:b], w['q'], rtol=0, atol=tolerance)
                 with torch.no_grad():
                     strip, _, _ = net.strip(torch.from_numpy(hexcrop.encode(h, rectangular=True).planes)[None])
-                    self.assertAlmostEqual(doubt, float(F.softplus(net.heads(strip)['value'][0, 4])), delta=tolerance/10)
-            self.assertGreater(np.ptp(doubts), tolerance/2)
+                    self.assertAlmostEqual(doubt, float(F.softplus(net.heads(strip)['value'][0, 4])), delta=tolerance/3)
+            self.assertGreater(np.ptp(doubts), tolerance)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
     def test_kernels_match_the_reference(self):
