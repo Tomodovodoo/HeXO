@@ -392,8 +392,8 @@ struct GameStore {
  // looks up only the moves that may lead to one.
  uint64_t half_losses=0;std::bitset<1<<16> half_lost;
  std::unordered_map<const void*,std::vector<Node*>> pins;
- // A native owner may observe installed evidence. Workers never call this.
- void* evidence_owner=nullptr;void (*evidence)(void*,Tree&,const Path&)=nullptr;
+ // A native owner may observe installed evidence, `evidence_game` being its number for this game. Workers never call this.
+ void* evidence_owner=nullptr;void (*evidence)(void*,Tree&,const Path&)=nullptr;size_t evidence_game=0;
 #ifdef HEXO_RECLAIM_PROFILE
  ~GameStore(){
   using Clock=std::chrono::steady_clock;

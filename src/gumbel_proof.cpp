@@ -46,7 +46,7 @@ struct Frontier {
  }
  void remember(const std::vector<Cell>& history,const Node& node){
   if(node.exact_winner<0 || node.distance<1 || node.distance>10000)return;
-  auto key=gumbel::keys(history).first;auto old=facts.find(key);
+  const auto key=node.position;auto old=facts.find(key);
   if(old!=facts.end()){
    if(old->second.winner!=node.exact_winner)throw std::runtime_error("Conflicting exact frontier facts");
    if(old->second.distance<=node.distance)return;old->second.distance=node.distance;
@@ -76,29 +76,48 @@ struct Frontier {
   task.scope=std::move(selected);task.facts=revision;task.scoped=true;
   scope_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-began).count();
  }
+ // The weakest tasks when all were last ranked, the weakest last. Offers replace them one by one, so few offers look at
+ // every task.
+ std::vector<std::pair<double,Key>> weak;
+ // Exact entries and entries closed under the current facts give way first:
+ // they cannot be queried until their scope changes, while a new position can.
+ double standing(const Task& task)const {
+  auto n=task.node.lock();return n && n->exact_winner<0 && (task.closed!=3 || task.facts!=revision)?task.impact/std::max(.05,task.cost):-1;
+ }
+ // The task to give way to a new one: the last of `weak` that may go and has not gained since, or none.
+ auto weakest(){
+  for(bool ranked=false;;ranked=true){
+   for(;!weak.empty();weak.pop_back())
+    if(auto i=tasks.find(weak.back().second);i!=tasks.end() && !i->second->flight && standing(*i->second)<=weak.back().first)return i;
+   if(ranked)return tasks.end();
+   for(auto& [key,task]:tasks)if(!task->flight)weak.emplace_back(standing(*task),key);
+   const auto kept=weak.begin()+std::ptrdiff_t(std::min(weak.size(),capacity/8));
+   std::partial_sort(weak.begin(),kept,weak.end(),[](const auto& a,const auto& b){return a.first<b.first;});
+   weak.erase(kept,weak.end());std::reverse(weak.begin(),weak.end());
+  }
+ }
  // quiet: the leaf's own defender query cannot start (1), can (0), or is unknown
- // without the selection path's completions (-1), which a board replay settles.
- void offer(const std::shared_ptr<Node>& node,const std::vector<Cell>& history,double impact,double change,int quiet=-1){
+ // without the selection path's completions (-1), which `board`, when it stands there, or a replay settles.
+ void offer(const std::shared_ptr<Node>& node,const std::vector<Cell>& history,double impact,double change,int quiet=-1,const Board* board=nullptr){
   ++offers;remember(history,*node);if(node->exact_winner>=0)return;
-  auto key=gumbel::keys(history).first;auto found=tasks.find(key);
+  const auto key=node->position;auto found=tasks.find(key);
   if(found!=tasks.end()){
     auto& t=*found->second;t.impact=std::max(t.impact,impact);t.observed_change=change;
     const double moved=std::abs(change-t.attempted_change);t.change=std::max(t.change,moved);
     if(!t.flight){t.node=node;t.history=history;if(moved>.1)t.ready=Clock::time_point{};}return;
   }
   if(tasks.size()>=capacity){
-   // Exact entries and entries closed under the current facts give way first:
-   // they cannot be queried until their scope changes, while a new position can.
-   auto victim=tasks.end();double weakest=std::numeric_limits<double>::infinity();
-   for(auto i=tasks.begin();i!=tasks.end();++i)if(!i->second->flight){auto n=i->second->node.lock();
-    double score=n && n->exact_winner<0 && (i->second->closed!=3 || i->second->facts!=revision)?i->second->impact/std::max(.05,i->second->cost):-1;
-    if(score<weakest){weakest=score;victim=i;}}
-   if(victim==tasks.end() || (weakest>=impact/.2 && offers%5!=0))return;tasks.erase(victim);
+   const auto victim=weakest();
+   if(victim==tasks.end() || (weak.back().first>=impact/.2 && offers%5!=0))return;
+   tasks.erase(victim);weak.pop_back();
   }
   auto task=std::make_shared<Task>();task->key=key;task->node=node;task->history=history;task->generation=generation;
    task->impact=impact;task->change=task->observed_change=change;task->born=++next;task->facts=revision;
    // Stamped solvers search quiet defender zones, so only unstamped loops close them.
-   if(!stamps && quiet<0){gumbel::RulesBoard board;for(Cell c:history)board.make(c);quiet=!board.completions(board.player,board.remaining).empty() || board.completions(1-board.player).empty();}
+   if(!stamps && quiet<0){
+    gumbel::RulesBoard replay;if(!board){for(Cell c:history)replay.make(c);board=&replay;}
+    quiet=!board->completions(board->player,board->remaining).empty() || board->completions(1-board->player).empty();
+   }
    if(!stamps && quiet)task->closed=task->fixed=2;
    tasks.emplace(key,std::move(task));
  }
@@ -213,7 +232,7 @@ struct Loop {
   pool.proof_listen=[](void* p,std::shared_ptr<owner::Signal> signal){auto& loop=*static_cast<Loop*>(p);std::lock_guard lock(loop.mutex);loop.listener=std::move(signal);};
  }
  ~Loop(){shutdown();for(auto& game:pool.games){game->game->evidence=nullptr;game->game->evidence_owner=nullptr;}pool.proof_owner=nullptr;pool.proof_step=nullptr;pool.proof_collect=nullptr;pool.proof_retarget=nullptr;pool.proof_bind=nullptr;pool.proof_ready=nullptr;pool.proof_listen=nullptr;}
- void bind(int game){auto& store=*pool.games[game]->game;if(!pool.games[game]->proof_enabled){store.evidence=nullptr;store.evidence_owner=nullptr;return;}store.evidence_owner=this;store.evidence=[](void* p,Tree& t,const gumbel::Path& path){static_cast<Loop*>(p)->observe(t,path);};}
+ void bind(int game){auto& store=*pool.games[game]->game;if(!pool.games[game]->proof_enabled){store.evidence=nullptr;store.evidence_owner=nullptr;return;}store.evidence_owner=this;store.evidence_game=size_t(game);store.evidence=[](void* p,Tree& t,const gumbel::Path& path){static_cast<Loop*>(p)->observe(t,path);};}
  void completed(const std::shared_ptr<Job>& job){
   // Quiet UNKNOWN results still drain on the bounded owner tick. Waking for
   // every tiny query interrupts neural feeding without adding graph evidence.
@@ -237,9 +256,9 @@ struct Loop {
   service.account(Clock::now());service.loops.erase(std::find(service.loops.begin(),service.loops.end(),this));attached=false;
  }
  void observe(Tree& t,const gumbel::Path& path){
-  size_t i=0;while(i<pool.games.size() && pool.games[i]->game.get()!=t.state.get())++i;if(i==pool.games.size() || pool.games[i]->stopped || !pool.games[i]->proof_enabled)return;
+  const size_t i=t.state->evidence_game;if(pool.games[i]->game!=t.state || pool.games[i]->stopped || !pool.games[i]->proof_enabled)return;
   auto& f=frontiers[i];double relevance=1;for(auto& v:pool.games[i]->views)if(v.tree.get()==&t){relevance=v.relevance;break;}
-  double share=1;for(auto [parent,index]:path.edges)if(!parent->blind)share*=std::max(.001,parent->prior(index));   // a single reply is certain
+  double share=1;for(auto [parent,index]:path.edges)if(!parent->blind)share*=std::max(.001,parent->state(index).prior);   // a single reply is certain
   double forcing=1+std::min(size_t(8),path.own.size()+path.threats.size());
   f.offer(path.leaf->shared_from_this(),path.history,std::max(.0001,relevance*share)*forcing,std::abs(path.leaf->q-path.leaf->value),
    t.tactics?int(!path.own.empty() || path.threats.empty()):-1);
@@ -278,26 +297,35 @@ struct Loop {
  // worker idle at this refill continues it with the larger slice, so retries
  // never queue ahead of fresh positions the owner offers next.
  static double later(double x){return -1/(1+x);}
- std::vector<Ready> prepare(size_t available,Census& c){
-  ++c[Scans];
+ // Looks at whole games from the cursor on, until `look` tasks were seen and there are candidates for every available
+ // slot; `rest` tells whether games were left out. The cursor moves past each game that gets a slot, so all games come
+ // to the front in turn.
+ static constexpr size_t look=256;
+ std::vector<Ready> prepare(size_t available,Census& c,bool& rest){
+  ++c[Scans];size_t n=0,seen=0,found=0;
   std::vector<Ready> ready(frontiers.size());auto now=Clock::now();bool explore=submitted%5==4;
-  for(size_t n=0;n<frontiers.size();++n){size_t i=(cursor+n)%frontiers.size();auto& o=*pool.games[i];auto& f=frontiers[i];if(o.stopped || !o.proof_enabled)continue;
-   auto& candidates=ready[i];candidates.single=available==1;if(!candidates.single)candidates.choices.reserve(f.tasks.size());
-   for(auto it=f.tasks.begin();it!=f.tasks.end();){auto task=it->second;auto node=task->node.lock();
+  for(;n<frontiers.size() && (seen<look || found<available);++n){size_t i=(cursor+n)%frontiers.size();auto& o=*pool.games[i];auto& f=frontiers[i];if(o.stopped || !o.proof_enabled)continue;
+   seen+=f.tasks.size();auto& candidates=ready[i];candidates.single=available==1;if(!candidates.single)candidates.choices.reserve(f.tasks.size());
+   for(auto it=f.tasks.begin();it!=f.tasks.end();){const auto& task=it->second;auto node=task->node.lock();
     if(!task->flight && (!node || node->exact_winner>=0)){it=f.tasks.erase(it);continue;}++it;
     if(task->flight || !node)continue;
     ++c[Seen];if(node->dormant){++c[Excluded+2];continue;}
     f.scope(*task,stamps);
     if(task->closed==3){++c[Excluded+1];continue;}
-    bool pending=node->pending;if(auto peers=o.game->positions.find(task->key);peers!=o.game->positions.end())for(auto& weak:peers->second)if(auto peer=weak.lock())pending|=peer->pending;
-    if(pending){++c[Excluded];continue;}++c[Eligible];double age=double(f.next-task->born+1);
-    double score=task->impact*(1+task->change)/std::max(.05,task->cost)+.0001*age;
-    if(task->ready>now){++c[Deferred];score=later(score);age=later(age);}
-    if(candidates.single){if(!candidates.only.task || (explore?age:score)>candidates.score(0,explore))candidates.only={task,score,age};}
-    else candidates.choices.push_back({task,score,age});
+    double age=double(f.next-task->born+1),score=task->impact*(1+task->change)/std::max(.05,task->cost)+.0001*age;
+    const bool deferred=task->ready>now;if(deferred){score=later(score);age=later(age);}
+    // For a single slot only a task ahead of the best so far needs the look at its position's nodes; the others
+    // count as eligible.
+    if(!candidates.single || !candidates.only.task || (explore?age:score)>candidates.score(0,explore)){
+     bool pending=node->pending;if(auto peers=o.game->positions.find(task->key);peers!=o.game->positions.end())for(auto& weak:peers->second)if(auto peer=weak.lock())pending|=peer->pending;
+     if(pending){++c[Excluded];continue;}
+     if(candidates.single)candidates.only={task,score,age};else candidates.choices.push_back({task,score,age});
+    }
+    ++c[Eligible];if(deferred)++c[Deferred];else ++found;
    }
    candidates.build();
-  }return ready;
+  }
+  rest=n<frontiers.size();return ready;
  }
  std::shared_ptr<Task> take(std::vector<Ready>& ready,size_t& game){
   double best=-std::numeric_limits<double>::infinity();size_t selected=SIZE_MAX;bool explore=submitted%5==4;
@@ -312,7 +340,7 @@ struct Loop {
   // The graph owner cannot change candidates while this refill is dispatching.
   // Rank eligibility once, then consume priority/age heaps instead of rescanning
   // every position for each job. Worker completions install on the next step.
-  std::vector<Ready> ready;Census refill{};
+  std::vector<Ready> ready;Census refill{};bool rest=true;
   for(;;){
    // Running queries can still return paths. Keep room for their answers, and
    // stop new CPU admission while retained continuation work catches up.
@@ -323,8 +351,8 @@ struct Loop {
    // One reserved slot covers this job while it is built outside the lock.
    {std::lock_guard lock(mutex);if(stopping || !enabled)return;
     available=service.room(*this);if(!available){publish(refill,Full,FullExits);return;}++reserved;spare=service.spare();}
-   if(ready.empty())ready=prepare(available,refill);
    size_t i=0;auto task=take(ready,i);
+   while(!task && rest){ready=prepare(available,refill,rest);task=take(ready,i);}
    if(!task){std::lock_guard lock(mutex);--reserved;publish(refill,Empty,EmptyExits);return;}
    bool cooling=task->ready>Clock::now();
    if(cooling && !spare){std::lock_guard lock(mutex);--reserved;publish(refill,Held,HeldExits);return;}
@@ -510,7 +538,7 @@ struct Loop {
    auto start=Clock::now();++ticks;settle();
   admit_endpoints();
   for(size_t i=0;i<pool.games.size();++i){auto& o=*pool.games[i];if(o.stopped || !o.proof_enabled)continue;
-   for(auto& v:o.views)if(v.active && v.tree->root->expanded)frontiers[i].offer(v.tree->root,v.history,v.relevance,std::abs(v.tree->root->q-v.tree->root->value));
+   for(auto& v:o.views)if(v.active && v.tree->root->expanded)frontiers[i].offer(v.tree->root,v.history,v.relevance,std::abs(v.tree->root->q-v.tree->root->value),-1,&v.tree->board);
   }
   if(load*std::exp(-std::chrono::duration<double>(start-marked).count()/.1)<=budget)admit();
   else{std::lock_guard lock(mutex);if(!stopping && enabled)publish({},Owner,OwnerExits);}
