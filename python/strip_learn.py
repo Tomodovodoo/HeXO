@@ -383,10 +383,11 @@ def objective(out, b, s):
 
     parts = dict(policy=(entropy[:, 0], own, s.policy), partner=(entropy[:, 1], b.weight[:, 1], s.partner),
                  reply=(entropy[:, 2], b.weight[:, 2], s.reply), soft=(soft, own, s.soft),
-                 optimistic=(optimistic, own*hope, s.optimistic), placed=(against_placement(0), b.placed, s.policy),
-                 placed_optimistic=(against_placement(POLICIES.index('optimistic')), b.placed*hope, s.optimistic), doubt=(error, value_weight[:, 1], s.doubt),
-                 value=(value[:, 0], value_weight[:, 0], s.value),
-                 averages=(value[:, 1:], value_weight[:, 1:], s.averages),
+                 optimistic=(optimistic, own*hope, s.optimistic),
+                 placed=(against_placement(0), b.placed, s.policy),
+                 placed_optimistic=(against_placement(POLICIES.index('optimistic')), b.placed*hope, s.optimistic),
+                 value=(value[:, 0], value_weight[:, 0], s.value), averages=(value[:, 1:], value_weight[:, 1:], s.averages),
+                 doubt=(error, value_weight[:, 1], s.doubt),
                  occupancy=(occupancy, horizon, s.occupancy), line=(lines, winner.abs()[:, None].expand(-1, 2), s.line))
     parts |= lessons
     loss, stats = 0., {}
