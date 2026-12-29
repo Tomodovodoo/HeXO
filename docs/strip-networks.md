@@ -1,0 +1,68 @@
+# Strip networks
+
+A strip network (`python/hexnet2.py`) is HexNet's line ResNet made cheap to evaluate. It draws 4 cells around the stones instead of all 8 that are legal, and has 6 blocks instead of 10. An evaluation takes RATIO of the time of checkpoint 565000 (10 blocks, 96 channels), so a search of the same length looks at MORE times as many positions.
+
+## Why small
+
+Between networks of nearly the same strength, the faster one wins at equal time. In our games a doubling of the simulations is worth 154 Elo at 64 simulations a stone, about 90 at 100 to 200, and less beyond. A larger network has to earn that much at equal simulations before it breaks even.
+
+- **The border.** Search policies have 0.4% of their weight more than 4 cells away from every stone. All legal cells outside the board share one logit, so none of them is lost.
+- **The blocks.** Leaving out any one of the last four blocks of 565000 changed its policy by about 0.02 nats; any one of the first six changed it by 0.7 or more.
+
+## Results
+
+RESULTS
+
+## The network
+
+`hexnet2.Config` holds the size. The defaults are the winning ones: 96 channels, 6 blocks of which 2 and 5 are pooled, a margin of 4.
+
+What differs from HexNet:
+
+- Batch norms are frozen into scales and biases, so training and play compute the same function.
+- The heads predict five move distributions, the result, three averages of later search values, the error to expect, where stones will stand and the winning line. A search reads the first move distribution and the result; the others only shape the training.
+- `convert` turns a HexNet into the strip network with a margin of 8 that computes the same function, `keep` takes blocks and cells away, `grow` adds blocks and channels.
+
+`hexnet.load_model` reads both kinds. Self-play, matches, timed play and the play page take a strip checkpoint wherever they take a HexNet, and run it on the [flat engine](gpu-kernels.md#flat-engine). `python/export_web.py` writes the same two graphs for the browser.
+
+## Training
+
+```sh
+python python/replay.py runs/store deep=runs/bubble
+python python/strip_learn.py init runs/small --source runs/bubble/checkpoints/main/565000/ema.pt --store runs/store
+python python/strip_lessons.py runs/small
+python python/strip_learn.py train runs/small
+```
+
+1. `replay.py` packs the games of a run, or of Six's self-play tool, into a store: a few flat files that hold every search policy as its likeliest moves. 512 positions with all their targets render in a few milliseconds, without worker processes.
+2. `init` cuts the source to the wanted size and keeps the source itself as the teacher.
+3. `strip_lessons.py` writes down what the teacher says of the store's positions, about 1,000 a second on an RTX 3070 Ti.
+4. `train` runs one cosine cycle and exports the averaged weights to `runs/small/checkpoints/<step>.pt`.
+
+`runs/small/config.json` holds every setting (`strip_learn.Settings`); edit it between cycles.
+
+What mattered, in the order of its effect:
+
+- **Average the teacher over its orientations.** Evaluators may draw a position in four orientations, and one of them differs from the network's own mean by 0.03 nats. As a target that is noise. With the mean of all four, a 6-block network came closer to its teacher in 2,500 steps than before in 6,500.
+- **Teach the value through the search.** The value of the position's own search is three quarters of its target. Trained on results and later averages alone, the value moved a third further from what searches find and the network lost 40 Elo.
+- **Keep the learning rate low once the targets are clean.** At 1.2e-3 a 6-block network got worse after step 2,500; at 6e-4 it kept improving.
+- **Judge positions beside the games too.** Searches ask about positions that nobody played. Parts of the store with a `teacher` weight and no result carry them.
+
+`replay.py` run again adds only the shards that the store does not have yet, and the next cycle reads them.
+
+## In a training run
+
+```sh
+python python/strip_live.py --run runs/bubble --source runs/small/checkpoints/14500.pt --cycles 0
+python python/bubble.py train --run runs/bubble
+```
+
+The first command, needed once, gives the run a strip network as its next checkpoint. From then on `bubble.py train` starts `strip_live.py` as the learner. It works in cycles: the actors play until their new searched positions, each used `samples_per_row` times, pay for the steps of a cycle; then they leave the GPU, the learner trains for some minutes, exports `checkpoints/<variant>/<step>` and hands the GPU back. The evaluator, the dashboard and the actors treat that checkpoint like any other.
+
+`runs/bubble/strip` holds the training state, the store and the settings; a cycle reads `config.json` there when it starts. Games from before the switch stay out of the store. To train on other games as well, pack them into `runs/bubble/strip/store` with `replay.py` before the first command.
+
+A run that starts from random weights still trains a HexNet: nobody has tried a strip network from nothing.
+
+## Kernels
+
+`python/hexstrip.py` defines the residual block of the network twice: a PyTorch reference and fused CUDA kernels for its forward and backward pass (`hexstrip.cu`, compiled when first used by the NVRTC library in PyTorch's own wheel, without a CUDA toolkit). A batch is a strip: boards of one width stacked on each other, so no board is padded to the size of another. A 10-block network trains at 4,700 positions a second on an RTX 3070 Ti, a 6-block one at 7,000.

@@ -107,6 +107,7 @@ A final turn may hold one stone, whether it won or the turn is still open, and t
 - [Outcomes on the search graph](docs/search-outcomes.md)
 - [Tactical solver and its scheduling](docs/tactical-solver.md)
 - [Six: Bubble as a Six engine, Six as an opponent](docs/six-engine.md)
+- [Strip networks: smaller boards, fewer blocks, their training](docs/strip-networks.md)
 - [GPU kernels](docs/gpu-kernels.md)
 - [Native engine and Drip, Seal adapter, tests](docs/native-engine.md)
 - [Browser engine: WebGPU, WebAssembly search and solver](docs/web-engine.md)

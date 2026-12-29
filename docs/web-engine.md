@@ -204,7 +204,7 @@ the choice on their script URL.
 
 | File | Role |
 |---|---|
-| `python/export_web.py` | HexNet to ONNX (opset 17, dynamic batch and crop size, fp32 and fp16) with a parity report |
+| `python/export_web.py` | HexNet or HexNet2 ([strip networks](strip-networks.md)) to ONNX (opset 17, dynamic batch and crop size, fp32 and fp16) with a parity report |
 | `web/engine/engine-worker.mjs` | `EngineWorker`: a browser engine's worker from the page, with loading, cancellable calls, the stage watchdogs and the fallback chain |
 | `web/engine/stages.mjs` | Loading stages: the worker's reports, the words the page shows, the limits and the `?stall=` test hook |
 | `web/engine/bubble.mjs` | Page API: `BubbleEngine.load/turn/evaluate/bench`, `PRESETS`, `PROOF_WORKERS`, `isolate()` |

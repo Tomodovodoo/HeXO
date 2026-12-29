@@ -69,6 +69,7 @@ py-modules = [
   "strip_engine",
   "strip_learn",
   "strip_lessons",
+  "strip_live",
 ]
 
 [tool.setuptools.package-data]

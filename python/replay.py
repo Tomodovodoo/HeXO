@@ -70,10 +70,11 @@ class Writer:
     def __init__(self, folder, threshold=1e-4, limit=128):
         self.folder, self.threshold, self.limit = Path(folder), threshold, limit
         self.count, self.sources, self.log = dict(game=0, ply=0, entry=0), [], dict(shards=0, rows=0, policies=0, mismatched=0)
+        self.shards = {}    # names of the shards of every source that import_run brought
         existing = (self.folder/'meta.json').exists()
         if existing:
             meta = json.loads((self.folder/'meta.json').read_text(encoding='utf-8'))
-            self.count, self.sources, self.log = meta['count'], meta['sources'], meta['built']
+            self.count, self.sources, self.log, self.shards = meta['count'], meta['sources'], meta['built'], meta.get('shards', {})
         self.folder.mkdir(parents=True, exist_ok=True)
         self.files = {k: open(self.folder/f'{k}.bin', 'r+b' if existing else 'wb') for k in ARRAYS}
         if existing:
@@ -110,7 +111,7 @@ class Writer:
         for file in self.files.values():
             file.close()
         meta = dict(schema=SCHEMA, count=self.count, sources=self.sources, threshold=self.threshold, limit=self.limit,
-                    built=self.log, created=time.time())
+                    built=self.log, created=time.time(), shards=self.shards)
         pending = self.folder/'meta.json.tmp'
         pending.write_text(json.dumps(meta, indent=1), encoding='utf-8')
         os.replace(pending, self.folder/'meta.json')
@@ -205,12 +206,13 @@ def load_index(path):
 
 
 def import_run(writer, source, run, names=None, policies=None, report=lambda text: None):
-    """Append shards of a dense run directory in name order: all of <run>/shards, or `names`. Shard files are read when
-    `policies` is None; otherwise only the index cache and the first policy file found under <run>/cache/policies/<v>,
-    v in `policies` (shards without one keep their games). <run>/quarantine names rows not to use."""
-    from dense_data import index_dir, load_policies, shard_index
-    run = Path(run)
-    for k, name in enumerate(sorted(names or (p.name for p in (run/'shards').iterdir() if p.name.isdigit()))):
+    """Append the shards of a dense run directory that the store does not have yet, in name order: all of <run>/shards, or
+    `names`. Shard files are read when `policies` is None; otherwise only the index cache and the first policy file found
+    under <run>/cache/policies/<v>, v in `policies` (shards without one keep their games). <run>/quarantine names rows not
+    to use."""
+    from dense_data import index_dir, load_policies, shard_dirs, shard_index
+    run, known = Path(run), writer.shards.setdefault(source, [])
+    for k, name in enumerate(sorted(set(names or (p.name for p in shard_dirs(run)))-set(known))):
         if policies is None:
             index = shard_index(run/'shards'/name, index_dir(run))
             _, probabilities = load_policies(run/'shards'/name, len(index['game']))
@@ -222,6 +224,7 @@ def import_run(writer, source, run, names=None, policies=None, report=lambda tex
                 raise ValueError(f'{file} does not match its shard index')
         file = run/'quarantine'/f'{name}.json'
         add_shard(writer, source, index, probabilities, json.loads(file.read_text())['rows'] if file.exists() else ())
+        known.append(name)
         if k % 200 == 199:
             report(f'{source}: {k+1} shards, {writer.count}')
 
@@ -378,8 +381,9 @@ class Boards:
 def main():
     p = argparse.ArgumentParser(description='Pack games into a replay store, a new one or more of an existing one.')
     p.add_argument('store')
-    p.add_argument('part', nargs='+', help='name=RUN: every readable shard of a dense run; name=RUN@LIST: the shard names in '
-                                           'file LIST; name=FOLDER/games*.jsonl: games of Six\'s self-play tool')
+    p.add_argument('part', nargs='+', help='name=RUN: every shard of a dense run that the store does not have yet; '
+                                           'name=RUN@LIST: only those named in file LIST; name=FOLDER/games*.jsonl: games of '
+                                           'Six\'s self-play tool')
     p.add_argument('--cached', metavar='VARIANTS', help='read the index and these policy caches (grown,post,...) of runs whose '
                                                         'shards are not readable')
     args = p.parse_args()

@@ -1,16 +1,20 @@
-"""hexstrip, hexnet2, strip_engine, replay and strip_learn on small random networks and games; the kernel checks need CUDA."""
+"""hexstrip, hexnet2, strip_engine, replay and the strip learners on small random networks and games; the kernel checks need CUDA."""
 import ctypes as C
 import json
 import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
+import bubble
+import dense_config
 from dense_data import holdout_key, player_at
+import dense_selfplay
 from hexo import Game
 import hexcrop
 import hexnet
@@ -21,6 +25,7 @@ from neural_search import GameGraph, checked, native
 import replay
 import strip_learn
 import strip_lessons
+import strip_live
 
 BITS = torch.tensor([1, 2, 4, 8, 0, 64, 16, 32])    # hexcrop.PLANES as cell code bits
 
@@ -468,6 +473,39 @@ class Data(unittest.TestCase):
             for name, (total, _) in stats.items():
                 self.assertAlmostEqual(float(total), want[name], delta=1e-3*max(1, abs(want[name])), msg=name)
         self.assertGreater(undrawn, 0)
+
+
+class Live(unittest.TestCase):
+    def test_a_run_trains_on_its_new_games_and_exports_what_actors_play(self):
+        from tests.test_dense import write_games
+        rng = np.random.default_rng(5)
+        with tempfile.TemporaryDirectory() as folder:
+            run, small = Path(folder)/'run', Path(folder)/'small.pt'
+
+            def play(shard):
+                games = [random_game(rng, 40) for _ in range(6)]
+                write_games(run/'shards'/f'{shard:013d}', [(moves, won, rng.uniform(-1, 1, len(moves)).tolist()) for moves, won in games])
+
+            def learn(*args):
+                with mock.patch('sys.argv', ['strip_live.py', '--run', str(run), *args]):
+                    strip_live.main()
+                checkpoint, path = dense_selfplay.resolve(run, source='newest')
+                return checkpoint, hexnet.load_model(path).state_dict()['stem'], json.loads((run/'strip'/'live.json').read_text())['used']
+            dense_config.save(run, dense_config.RunConfig(device='cpu', learner=dense_config.LearnerSettings(samples_per_row=1.)))
+            hexnet2.save_model(small, hexnet2.HexNet2(hexnet2.Config(32, 2, '1', policy_hidden=8, value_hidden=16)))
+            play(1)
+            self.assertFalse(bubble.strip_run(run))
+            checkpoint, before, used = learn('--source', str(small), '--cycles', '0')
+            self.assertTrue(bubble.strip_run(run))
+            self.assertEqual((checkpoint, used), ('main/000000', 0))
+            file = run/'strip'/'config.json'
+            file.write_text(json.dumps(json.loads(file.read_text()) | dict(steps=2, batch=8, warmup=1, held_out=.3, validation=8)))
+            play(2)
+            checkpoint, after, spent = learn('--cycles', '1')
+            self.assertEqual((checkpoint, spent), ('main/000002', 16))
+            self.assertFalse(torch.equal(before, after))
+            self.assertEqual(replay.Store(run/'strip'/'store').meta['count']['game'], 6)    # only the shard of later, and once
+            self.assertEqual(json.loads((run/'learner-status.json').read_text())['stage'], 'idle')
 
 
 if __name__ == '__main__':

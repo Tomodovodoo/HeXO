@@ -510,7 +510,7 @@ class Learner:
         feed = Feed(store, s, self.model.config.margin, self.at, lessons=lessons)
         last = math.inf if steps is None else self.at+steps
         try:
-            if self.at == 0:
+            if not (self.run/'log.jsonl').exists():
                 self.log(validation=self.validate(store, lessons))
             seen, skipped, waited, sums, t = 0, 0, 0., {}, time.time()
             while self.over < 1 and self.at < last and not stop():
@@ -601,7 +601,7 @@ def quality(out, b):
 
 def initialise(run, source, settings, channels, blocks, pools=(), attention=(), margin=4, seed=0):
     """Create a run whose network is `source` (a HexNet or HexNet2 checkpoint), grown or cut to the given size and margin."""
-    from hexnet import load_model, save_file
+    from hexnet import load_model
     run = Path(run)
     model = load_model(source)
     model = teacher = model if isinstance(model, hexnet2.HexNet2) else hexnet2.convert(model)
@@ -615,12 +615,20 @@ def initialise(run, source, settings, channels, blocks, pools=(), attention=(), 
                      key=lambda b: len(b.codes))
         strip = Strip(Layout(boards.heights, boards.width), torch.from_numpy(boards.codes))
         model = hexnet2.grow(model, strip, channels, blocks, pools, attention, margin=margin, seed=seed)
-    run.mkdir(parents=True)
-    (run/'config.json').write_text(json.dumps(asdict(settings), indent=1), encoding='utf-8')
+    create(run, model, settings)
     hexnet2.save_model(run/'teacher.pt', teacher)
-    data = hexnet2.checkpoint(model)
-    save_file(run/'state.pt', dict(step=0, begin=0, over=0., model=data, average=data, optimiser=None))
     return model
+
+
+def create(run, model, settings, step=0):
+    """Create a run that trains `model` on from `step`."""
+    from hexnet import save_file
+    if (run/'state.pt').exists():
+        raise FileExistsError(f'{run} is a run already')
+    run.mkdir(parents=True, exist_ok=True)
+    (run/'config.json').write_text(json.dumps(asdict(settings), indent=1), encoding='utf-8')
+    data = hexnet2.checkpoint(model)
+    save_file(run/'state.pt', dict(step=step, begin=step, over=0., model=data, average=data, optimiser=None))
 
 
 def main():
