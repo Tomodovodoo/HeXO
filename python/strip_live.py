@@ -1,14 +1,15 @@
-"""The learner of a training run whose network is a strip network (hexnet2), in cycles.
+"""The learner of a training run whose network is a strip network (hexnet2), in phases.
 
-    python strip_live.py --run RUN --source CHECKPOINT --cycles 0    once
+    python strip_live.py --run RUN --source CHECKPOINT --phases 0    once
     python strip_live.py --run RUN --actors N                        from then on, as bubble.py train does
 
-While the actors play, it packs their new shards into a store. Once the positions they searched since the last cycle pay
-for the steps of another, each used the run's `samples_per_row` times, it has them leave the GPU and strip_learn trains a
-cosine cycle. The averaged weights become checkpoints/<variant>/<step>, which the evaluator rates like any other.
+While the actors play, it packs their new shards into a store. Once the positions they searched since the last phase pay
+for the steps of another, each used the run's `samples_per_row` times, it has them leave the GPU and strip_learn trains on
+until its next check, `check` steps on. The averaged weights become checkpoints/<variant>/<step>, which the evaluator rates
+like any other. The learning rate follows a cosine over a cycle of `steps`, which is many phases long.
 
-RUN/strip is a run of strip_learn: the settings (config.json, read again for every cycle), the training state and the
-store. live.json counts the searched positions that earlier cycles used. The first call makes it from a strip network that
+RUN/strip is a run of strip_learn: the settings (config.json, read again for every phase), the training state and the
+store. live.json counts the searched positions that earlier phases used. The first call makes it from a strip network that
 strip_learn trained, exports that network as the first of a new variant and has every service of the run follow the variant
 (live-variant.json). Games the run has by then stay out, but a store packed there before it (replay.py) is kept.
 """
@@ -33,7 +34,7 @@ import replay
 import strip_learn
 
 POLL_SECONDS = 15.
-WINDOW = 2000000    # positions stored last that a cycle draws from
+WINDOW = 2000000    # positions stored last that a phase draws from
 
 
 def folder(run):
@@ -61,7 +62,7 @@ def begin(run, variant, source):
     if not isinstance(model, hexnet2.HexNet2):
         raise ValueError(f'{source} is no strip network; strip_learn.py makes one from it')
     used = pack(run, skip=True)
-    settings = strip_learn.Settings(str((folder(run)/'store').resolve()), [asdict(strip_learn.Part('*', 1., newest=WINDOW))], steps=2500)
+    settings = strip_learn.Settings(str((folder(run)/'store').resolve()), [asdict(strip_learn.Part('*', 1., newest=WINDOW))], check=1000)
     strip_learn.create(folder(run), model, settings, next((int(n) for n in (source.stem, source.parent.name) if n.isdigit()), 0))
     write_json(run/dense_config.LIVE_VARIANT, dict(variant=variant))
     write_json(folder(run)/'live.json', dict(used=used))
@@ -96,7 +97,7 @@ def export(run, variant, rows):
 
 
 class Learner(strip_learn.Learner):
-    """strip_learn's, whose log the dashboard draws too."""
+    """strip_learn's, whose log the dashboard draws too. The checkpoints of the run are its exports."""
 
     def __init__(self, run, variant, device):
         self.live, self.variant, self.rate = run, variant, 0.
@@ -110,14 +111,17 @@ class Learner(strip_learn.Learner):
                                         policy_ce=values['policy'], value_bce=values['value'], grad_norm=values['norm'],
                                         samples_per_second=values['rate'])
 
+    def export(self, folder, store, lessons=None):
+        self.log(validation=self.validate(store, lessons))
+
 
 def main():
-    p = argparse.ArgumentParser(description='Train the strip network of a run in cycles, on what its actors play.')
+    p = argparse.ArgumentParser(description='Train the strip network of a run in phases, on what its actors play.')
     p.add_argument('--run', type=Path, required=True)
     p.add_argument('--source', type=Path, help='the strip network that a run without RUN/strip starts from')
     p.add_argument('--variant', default='strip', help='the name that its checkpoints then get')
-    p.add_argument('--actors', type=int, default=0, help='workers that have to leave the GPU before a cycle')
-    p.add_argument('--cycles', type=int, default=math.inf, help='leave after so many (default: never)')
+    p.add_argument('--actors', type=int, default=0, help='workers that have to leave the GPU before a phase')
+    p.add_argument('--phases', type=int, default=math.inf, help='leave after so many (default: never)')
     args = p.parse_args()
     run = args.run
     if not strip_run(run):
@@ -127,12 +131,12 @@ def main():
     config = dense_config.load(run)
     variant, per_row = config.learner.variant, config.learner.samples_per_row
     state = torch.load(folder(run)/'state.pt', map_location='cpu', weights_only=True)
-    step, over = state['step'], state['over']    # over: the share done of a cycle that was cut short
+    step, first = state['step'], state['begin']    # of the training so far and of the current cycle
     used, rows, exported, need, request, told = json.loads((folder(run)/'live.json').read_text())['used'], 0, None, 1, None, 0.
     status = PhaseHeartbeat(status_path(run, variant))
 
     def say(stage, share=0., **fields):
-        """Publish the state; `share` of the current cycle is done."""
+        """Publish the state; `share` of the current phase is done."""
         nonlocal told
         told = time.monotonic()
         defaults = dict(samples_per_second=0., phase_waiting=[], error=None)
@@ -144,14 +148,16 @@ def main():
     try:
         while True:
             rows = pack(run)
-            if not over and exported != step:
+            settings = json.loads((folder(run)/'config.json').read_text(encoding='utf-8'))
+            cut = (step-first) % settings['check']    # steps done of a phase that was cut short
+            if not cut and exported != step:
                 export(run, variant, rows)
                 exported = step
-            if args.cycles <= 0:
+            if args.phases <= 0:
                 break
-            settings = json.loads((folder(run)/'config.json').read_text(encoding='utf-8'))
-            need = math.ceil(settings['steps']*settings['batch']/per_row)
-            if rows-used < need and not over:
+            left = max(1, min(settings['check']-cut, first+settings['steps']-step))
+            need = math.ceil((cut+left)*settings['batch']/per_row)
+            if rows-used < need and not cut:
                 say('phase-idle')
                 time.sleep(POLL_SECONDS)
                 continue
@@ -159,21 +165,21 @@ def main():
             if args.actors:
                 await_actors(run, args.actors, variant, request, lambda waiting: say('waiting-for-actors', phase_waiting=waiting))
             say('training')
-            learner = Learner(run, variant, config.device)
+            learner, end = Learner(run, variant, config.device), step+left
 
             def beat():
                 nonlocal step
                 if time.monotonic()-told > STATUS_SECONDS:
                     step = learner.at
-                    say('training', learner.over, samples_per_second=learner.rate)
+                    say('training', 1-(end-step)/(cut+left), samples_per_second=learner.rate)
                 return False
-            learner.train(stop=beat)
-            step, over, used = learner.at, 0., used+need
+            learner.train(left, stop=beat)
+            step, first, used = learner.at, learner.begin, used+need
             write_json(folder(run)/'live.json', dict(used=used))
             say('exporting')
             export(run, variant, rows)
             exported, request = step, None
-            args.cycles -= 1
+            args.phases -= 1
             del learner, beat
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()    # the actors need the memory

@@ -466,15 +466,18 @@ class Live(unittest.TestCase):
             hexnet2.save_model(small, hexnet2.HexNet2(hexnet2.Config(32, 2, '1', policy_hidden=8, value_hidden=16)))
             play(1)
             self.assertFalse(bubble.strip_run(run))
-            checkpoint, before, used = learn('--source', str(small), '--cycles', '0')
+            checkpoint, before, used = learn('--source', str(small), '--phases', '0')
             self.assertTrue(bubble.strip_run(run))
             self.assertEqual((checkpoint, used), ('strip/000007', 0))
             file = run/'strip'/'config.json'
-            file.write_text(json.dumps(json.loads(file.read_text()) | dict(steps=2, batch=8, warmup=1, held_out=.3, validation=8)))
+            file.write_text(json.dumps(json.loads(file.read_text()) | dict(steps=4, check=2, batch=8, warmup=1, held_out=.3, validation=8)))
             play(2)
-            checkpoint, after, spent = learn('--cycles', '1')
+            checkpoint, after, spent = learn('--phases', '1')
             self.assertEqual((checkpoint, spent), ('strip/000009', 16))
             self.assertFalse(torch.equal(before, after))
+            self.assertEqual(learn('--phases', '1')[::2], ('strip/000011', 32))
+            state = torch.load(run/'strip'/'state.pt', weights_only=True)
+            self.assertEqual((state['begin'], state['over']), (11, 0.))    # two phases made a cycle
             self.assertEqual(replay.Store(run/'strip'/'store').meta['count']['game'], 6)    # only the shard of later, and once
             self.assertEqual(json.loads((run/'learner-status-strip.json').read_text())['stage'], 'idle')
 
