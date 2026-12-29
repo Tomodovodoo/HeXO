@@ -352,9 +352,20 @@ class Data(unittest.TestCase):
         narrow = hexnet2.grow(wide, strip, 32, 3, policy_hidden=8, value_hidden=16).eval()    # its boards leave out legal cells
         for teacher in (wide, narrow):
             item = strip_learn.render(self.store, rows, symmetry, weights, 5, teacher.config.margin, 9000)
-            guide = strip_learn.teach(teacher, item, 'cpu')
+            guide = strip_learn.teach([teacher], item, 'cpu')
             for boards in item.boards:
                 self.check_lessons(teacher, rows, symmetry, weights, boards, strip_learn.Batch(boards, weights, 'cpu', guide))
+        other = hexnet2.convert(random_hexnet()).eval()
+        with torch.no_grad():
+            for p in other.parameters():
+                p += .1*torch.randn_like(p)
+        item = strip_learn.render(self.store, rows, symmetry, weights, 5, 8, 9000)
+        guides = [strip_learn.teach(teachers, item, 'cpu') for teachers in ([wide], [other], [wide, other])]
+        for boards in item.boards:
+            one, two, both = (strip_learn.Batch(boards, weights, 'cpu', guide).lesson for guide in guides)
+            self.assertGreater(float((one[2]-two[2]).abs().max()), 1e-3)
+            for a, b, c in zip(one, two, both):
+                torch.testing.assert_close((a+b)/2, c, atol=1e-6, rtol=1e-5)
 
     def check_lessons(self, teacher, rows, symmetry, weights, boards, b):
         got, codes = (v.view(-1, boards.width) for v in (b.lesson[0], b.strip.codes))

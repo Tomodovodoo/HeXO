@@ -12,10 +12,11 @@ averaged weights to RUN/checkpoints/<step>.pt, which hexnet.load_model reads. re
 games to the store at any time; the next cycle sees them.
 
 `init` also saves the network it started from as RUN/teacher.pt. Parts with a `teacher` weight learn its policy instead
-of a stored search, and its value beside the result: dense targets for any position, which carry a grown network over to
-smaller boards and keep what it knows while few good searches are at hand. The teacher sees the position in another
-symmetry than the student, whose best answer is then the teacher's mean over the symmetries. On 300 searched positions that
-mean was closer to the searches than a single view, by 0.02 nats, and single values differed between symmetries by 0.03.
+of a stored search, and its value beside the result: dense targets for any position, which carry a network over to smaller
+boards and keep what it knows while few good searches are at hand. Of several files RUN/teacher*.pt the mean judgement
+counts. Teachers see the position in another symmetry than the student, whose best answer is then their mean over the
+symmetries. On 300 searched positions that mean was closer to the searches than a single view, by 0.02 nats, and single
+values differed between symmetries by 0.03.
 """
 import argparse
 import contextlib
@@ -96,7 +97,8 @@ class Settings:
     clip: float = 4.              # of the global gradient norm
     ema: float = .999
     turned: float = .5            # share of the boards drawn in any symmetry: three times as many views as the evaluators'
-    max_cells: int = 110000       # of one strip: bounds the memory of its activations
+    max_cells: int = 200000       # of one strip: bounds the memory of its activations
+    min_cells: int = 80000        # boards of one width with fewer share a wider strip: a step launches fewer kernels
     held_out: float = .02         # share of games kept for validation
     validation: int = 4096        # held-out positions per part
     check: int = 2000             # steps between validations within a cycle; the averages of each stay in RUN/averages
@@ -168,12 +170,13 @@ def symmetries(store, rows, rng, turned=0.):
     return out
 
 
-def render(store, rows, symmetry, weights, margin, lesson_margin, max_cells):
+def render(store, rows, symmetry, weights, margin, lesson_margin, max_cells, min_cells=12000):
     taught = np.flatnonzero(weights[:, 2])
-    lessons = store.render(rows[taught], symmetry[1, taught], margin=lesson_margin, max_cells=max_cells) if len(taught) else []
+    cells = dict(max_cells=max_cells, min_cells=min_cells)
+    lessons = store.render(rows[taught], symmetry[1, taught], margin=lesson_margin, **cells) if len(taught) else []
     for b in lessons:
         b.index = taught[b.index]
-    return Item(store.render(rows, symmetry[0], margin=margin, max_cells=max_cells), lessons, weights)
+    return Item(store.render(rows, symmetry[0], margin=margin, **cells), lessons, weights)
 
 
 class Feed:
@@ -194,7 +197,7 @@ class Feed:
         symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)), self.s.turned)
         weights = self.weights.copy()
         weights[:, 0] *= self.store.trust[rows]
-        return render(self.store, rows, symmetry, weights, *self.margins, self.s.max_cells)
+        return render(self.store, rows, symmetry, weights, *self.margins, self.s.max_cells, self.s.min_cells)
 
     def _run(self, step):
         try:
@@ -266,8 +269,8 @@ def turns():
 
 
 @torch.no_grad()
-def teach(teacher, item, device):
-    """The teacher's judgement of the positions of an Item: a function (strip, boards) -> (its probabilities on the cells of
+def teach(teachers, item, device):
+    """The teachers' mean judgement of the positions of an Item: a function (strip, boards) -> (its probabilities on the cells of
     the Boards drawn in a strip [N], its mass on legal cells outside them [samples], its value [samples]). The lessons may
     show a position in another symmetry and with another margin than the boards."""
     if not item.lessons:
@@ -278,10 +281,13 @@ def teach(teacher, item, device):
     for b in item.lessons:
         t, index = b.targets, move(b.index)
         strip = Strip(Layout(b.heights, b.width, device), move(b.codes), move(t['cells'].astype(np.float32)))
-        out, far_cells = teacher.heads(strip, policy_only=True), move(t['far_cells'])
-        inside, far = cell_softmax(out['spatial'][:, 0], strip, out['far'][:, 0], far_cells)
+        far_cells, views = move(t['far_cells']), []
+        for teacher in teachers:
+            out = teacher.heads(strip, policy_only=True)
+            views.append((*cell_softmax(out['spatial'][:, 0], strip, out['far'][:, 0], far_cells), out['value'][:, 0].float().sigmoid()))
+        inside, far, value[index] = (sum(v)/len(views) for v in zip(*views))
         cells.append(inside)
-        outside[index], value[index] = far/far_cells.clamp_min(1), out['value'][:, 0].float().sigmoid()
+        outside[index] = far/far_cells.clamp_min(1)
         rows = b.heights-1    # without the padding
         place[b.index] = np.stack((b.symmetry, t['x'], t['y'], t['cells']//rows, rows, np.full(len(t), b.width),
                                    begin+(np.cumsum(b.heights)-b.heights)*b.width), 1)
@@ -478,10 +484,10 @@ class Learner:
         if self.s.plain:
             hexnet2.plain(self.model)
         self.average = hexnet2.from_checkpoint(state['average'], self.device, kernels).requires_grad_(False)
-        taught = any(p.get('teacher') for p in self.s.parts)
-        self.teacher = hexnet2.from_checkpoint(torch.load(self.run/'teacher.pt', map_location='cpu', weights_only=True), self.device,
-                                               kernels).requires_grad_(False).eval() if taught else None
-        self.margins = self.model.config.margin, (self.teacher or self.model).config.margin
+        self.teachers = [hexnet2.from_checkpoint(torch.load(file, map_location='cpu', weights_only=True), self.device,
+                                                 kernels).requires_grad_(False).eval()
+                         for file in sorted(self.run.glob('teacher*.pt')) if any(p.get('teacher') for p in self.s.parts)]
+        self.margins = self.model.config.margin, (self.teachers or [self.model])[0].config.margin    # that of all teachers
         self.optimiser, self.at = Muon(self.model), state['step']
         self.begin, self.over = state['begin'], state.get('over', 0.)    # of the current cycle: its first step, the share done
         if self.device.type == 'cuda':
@@ -509,7 +515,7 @@ class Learner:
         print(json.dumps(dict(step=self.at, **values)), flush=True)
 
     def batches(self, item):
-        guide = teach(self.teacher, item, self.device)
+        guide = teach(self.teachers, item, self.device)
         for boards in item.boards:
             yield Batch(boards, item.weights, self.device, guide)
 
@@ -602,8 +608,8 @@ class Learner:
             sums = {}
             for k in range(0, len(rows), s.batch):
                 part_rows = rows[k:k+s.batch]
-                weights = np.repeat(np.array([[1, 1, self.teacher is not None, part.placed > 0]], np.float32), len(part_rows), 0)
-                item = render(store, part_rows, symmetries(store, part_rows, rng), weights, *self.margins, s.max_cells)
+                weights = np.repeat(np.array([[1, 1, len(self.teachers) > 0, part.placed > 0]], np.float32), len(part_rows), 0)
+                item = render(store, part_rows, symmetries(store, part_rows, rng), weights, *self.margins, s.max_cells, s.min_cells)
                 for b in self.batches(item):
                     heads = model.heads(b.strip)
                     for name, (total, weight) in {**objective(heads, b, s)[1], **quality(heads, b)}.items():
