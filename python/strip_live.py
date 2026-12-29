@@ -9,7 +9,8 @@ cosine cycle. The averaged weights become checkpoints/<variant>/<step>, which th
 
 RUN/strip is a run of strip_learn: the settings (config.json, read again for every cycle), the training state and the
 store. live.json counts the searched positions that earlier cycles used. The first call makes it from a strip network that
-strip_learn trained. Games the run has by then stay out, but a store packed there before it (replay.py) is kept.
+strip_learn trained, exports that network as the first of a new variant and has every service of the run follow the variant
+(live-variant.json). Games the run has by then stay out, but a store packed there before it (replay.py) is kept.
 """
 import argparse
 from dataclasses import asdict
@@ -53,13 +54,16 @@ def pack(run, skip=False):
 
 
 def begin(run, variant, source):
-    """Make RUN/strip from a HexNet2 checkpoint. Its steps continue the count of the variant's checkpoints."""
+    """Make RUN/strip from a HexNet2 checkpoint, whose steps go on from the number in its name (14500.pt, 600000/ema.pt)."""
+    if checkpoints(run, variant):
+        raise ValueError(f'{run} has checkpoints of {variant} already: name another --variant')
     model = hexnet.load_model(source)
     if not isinstance(model, hexnet2.HexNet2):
         raise ValueError(f'{source} is no strip network; strip_learn.py makes one from it')
     used = pack(run, skip=True)
     settings = strip_learn.Settings(str((folder(run)/'store').resolve()), [asdict(strip_learn.Part('*', 1., newest=WINDOW))], steps=2500)
-    strip_learn.create(folder(run), model, settings, max((int(p.name) for p in checkpoints(run, variant)), default=0))
+    strip_learn.create(folder(run), model, settings, next((int(n) for n in (source.stem, source.parent.name) if n.isdigit()), 0))
+    write_json(run/dense_config.LIVE_VARIANT, dict(variant=variant))
     write_json(folder(run)/'live.json', dict(used=used))
 
 
@@ -70,6 +74,8 @@ def export(run, variant, rows):
     if final.exists():
         return
     model, log, measured = hexnet2.from_checkpoint(state['average']), folder(run)/'log.jsonl', None
+    settings = json.loads((folder(run)/'config.json').read_text(encoding='utf-8'))
+    del settings['store']    # a path on this machine; a manifest may become part of a release
     lines = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
     for line in lines:
         if 'validation' in line and line['step'] == step:
@@ -81,7 +87,7 @@ def export(run, variant, rows):
     hexnet2.save_model(stage/'ema.pt', model)
     write_json(stage/'manifest.json', dict(
         variant=variant, step=step, created_at=time.time(), rows=rows, model=asdict(model.config), ema_sha256=hexnet.model_digest(model),
-        learner=json.loads((folder(run)/'config.json').read_text(encoding='utf-8')), metrics=dict(validation=measured, validation_sources=None)))
+        learner=settings, metrics=dict(validation=measured, validation_sources=None)))
     stage.rename(final)
     if measured:
         dense_config.append_metrics(run, f'learner-{variant}', step=step, validation=True, **measured)
@@ -109,15 +115,17 @@ def main():
     p = argparse.ArgumentParser(description='Train the strip network of a run in cycles, on what its actors play.')
     p.add_argument('--run', type=Path, required=True)
     p.add_argument('--source', type=Path, help='the strip network that a run without RUN/strip starts from')
+    p.add_argument('--variant', default='strip', help='the name that its checkpoints then get')
     p.add_argument('--actors', type=int, default=0, help='workers that have to leave the GPU before a cycle')
     p.add_argument('--cycles', type=int, default=math.inf, help='leave after so many (default: never)')
     args = p.parse_args()
-    run, config = args.run, dense_config.load(args.run)
-    variant, per_row = config.learner.variant, config.learner.samples_per_row
+    run = args.run
     if not strip_run(run):
         if args.source is None:
             p.error(f'{run} has no strip network yet: name one with --source')
-        begin(run, variant, args.source)
+        begin(run, args.variant, args.source)
+    config = dense_config.load(run)
+    variant, per_row = config.learner.variant, config.learner.samples_per_row
     state = torch.load(folder(run)/'state.pt', map_location='cpu', weights_only=True)
     step, over = state['step'], state['over']    # over: the share done of a cycle that was cut short
     used, rows, exported, need, request, told = json.loads((folder(run)/'live.json').read_text())['used'], 0, None, 1, None, 0.

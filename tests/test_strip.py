@@ -451,7 +451,7 @@ class Live(unittest.TestCase):
         from tests.test_dense import write_games
         rng = np.random.default_rng(5)
         with tempfile.TemporaryDirectory() as folder:
-            run, small = Path(folder)/'run', Path(folder)/'small.pt'
+            run, small = Path(folder)/'run', Path(folder)/'7.pt'
 
             def play(shard):
                 games = [random_game(rng, 40) for _ in range(6)]
@@ -460,7 +460,7 @@ class Live(unittest.TestCase):
             def learn(*args):
                 with mock.patch('sys.argv', ['strip_live.py', '--run', str(run), *args]):
                     strip_live.main()
-                checkpoint, path = dense_selfplay.resolve(run, source='newest')
+                checkpoint, path = dense_selfplay.resolve(run, source='newest', variant=dense_config.load(run).learner.variant)
                 return checkpoint, hexnet.load_model(path).state_dict()['stem'], json.loads((run/'strip'/'live.json').read_text())['used']
             dense_config.save(run, dense_config.RunConfig(device='cpu', learner=dense_config.LearnerSettings(samples_per_row=1.)))
             hexnet2.save_model(small, hexnet2.HexNet2(hexnet2.Config(32, 2, '1', policy_hidden=8, value_hidden=16)))
@@ -468,15 +468,15 @@ class Live(unittest.TestCase):
             self.assertFalse(bubble.strip_run(run))
             checkpoint, before, used = learn('--source', str(small), '--cycles', '0')
             self.assertTrue(bubble.strip_run(run))
-            self.assertEqual((checkpoint, used), ('main/000000', 0))
+            self.assertEqual((checkpoint, used), ('strip/000007', 0))
             file = run/'strip'/'config.json'
             file.write_text(json.dumps(json.loads(file.read_text()) | dict(steps=2, batch=8, warmup=1, held_out=.3, validation=8)))
             play(2)
             checkpoint, after, spent = learn('--cycles', '1')
-            self.assertEqual((checkpoint, spent), ('main/000002', 16))
+            self.assertEqual((checkpoint, spent), ('strip/000009', 16))
             self.assertFalse(torch.equal(before, after))
             self.assertEqual(replay.Store(run/'strip'/'store').meta['count']['game'], 6)    # only the shard of later, and once
-            self.assertEqual(json.loads((run/'learner-status.json').read_text())['stage'], 'idle')
+            self.assertEqual(json.loads((run/'learner-status-strip.json').read_text())['stage'], 'idle')
 
 
 if __name__ == '__main__':
