@@ -59,9 +59,13 @@ class StripEngine:
 
     def prepare(self, model, widths=range(12, 52, STEP)):
         """Load the kernels for these strip widths, before a clock runs; those for others load when one first occurs."""
-        with self.lock, torch.inference_mode():
+        with self.lock, self._current(), torch.inference_mode():
             for width in widths if self.fused else ():
                 self._program(model, width)
+
+    def _current(self):
+        """Makes the model's GPU the current one, whose kernels hexstrip then takes."""
+        return torch.cuda.device(self.device if self.device.type == 'cuda' else -1)
 
     @torch.inference_mode()
     def launch(self, model, rows, staging):
@@ -86,7 +90,7 @@ class StripEngine:
         tiles = [native.hxgp_strip_draw(rows.ptr, i, band or height, *(host.data_ptr()+places[k] for k in (
             'codes', 'mask', 'first', 'count', 'owner', 'tiles'))) for i, (_, height, _, band, places, _) in enumerate(strips)]
         checked(min(tiles, default=0) >= 0)
-        with self.lock:
+        with self.lock, self._current():
             stream = torch.cuda.current_stream(self.device) if cuda else None
             if self.stream is not None and self.stream != stream:
                 stream.wait_stream(self.stream)    # the buffers may still serve launches there

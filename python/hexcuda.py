@@ -1,6 +1,6 @@
 """CUDA C++ kernels compiled at run time for PyTorch tensors, without a CUDA toolkit.
 
-PyTorch's own wheel ships NVRTC, and the display driver ships the driver API, so ctypes is enough: `Module` compiles a
+PyTorch's wheel brings NVRTC, and the display driver the driver API, so ctypes is enough: `Module` compiles a
 source with compile-time constants for the current GPU, caches the cubin on disk and loads it into PyTorch's CUDA
 context; `Module.kernel(name)` launches on PyTorch's current stream, so launches are ordered with every other PyTorch
 operation there and are recorded when that stream captures a CUDA graph.
@@ -40,10 +40,12 @@ def _library(names, folders=()):
 
 @functools.lru_cache(None)
 def nvrtc():
-    folder = Path(torch.__file__).parent/'lib'
-    names = [p.name for p in sorted(folder.glob('nvrtc64_*_0.dll' if os.name == 'nt' else 'libnvrtc*.so*'))
-             if 'alt' not in p.name]
-    lib = _library(names or ['libnvrtc.so'], (folder,))
+    """The library beside PyTorch's own, or on Linux in the NVIDIA package that its wheel depends on."""
+    torch_folder = Path(torch.__file__).parent
+    folders = torch_folder/'lib', torch_folder.parent/'nvidia'/'cuda_nvrtc'/'lib'
+    names = [p.name for folder in folders for p in sorted(folder.glob('nvrtc64_*_0.dll' if os.name == 'nt' else 'libnvrtc*.so*'))
+             if '.alt.' not in p.name and 'builtins' not in p.name]
+    lib = _library(names or ['libnvrtc.so'], folders)
     lib.nvrtcGetErrorString.restype = C.c_char_p
     return lib
 

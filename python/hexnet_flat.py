@@ -12,6 +12,7 @@ import warnings
 import weakref
 import numpy as np
 import torch
+import hexcuda
 from hexnet2 import HALO, HexNet2
 from neural_search import native, bind, ptr, checked
 
@@ -132,33 +133,9 @@ def pack_weights(model):
     return blob, offsets
 
 
-def compile_source(source, architecture, options=()):
-    """The cubin of a CUDA C++ source for one GPU architecture ('sm_86'), from torch's own NVRTC library."""
-    folder = Path(torch.__file__).parent/'lib'
-    library = next(iter(sorted(folder.glob('nvrtc64_*_0.dll'))+sorted(folder.glob('libnvrtc*.so*'))), None)
-    if library is None:
-        raise RuntimeError('torch ships no NVRTC library')
-    rtc = C.CDLL(str(library))
-    program, size = C.c_void_p(), C.c_size_t()
-    arguments = [o.encode() for o in (f'--gpu-architecture={architecture}', '--std=c++17', '-default-device', *options)]
-    if rtc.nvrtcCreateProgram(C.byref(program), source.encode(), SOURCE.name.encode(), 0, None, None):
-        raise RuntimeError('NVRTC rejected the kernel source')
-    try:
-        if rtc.nvrtcCompileProgram(program, len(arguments), (C.c_char_p*len(arguments))(*arguments)):
-            rtc.nvrtcGetProgramLogSize(program, C.byref(size))
-            log = C.create_string_buffer(size.value)
-            rtc.nvrtcGetProgramLog(program, log)
-            raise RuntimeError('Flat kernels do not compile:\n'+log.value.decode(errors='replace'))
-        rtc.nvrtcGetCUBINSize(program, C.byref(size))
-        cubin = C.create_string_buffer(size.value)
-        rtc.nvrtcGetCUBIN(program, cubin)
-        return cubin.raw
-    finally:
-        rtc.nvrtcDestroyProgram(C.byref(program))
-
-
 def kernels(architecture, options):
-    """compile_source of hexnet_flat.cu, kept on disk by source, options, architecture and torch build."""
+    """The cubin of hexnet_flat.cu for a GPU architecture ('sm_86'), kept on disk by source, options, architecture and torch
+    build."""
     source = SOURCE.read_text(encoding='utf-8')
     key = hashlib.sha256(repr((source, architecture, tuple(options), torch.__version__)).encode()).hexdigest()[:24]
     folder = Path(os.environ.get('TRITON_CACHE_DIR') or Path.home()/'.triton'/'cache')/'hexnet_flat'
@@ -167,7 +144,7 @@ def kernels(architecture, options):
         return path.read_bytes()
     except OSError:
         pass
-    cubin = compile_source(source, architecture, options)
+    cubin = hexcuda.compile_cubin(source, (f'--gpu-architecture={architecture}', '--std=c++17', '-default-device', *options))
     folder.mkdir(parents=True, exist_ok=True)
     pending = folder/f'{key}.{os.getpid()}.tmp'
     pending.write_bytes(cubin)

@@ -172,11 +172,16 @@ def features_reference(strip):
 # Fused operations: CUDA, bf16 activations, fp32 parameters; those of a forward pass also take fp16 activations. Launches
 # follow PyTorch's current stream, so temporaries may be released as soon as the launch returns.
 
-@functools.lru_cache(None)
 def kernel(name, **constants):
+    """A kernel of hexstrip.cu on the current device, which has to be that of its tensors."""
+    return _kernel(torch.cuda.current_device(), name, **constants)
+
+
+@functools.lru_cache(None)
+def _kernel(device, name, **constants):
     import hexcuda
     flag = name.upper().replace('_', '')
-    return hexcuda.Module(source(flag), **{flag: 1}, **constants).kernel(name)
+    return hexcuda.Module(source(flag), torch.device('cuda', device), **{flag: 1}, **constants).kernel(name)
 
 
 @functools.lru_cache(None)
