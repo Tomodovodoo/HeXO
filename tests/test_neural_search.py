@@ -3,9 +3,10 @@ from pathlib import Path
 import unittest
 import numpy as np
 from hexo import Game
-from neural_search import NeuralSearch, EvaluationCache, GameGraph, Recheck, SearchCoordinator, edge_bytes, native
+from neural_search import NeuralSearch, EvaluationCache, GameGraph, Recheck, SearchCoordinator, edge_bytes, forced_line, native
 from tests import PATIENCE, slow
 from tests.reference import Reference
+from tests.test_leaf_tactics import REFUTED
 
 
 def legal_count(history):
@@ -2473,16 +2474,20 @@ class HybridScheduler(unittest.TestCase):
         self.assertTrue(all(g.stats()['deadline'] for g in pool.games))
         self.assertEqual((pool.feed.queued(), pool.feed.stats()['pending_requests']), (0, 0))
 
-    def test_full_ready_queue_retires_a_cold_root_proved_by_another_producer(self):
+    def test_full_ready_queue_ends_a_cold_root_proved_lost_by_another_producer_with_its_policy(self):
         graph = self.graph()
         pool = self.pool([graph], quantum=16, views=1, work=64)
         pool.limit_ready(1)
         pool.step()
         self.assertEqual(pool.feed.queued(), 1)
-        # Caller-verified defender evidence reaches the shared cold node.
+        # Caller-verified defender evidence reaches the shared cold node, which still needs a move to play.
         self.assertTrue(native.hxg_prove_loss(graph.ptr, 0, 7))
         pool.step()
+        self.assertFalse(pool.done())
+        self.answer(pool)
+        pool.step()
         self.assertTrue(pool.done())
+        self.assertEqual(pool.feed.stats()['new_rows'], 1)
         self.assertEqual((pool.feed.queued(), pool.feed.stats()['pending_requests']), (0, 0))
         self.assertEqual(pool.games[0].records()[-1]['root_estimate'], -1.)
         game = Game([(0, 0)])
@@ -2816,6 +2821,86 @@ class HybridScheduler(unittest.TestCase):
             allow_cancel.set();release.set()
             if thread is not None:thread.join(PATIENCE)
             if service is not None:service.close()
+
+
+class ThreatSolver(unittest.TestCase):
+    """The threat solver in the tree (threat_nodes). tests/threat_search.cpp checks its proofs themselves."""
+    def search(self, history, simulations=8, **options):
+        tree = NeuralSearch(Uniform(), 'uniform', history, tactics=True, **options)
+        self.addCleanup(tree.close)
+        return tree, tree.search(simulations, 8)
+
+    def test_a_position_the_rust_solver_proved_won_is_proven_and_played_out(self):
+        for graph in (dict(), dict(graph=True), dict(limit=256)):
+            for before, turn in REFUTED:
+                with self.subTest(stones=len(before)+len(turn), **graph):
+                    history = [*before, *turn]
+                    self.assertEqual(self.search(history, **graph)[1]['proven'], 0)
+                    tree, result = self.search(history, threat_nodes=2048, **graph)
+                    winner = (len(history)+1)//2 % 2
+                    self.assertGreater(result['proof_plies'], 0)
+                    while True:
+                        game = Game(tree.history)
+                        side, over = game.player, game.winner
+                        game.close()
+                        if over >= 0:
+                            break
+                        self.assertEqual(result['proven'], 1 if side == winner else -1)
+                        self.assertLessEqual(len(tree.history)-len(history), 80)
+                        tree.advance(result['action'])
+                        result = tree.search(8, 8)
+                    self.assertEqual(over, winner)
+
+    def test_a_forced_line_plays_a_win_out(self):
+        for before, turn in REFUTED:
+            history = [*before, *turn]
+            winner = (len(history)+1)//2 % 2
+            plies = self.search(history, threat_nodes=2048)[1]['proof_plies']
+            with self.subTest(stones=len(history)):
+                played = []
+                for _ in range(2):  # from the won position, and from the one after the winner's turn
+                    line = forced_line([*history, *played], winner, plies-len(played))
+                    self.assertLessEqual(len(line), plies-len(played))
+                    game = Game([*history, *played, *line])
+                    self.assertEqual(game.winner, winner)
+                    game.close()
+                    played += line[:2]
+                self.assertEqual(forced_line(history, winner, 4), [])
+        self.assertEqual(forced_line([(0, 0), (5, 0), (6, 0)], 0, 40), [])
+
+    def test_a_won_root_needs_no_evaluation_and_a_lost_one_plays_the_networks_move(self):
+        class Counted(Ranked):
+            asked = 0
+            def evaluate(self, histories):
+                self.asked += len(histories)
+                return super().evaluate(histories)
+        history = [stone for part in REFUTED[0] for stone in part]
+        for proven in (1, 1, -1):  # both stones of the winning turn, then the answer to it
+            network = Counted()
+            tree = NeuralSearch(network, 'ranked', history, tactics=True, limit=256, threat_nodes=2048, gumbel_scale=0.)
+            self.addCleanup(tree.close)
+            result = tree.search(8, 8)
+            with self.subTest(stones=len(history)):
+                self.assertEqual((result['proven'], result['completed']), (proven, 0))
+                self.assertEqual(network.asked, 0 if proven > 0 else 1)
+            history = [*history, result['action']]
+        self.assertEqual(result['action'], result['actions'][result['eligible']][0].tolist())
+
+    def test_the_search_under_a_threat_keeps_to_the_moves_that_answer_it(self):
+        # The opponent's three in a row, open at both ends, wins unless a stone goes near it.
+        history = [(0, 0), (6, 0), (7, 0), (-3, 5), (-4, 6), (8, 0), (4, 5)]
+        free, bound = (self.search(history, 64, limit=256, threat_nodes=nodes)[1] for nodes in (0, 256))
+        self.assertTrue(free['eligible'].all())
+        self.assertEqual(bound['proven'], 0)
+        near = bound['actions'][bound['eligible']]
+        self.assertTrue(0 < len(near) < len(bound['actions'])/4)
+        self.assertTrue((bound['visits'][~bound['eligible']] == 0).all())
+        self.assertEqual(bound['policy'][~bound['eligible']].sum(), 0)
+
+    def test_the_budget_is_checked(self):
+        for nodes in (-1, 1 << 20, float('nan')):
+            with self.assertRaisesRegex(ValueError, 'threat solver'):
+                NeuralSearch(Uniform(), 'uniform', threat_nodes=nodes)
 
 
 class NativeProofs(unittest.TestCase):

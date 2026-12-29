@@ -744,8 +744,9 @@ class SelfPlayGame:
         graph = settings.graph_nodes if hybrid else settings.game_graph
         if self.deep_side is not None:
             graph = int(graph*settings.deep_multiplier)  # the deep side's turns would evict mid-search at the usual cap
+        options = dense_config.search_options(settings) | (dict(threat_nodes=0) if self.solver_free else {})
         self.trees = {model: model.tree([tuple(m) for m in forced], seed+k, settings.tactics, settings.search_graph,
-                                        graph, **dense_config.search_options(settings))
+                                        graph, **options)
                       for k, model in enumerate(dict.fromkeys(sides))}
         if settings.hybrid_round_barrier:
             for tree in self.trees.values():

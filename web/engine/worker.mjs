@@ -9,7 +9,7 @@ import createModule from './gumbel.mjs';
 import {Native, EvaluationCache, GameGraph, GameGraphs, NativeOwner} from './search.mjs';
 import {Network, probe, runtime} from './network.mjs';
 import {Stages, errorReport, stall} from './stages.mjs';
-import {principalVariation, topRows, Proofs, answered, settled, proofTurns, proofKey, proofEvidence, winningLine, proven} from './proof.mjs';
+import {principalVariation, topRows, Proofs, answered, continuation, settled, proofTurns, proofKey, proofEvidence, winningLine, proven} from './proof.mjs';
 
 const VERDICTS = new Set(['no verified strategy', 'quiet defender unsupported', 'defender counterwin',
   'candidate has unproved defender continuation', 'candidate defense expansion budget', 'candidate certificate size limit',
@@ -34,9 +34,9 @@ const BATCH = {webgpu: 64, wasm: 16};
 /** How a stone's simulations are spent, in slices of `quantum` (python/play.py FOCUSED and WIDE). On WebAssembly they
  * all compare the position's best moves, and a visit knows nearly all before it. WebGPU needs full batches: `views`
  * positions at once, root candidates drawn anew for each slice, a whole halving round in flight. */
-const PUCT = {puct: 1.8, urgency: .7};
-const FOCUSED = {quantum: 128, views: 1, samples: 8, tree: {...PUCT, roundBarrier: false, gumbelScale: 0}};
-const WIDE = {quantum: 32, views: 8, samples: 16, tree: {...PUCT, roundBarrier: true, gumbelScale: 1}};
+const BELOW = {puct: 1.8, urgency: .7, threatNodes: 64};
+const FOCUSED = {quantum: 128, views: 1, samples: 8, tree: {...BELOW, roundBarrier: false, gumbelScale: 0}};
+const WIDE = {quantum: 32, views: 8, samples: 16, tree: {...BELOW, roundBarrier: true, gumbelScale: 1}};
 
 /** `promise`, or a Cancelled rejection as soon as job `id` is cancelled; the promise itself runs on. */
 function unlessCancelled(id, promise) {
@@ -276,7 +276,8 @@ async function proveRoot(id, history, player, {ms, workers, facts, stamps, batch
       nodes = Math.min(4 * nodes, 10000000);
     }
   })().catch(error => { if (!(error instanceof Cancelled)) throw error; });
-  const graph = new GameGraph(native, {seed: 1740, tactics: true, model: network.version, ...WIDE.tree, history: history.map(p => [...p])});
+  // Without the tree's threat solver, whose proofs come without the certificate and line this preset is for.
+  const graph = new GameGraph(native, {seed: 1740, tactics: true, model: network.version, ...WIDE.tree, threatNodes: 0, history: history.map(p => [...p])});
   let result = null, shown = 0, frontier = 0, busy = 0, frontierNodes = 0, checked = 0;
   try {
     const owner = new NativeOwner(graph, {work: 0, ms});
@@ -493,9 +494,7 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
     if (proof) value = proof.winner === player ? 1 : 0;
     if (!proof && top.length && top.every(row => row[4] < 0) && nodeValue != null) value = nodeValue;
     if (proof && !pv.length) {
-      const after = table?.known([...history, ...moves]);
-      pv = moves.map(([q, r], i) => [q, r, player, i + 1]);
-      if (after?.winner === proof.winner) pv.push(...after.pv.map(([q, r, side, ply]) => [q, r, side, ply + moves.length]));
+      pv = [...moves.map(([q, r], i) => [q, r, player, i + 1]), ...continuation(native, history, moves, proof, table)];
     }
     const knownTurn = answered(native, history, table);
     if (knownTurn && (!proof || knownTurn.proof.plies <= proof.plies)) ({moves, value, top, proof, pv} = knownTurn);

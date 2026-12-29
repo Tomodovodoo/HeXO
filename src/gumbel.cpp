@@ -3,6 +3,7 @@
 #include "fastmath.hpp"
 #include "gumbel_feed.hpp"
 #include "thread_error.hpp"
+#include "threat_solver.cpp"
 #include <atomic>
 #include <memory>
 #include <memory_resource>
@@ -113,9 +114,10 @@ std::vector<std::pair<Key,Key>> prefix_keys(const std::vector<Cell>& history) {
  }
 }
 // What is known of an action besides its prior: a proven winner (-1 for none), its distance and bound, and whether
-// search may still select the action.
+// search may still select the action. An action without a winner may be `spare`: each turn it starts either loses within
+// `distance` or is, with its stones the other way round, a turn that another action starts. Search passes it over.
 struct Verdict {
- int exact_winner=-1,distance=-1;bool bound=false,eligible=true;
+ int exact_winner=-1,distance=-1;bool bound=false,eligible=true,spare=false;
  bool operator==(const Verdict&)const=default;
 };
 // Search state of an action, or of all `count` actions of a node that share one verdict and have no work of their own,
@@ -158,7 +160,8 @@ struct ColdBlock {float mass=0;int best=-1;bool dirty=false;};
 // the last search step that touched the node, `context` its key in the store, and `carried` and `carried_sum` the
 // visits and value sum (for its mover) an evicted node of its context had when it left the store, less its own
 // network value, which the node's expansion supplies again. A `blind` node was expanded without an evaluation of its own:
-// its value is its moves' alone.
+// its value is its moves' alone. The threat solver has given a `studied` node the budget of a root, and has found neither a
+// win nor a threat in a `calm` one.
 // An archived node must describe its coloured set after an ancestor disappears.
 // Shared immutable history links cost one allocation per new searched position,
 // only when archival is enabled; no Board or full history is copied per leaf.
@@ -167,7 +170,7 @@ struct HistoryLink {std::shared_ptr<const HistoryLink> before;Cell cell;int ston
 };
 struct Node : std::enable_shared_from_this<Node> {
  int player=0,remaining=1,exact_winner=-1,distance=-1,n=0,stones=0,carried=0;
- bool expanded=false,pending=false,bound=false,dirty=false,dormant=false,blind=false;bool* archive_dirty=nullptr;
+ bool expanded=false,pending=false,bound=false,dirty=false,dormant=false,blind=false,studied=false,calm=false;bool* archive_dirty=nullptr;
  double value=0,q=0,carried_sum=0;uint64_t used=0,losses_seen=0;
  Cell first;Key position,context;
  std::shared_ptr<EdgeMemory> memory;std::shared_ptr<const HistoryLink> history;std::vector<std::weak_ptr<Node>> parents;
@@ -249,7 +252,7 @@ struct Node : std::enable_shared_from_this<Node> {
  // tighten() on an action's verdict; true when it changed.
  bool prove(int i,int winner,int distance,bool bound){
   Verdict v=state(i);if(!tighten(winner,distance,bound,v.exact_winner,v.distance,v.bound))return false;
-  verdict(i,v);return true;
+  v.spare=false;verdict(i,v);return true;
  }
  // Gives all actions without a state of their own or a verdict the same verdict.
  void presume(const Verdict& v){static_cast<Verdict&>(untouched)=v;selective=false;archive_changed();}
@@ -298,8 +301,8 @@ private:
  }
 };
 // A pending leaf: its history, its legal moves in sorted order and, with tactics, the side to move's completions
-// (own) and the opponent's (threats), both restricted to fully legal ones.
-struct Path { Node* leaf=nullptr;std::vector<std::pair<Node*,int>> edges;std::vector<Cell> history;std::shared_ptr<const Moves> legal;int player=0,remaining=1,round_slot=-1,round_id=-1;std::vector<std::vector<Cell>> own,threats; };
+// (own) and the opponent's (threats), both restricted to fully legal ones, and what the threat solver says (study).
+struct Path { Node* leaf=nullptr;hexo::threat::Report report;std::vector<std::pair<Node*,int>> edges;std::vector<Cell> history;std::shared_ptr<const Moves> legal;int player=0,remaining=1,round_slot=-1,round_id=-1;std::vector<std::vector<Cell>> own,threats; };
 std::optional<packing::Crop> crop(const Path& path);
 struct Summary { int n=0,count=1;bool blind=false;double q=0,value=0;Key position;std::vector<uint64_t> excluded;std::vector<std::pair<int,uint64_t>> policy_credits;double policy_floor=0,policy_q=0; };
 struct ColouredCell {Cell cell;int player;bool operator==(const ColouredCell&)const=default;};
@@ -384,6 +387,7 @@ struct GameStore {
  std::unordered_map<Key,std::shared_ptr<Node>,KeyHash> store;
  std::unordered_map<Key,Summary,KeyHash> evicted_stats;
  std::unique_ptr<Archive> archive;Tree* primary=nullptr;
+ std::unique_ptr<hexo::threat::Solver> solver;  // for all views of the game (Tree::study)
  size_t limit=0;uint64_t clock=0;int64_t evicted=0;void* scheduler_owner=nullptr;
  size_t expanded=0;  // no less than the expanded nodes in the store; evict counts them when it passes the limit
  // Nodes discarded so far, and that count when evict last swept expired index entries.
@@ -437,6 +441,8 @@ struct Settings {
  double root_temperature=1;    // divides the logits the root's candidate sampling draws on (sampling, draw_noise)
  bool round_barrier=false;     // halving rounds with fixed members that may have several simulations in flight (select_round)
  int round_overlap=0;          // a new halving round may start while at most this many root requests are pending (0: none)
+ int threat_nodes=0;           // above 0, with tactics: the threat solver's budget for a new leaf, before the network sees it (study)
+ bool solves()const {return tactics && threat_nodes;}
 };
 struct Tree : Settings {
  TreeBoard board;std::shared_ptr<Node> root;std::map<int,Path> requests;
@@ -893,6 +899,12 @@ struct Tree : Settings {
   if(changed)settle(into);
   return changed;
  }
+ // Records an outcome and gives it to the live nodes of its position.
+ void announce(const Key& position,const Outcome& outcome){
+  if(!record(position,outcome))return;
+  if(auto list=positions.find(position);list!=positions.end())
+   for(auto& w:std::vector(list->second))if(auto n=w.lock())if(apply(outcome,*n)){learn(*n);revise(*n);}
+ }
  // Copies to `into` every edge proof of `from`, another expanded node of the same position (the legal moves and their
  // order are the same), that is new or tighter; true when anything changed. The caller settles `into`.
  bool copy(const Node& from,Node& into) {
@@ -1162,14 +1174,17 @@ struct Tree : Settings {
   if(!node.expanded || !node.size())return;
   const int none=std::numeric_limits<int>::max();
   bool winning=false,safe=false,losing=false,attained=false;int fastest=none,slowest=0,longest=0,quickest=none;
-  auto lower=[&](const Verdict& e,int turn){return e.bound?(tactics?node.remaining+turn:1):e.distance;};
+  auto lower=[&](const Verdict& e,int turn){return e.bound?std::min(e.distance,tactics?node.remaining+turn:1):e.distance;};
   node.each_state([&](const EdgeState& e){
    if(e.exact_winner==node.player){winning=true;fastest=std::min(fastest,e.distance);quickest=std::min(quickest,lower(e,3));}
-   else if(e.exact_winner<0)safe=true;
+   else if(e.exact_winner<0)safe|=!e.spare;
    else {losing=true;slowest=std::max(slowest,e.distance);longest=std::max(longest,lower(e,5));}
   });
   node.each_state([&](const EdgeState& e){attained|=e.exact_winner==node.player && !e.bound && e.distance==fastest;});
-  node.each_state([&](EdgeState& e){node.admit(e,winning?e.exact_winner==node.player && e.distance==fastest:!safe?e.distance>=longest:e.exact_winner<0);});
+  // Once the turns that others start are lost, so are those of a spare action.
+  if(!winning && !safe)node.each_state([&](EdgeState& e){if(e.exact_winner<0){
+   static_cast<Verdict&>(e)={1-node.player,std::max(e.distance,slowest),true,e.eligible};slowest=e.distance;longest=std::max(longest,lower(e,5));node.archive_changed();}});
+  node.each_state([&](EdgeState& e){node.admit(e,winning?e.exact_winner==node.player && e.distance==fastest:!safe?e.distance>=longest:e.exact_winner<0 && !e.spare);});
   // Rediscovering an old exclusion leaves the filtered summary valid. A newly
   // refuted move cannot be separated from its unattributed carried average.
   if(!winning && safe && losing && (node.carried || node.carried_sum || !node.carried_excluded.empty())){
@@ -1195,9 +1210,7 @@ struct Tree : Settings {
    const int p=root->player;const auto h=CellHash{}(action);
    const Key half{root->position.a-mix(p*3+2+17)+mix(p*3+1+17)+mix(h^mix(p+1)),
                   root->position.b-mix(p*3+2+71)+mix(p*3+1+71)+mix(h+mix(p+911))};
-   const Outcome loss{p,winner,distance-1,root->stones+1,true,{}};
-   if(record(half,loss))if(auto list=positions.find(half);list!=positions.end())
-    for(auto& w:std::vector(list->second))if(auto n=w.lock())if(apply(loss,*n)){learn(*n);revise(*n);}
+   announce(half,{p,winner,distance-1,root->stones+1,true,{}});
   }
   // A shared graph hands the verdict and the changed value on to the root's stored parents.
   if(shared){learn(*root);revise(*root);trim_archive();}
@@ -1210,8 +1223,67 @@ struct Tree : Settings {
    std::vector<Cell> history;for(auto& u:board.history)history.push_back(u.c);
    lineage=prefixes(history);pin();
   }
+  if(solves())study_root();
   schedule(selectable());
   prepare_root();
+ }
+ using Found=hexo::threat::Verdict;
+ // Asks the threat solver about the position `path` leads to, which nobody can win within this turn: who wins by fours, and
+ // which actions stop the opponent from it. A leaf gets `threat_nodes` for the opponent's win, as many for trying defences
+ // and four times as many for the mover's own win; a search's root gets up to 64 times that, a leaf's for every fourth
+ // simulation. A stone never helps the other side, so after a calm position only the side that just placed one can have a new win.
+ void study(Path& path){
+  auto& game=*state;auto& report=path.report;const bool at_root=path.edges.empty();
+  if(at_root)path.leaf->studied=true;
+  if(!game.solver)game.solver=std::make_unique<hexo::threat::Solver>(12);
+  const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(at_root?std::clamp(budget/4,1,64):1);
+  const Node* before=at_root?nullptr:path.edges.back().first;const bool calm=before && before->calm,same=calm && before->player==path.player;
+  game.solver->sync(path.history);report=game.solver->analyse(path.player,path.remaining,{calm && !same?0:4*nodes,same?0:nodes,nodes});
+  path.leaf->calm=report.verdict==Found::unknown && !report.threatened;
+  // The solver does not know that a stone needs another within eight cells. A cell out of reach is no action yet, and the
+  // turn's first stone may bring it within reach of the second.
+  const auto& legal=*path.legal;
+  if(std::erase_if(report.keep,[&](auto c){const Cell x{c.q,c.r};
+   const auto at=std::lower_bound(legal.begin(),legal.end(),x,[](Move m,Cell c){return cell(m)<c;});return at==legal.end() || cell(*at)!=x;})){
+   if(path.remaining==2){report.threatened=false;report.keep.clear();}
+   else if(report.keep.empty()){report.verdict=Found::loss;report.plies=report.refuted;}
+  }
+  if(report.verdict==Found::win)remember(path);
+ }
+ // Tells the graph of the winning turn just found: after either of its stones the other wins.
+ void remember(const Path& path){
+  if(!graph)return;
+  const auto& report=path.report;const Node& node=*path.leaf;const int p=path.player;
+  const Cell a{report.move[0].q,report.move[0].r},b{report.move[1].q,report.move[1].r};
+  Outcome turn{p,p,report.plies,node.stones,true,{{a,p,report.plies,true}}};
+  if(report.stones==2){
+   turn.edges.push_back({b,p,report.plies,true});if(b<a)std::swap(turn.edges[0],turn.edges[1]);
+   const Continuations next(node.position,path.history);
+   for(auto [first,second]:{std::pair{a,b},std::pair{b,a}})announce(next(first).first,{p,p,report.plies-1,node.stones+1,true,{{second,p,report.plies-1,true}}});
+  }
+  announce(node.position,turn);
+ }
+ // Installs the solver's report on an expanded node: the winning turn, a loss, or the actions left against a threat. With one
+ // stone left every other action loses. With two each turn needs one of them, so the others are spare.
+ void heed(const Path& path,Node& node){
+  const auto& report=path.report;const int p=path.player;const bool lost=report.verdict==Found::loss;
+  if(report.verdict==Found::win){for(int k=0;k<report.stones;++k)if(const int i=node.find({report.move[k].q,report.move[k].r});i>=0)node.prove(i,p,report.plies,true);}
+  else if(lost || report.threatened){
+   const Verdict other=lost?Verdict{1-p,report.plies,true}:path.remaining==1?Verdict{1-p,report.refuted,true}:Verdict{-1,report.refuted,false,false,true};
+   std::vector<int> kept;if(!lost)for(auto c:report.keep)kept.push_back(node.find({c.q,c.r}));
+   if(node.states.empty() && node.untouched.exact_winner<0){node.presume(other);for(int i:kept)node.verdict(i,{});}
+   else{
+    std::sort(kept.begin(),kept.end());
+    for(int i=0;i<node.size();++i)if(node.state(i).exact_winner<0 && !std::binary_search(kept.begin(),kept.end(),i)){Verdict v=other;v.eligible=node.state(i).eligible;node.verdict(i,v);}
+   }
+  }else return;
+  settle(node);
+ }
+ // The root of a search deserves more of the solver than the leaf it may have been. Views below the game's position keep that.
+ void study_root(){
+  if(!root->expanded || root->studied || root->exact_winner>=0 || board.winner>=0 || (shared && state->primary!=this))return;
+  Path path;path.leaf=root.get();for(auto& u:board.history)path.history.push_back(u.c);
+  capture(path);study(path);heed(path,*root);if(graph){learn(*root);revise(*root);}
  }
  // Tree search: each edge keeps the running mean of the values backed up through it. Graph search (MCGS): each node
  // recomputes q = (network value + sum over edges of visits * edge value) / (1 + sum of visits) from its children's
@@ -1343,7 +1415,16 @@ struct Tree : Settings {
   materialize(path,{});
   if(node->exact_winner>=0)return finish(path,node->exact_winner==node->player?1:-1);
   }
-  const bool immediate=!path.own.empty() || !left;
+  bool immediate=!path.own.empty() || !left;
+  if(solves() && !immediate && !node->expanded){
+   study(path);const auto found=path.report.verdict;const bool won=found==Found::win;
+   // Below the root a verdict ends the simulation. A won root needs no more than the winning turn.
+   if(!path.edges.empty() && found!=Found::unknown){
+    node->exact_winner=won?path.player:1-path.player;node->distance=path.report.plies;node->bound=true;
+    return finish(path,won?1:-1);
+   }
+   immediate=won;
+  }
   // The network cannot judge a board wider than its largest crop. Below the root such a position counts as good as the one
   // before it; only a root that wide stops a search. Fewer than 32 stones, each within eight cells of another, always fit.
   if(!immediate && !path.edges.empty() && path.history.size()>=32 && !crop(path)){
@@ -1355,7 +1436,7 @@ struct Tree : Settings {
   if(!path.edges.empty()){path.round_slot=reserve_root(path.edges.front().second);path.round_id=reserved_round;}
   int id=next_id++;requests.emplace(id,std::move(path));
   if(immediate){
-   // capture already found a legal win within this turn, or that no reply survives the next one. Materialize the
+   // There is a legal win within this turn, or no reply survives the next one, or the root is won. Materialize the
    // complete legal policy and install its exact evidence through the ordinary fulfillment/backup path, without
    // requesting NN work.
    fulfill(id,nullptr);return -1;
@@ -1374,13 +1455,13 @@ struct Tree : Settings {
   if(!path.edges.empty()){++completed;++root_edges[path.edges.front().second].credits;}
   ++proof_retired;return true;
  }
- // An exact root needs its legal policy, not another neural evaluation.
+ // A won root needs its winning moves, not another neural evaluation. A lost one asks the network which move to play.
  void proof_root(){
-  if(!shared || root->expanded || root->exact_winner<0 || board.winner>=0)return;
+  if(!shared || root->expanded || root->exact_winner!=root->player || board.winner>=0)return;
   auto o=outcomes.find(root->position);
-  if(o==outcomes.end() || (o->second.winner==root->player && !o->second.witnessed()))return;
+  if(o==outcomes.end() || !o->second.witnessed())return;
   expand(*root,shared_moves(board));root->remaining=board.remaining;root_prepared=false;
-  root->value=root->q=root->exact_winner==root->player?1:-1;
+  root->value=root->q=1;
   apply(o->second,*root);settle(*root);learn(*root);revise(*root);
  }
  // Expands a leaf with its evaluation, if it has one, and brings in every proof already known of its position.
@@ -1394,6 +1475,7 @@ struct Tree : Settings {
   // A retained proven loss covers every legal continuation even if this node had not needed expansion yet.
   if(node.exact_winner>=0 && node.exact_winner!=node.player)node.presume({node.exact_winner,node.distance,true,true});
   if(tactics)classify(path,node);
+  if(solves())heed(path,node);
   if(at_root && root_noise>0 && root_concentration>0)draw_noise();
   if(graph){
    // A live expanded peer of the position hands over its edge proofs; the shared outcome keeps them when no peer
@@ -1645,6 +1727,17 @@ HX_API int hxg_gumbel_scale(void* p,double scale){if(!(scale>=0 && std::isfinite
 // Selects below the root by PUCT with this constant (Tree::select_puct) from the next selection on; at 0, the default,
 // by the improved policy. `urgency` is PUCT's reduction for an action without a value.
 HX_API int hxg_puct(void* p,double constant){if(!(constant>=0 && std::isfinite(constant))){gumbel::error="Invalid PUCT constant";return 0;}static_cast<gumbel::Tree*>(p)->puct=constant;return 1;}
+// The threat solver's budget for a new leaf of a tree with tactics, in nodes (Tree::study); 0 for no solver.
+HX_API int hxg_threat_nodes(void* p,double nodes){if(!(nodes>=0 && nodes<=1<<16)){gumbel::error="Invalid threat solver budget";return 0;}static_cast<gumbel::Tree*>(p)->threat_nodes=int(nodes);return 1;}
+// Writes the placements (q, r) that finish an open game of `count` stones which `winner` wins by fours within `plies` more
+// (Solver::line) to `out`, which holds as many, and returns how many there are: 0 when the threat solver finds no such line,
+// -1 on an error.
+HX_API int hxg_forced_line(const int64_t* stones,int count,int winner,int plies,int64_t* out){try{
+ std::vector<Cell> history;for(int i=0;i<count;++i)history.push_back({stones[2*i],stones[2*i+1]});
+ hexo::threat::Solver solver(16);solver.sync(history);
+ const auto line=solver.line(winner,solver.owner(history.size()),count%2?2:1,plies,1<<14);
+ for(size_t i=0;i<line.size();++i){out[2*i]=line[i].q;out[2*i+1]=line[i].r;}return int(line.size());
+}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
 HX_API int hxg_urgency(void* p,double reduction){if(!(reduction>=0 && std::isfinite(reduction))){gumbel::error="Invalid urgency";return 0;}static_cast<gumbel::Tree*>(p)->urgency=reduction;return 1;}
 // Sets the uniform share of the root's candidate sampling (Tree::sampling; 0, the default, samples by the prior)
 // for every later search; 0 with no change unless 0 <= `noise` < 1.

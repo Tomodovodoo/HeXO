@@ -36,6 +36,8 @@ bind('hxg_q_range_floor', C.c_int, ptr, C.c_double)
 bind('hxg_gumbel_scale', C.c_int, ptr, C.c_double)
 bind('hxg_puct', C.c_int, ptr, C.c_double)
 bind('hxg_urgency', C.c_int, ptr, C.c_double)
+bind('hxg_threat_nodes', C.c_int, ptr, C.c_double)
+bind('hxg_forced_line', C.c_int, ptr, C.c_int, C.c_int, C.c_int, ptr)
 bind('hxg_root_noise', C.c_int, ptr, C.c_double)
 bind('hxg_root_concentration', C.c_int, ptr, C.c_double)
 bind('hxg_root_temperature', C.c_int, ptr, C.c_double)
@@ -74,8 +76,8 @@ GRAPH_LIMIT = 4096  # expanded nodes a GameGraph keeps between searches, about 7
 PV_DROP = .05       # completed-Q fall (value units, -1 to 1) of the chosen stone that sends a checked search back
 # How a tree searches (see NeuralSearch): each setting with its native setter.
 SETTINGS = {name: getattr(native, 'hxg_'+name) for name in (
-    'q_range_floor', 'gumbel_scale', 'puct', 'urgency', 'root_noise', 'root_concentration', 'root_temperature',
-    'round_barrier', 'round_overlap')}
+    'q_range_floor', 'gumbel_scale', 'puct', 'urgency', 'threat_nodes', 'root_noise', 'root_concentration',
+    'root_temperature', 'round_barrier', 'round_overlap')}
 
 def checked(ok):
     if not ok:
@@ -119,7 +121,8 @@ class NeuralSearch:
     root's Gumbel draws; at 0 the root searches the moves of highest logit, for playing rather than training.
     `puct` c > 0 selects below the root by value + c * prior * sqrt(1 + node visits) / (1 + move visits) instead of
     the improved policy; a move without a value counts as its node's less `urgency` * sqrt(prior mass of the visited
-    moves). `root_noise` e in [0, 1) is the
+    moves). With `tactics`, `threat_nodes` n > 0 has the threat solver study every new position before the network sees it,
+    with a budget of n nodes (docs/threat-solver.md). `root_noise` e in [0, 1) is the
     uniform share of the root's candidate sampling: Gumbel-top-k draws the root samples from (1 - e) p + e / N over
     the N eligible moves instead of the prior p, while halving, the final choice and the policy target keep p.
     `root_concentration` c > 0 replaces the uniform 1 / N by KataGo's shaped Dirichlet noise, drawn once per search
@@ -513,6 +516,16 @@ class GameGraph(NeuralSearch):
         result.update({key: sum(p[key] for p in passes) for key in ('completed', 'evaluated', 'cache_hits', 'elapsed_ms')},
                       pv_check=check.summary())
         return result
+
+
+def forced_line(history, winner, plies):
+    """The placements that finish the open game `history`, which `winner` wins by fours within `plies`: the winner's turns
+    as the threat solver plays them, answered by the defence that holds out longest (docs/threat-solver.md). Every position
+    on the way is won within what is left of `plies`. Empty when the solver finds no such win."""
+    stones, out = np.asarray(history, np.int64).reshape(-1, 2), np.empty((max(1, plies), 2), np.int64)
+    count = native.hxg_forced_line(stones.ctypes.data, len(stones), winner, plies, out.ctypes.data)
+    checked(count >= 0)
+    return [tuple(map(int, cell)) for cell in out[:count]]
 
 
 def player_of(length):

@@ -33,6 +33,18 @@ export class Native {
     for (let i = 0; i < count; i++) out[i] = [Number(data[2 * i]), Number(data[2 * i + 1])];
     return out;
   }
+  /** neural_search.forced_line: the placements that finish an open game which `winner` wins by fours within `plies`, or []. */
+  forcedLine(history, winner, plies) {
+    const stones = this.cells(history), out = this.alloc(16 * Math.max(0, plies));
+    try {
+      const count = this.m._hxg_forced_line(stones, history.length, winner, plies, out);
+      this.checked(count >= 0);
+      return this.pairs(out, count);
+    } finally {
+      this.m._free(stones);
+      this.m._free(out);
+    }
+  }
   board(history, read) {
     const board = this.m._hx_new();
     try {
@@ -88,7 +100,7 @@ export class EvaluationCache {
 
 /** The settings of how a tree searches, with their native setters: python/neural_search.py's of the same names. */
 const SETTINGS = {qRangeFloor: '_hxg_q_range_floor', gumbelScale: '_hxg_gumbel_scale', puct: '_hxg_puct', urgency: '_hxg_urgency',
-  rootNoise: '_hxg_root_noise', roundBarrier: '_hxg_round_barrier'};
+  threatNodes: '_hxg_threat_nodes', rootNoise: '_hxg_root_noise', roundBarrier: '_hxg_round_barrier'};
 
 /**
  * One persistent search tree, read and settled from JavaScript and searched by a NativeOwner. `settings` are those

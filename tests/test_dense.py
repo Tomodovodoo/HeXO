@@ -7251,7 +7251,7 @@ class EngineTests(unittest.TestCase):
         for samples in (1, 4):
             with self.subTest(samples=samples):
                 settings = dense_config.ActorSettings(full_fraction=0., cheap_root_samples=samples,
-                    solver_follow=True, max_plies=len(history)+1)
+                    solver_follow=True, max_plies=len(history)+1, threat_nodes=0)
                 slot = dense_selfplay.SelfPlayGame([model, model], settings, 1, restart=({}, history))
                 try:
                     try:
@@ -7384,7 +7384,7 @@ class EngineTests(unittest.TestCase):
         torch.manual_seed(11)
         model = dense_selfplay.Model(hexnet.HexNet(TINY), 'tiny', 'test', 'cpu', 8, 64)
         settings = dense_config.ActorSettings(full_sims=4, root_samples=4, full_fraction=1.,
-                                             solver_follow=True, max_plies=len(history)+24)
+                                             solver_follow=True, max_plies=len(history)+24, threat_nodes=0)
         slot = dense_selfplay.SelfPlayGame([model, model], settings, 5, restart=({}, history))
         try:
             try:

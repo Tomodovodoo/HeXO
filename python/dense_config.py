@@ -36,7 +36,7 @@ HYBRID_GAME_GRAPH = 1024
 
 
 # Settings of actors and evaluation that a search tree takes by name (neural_search.NeuralSearch).
-SEARCH = 'q_range_floor', 'gumbel_scale', 'puct', 'urgency'
+SEARCH = 'q_range_floor', 'gumbel_scale', 'puct', 'urgency', 'threat_nodes'
 
 
 def search_options(settings):
@@ -74,7 +74,7 @@ class ActorSettings:
     full_fraction: float = .25   # KataGo playout-cap randomization share
     full_turns: bool = False     # a turn's second stone repeats its first stone's full or cheap draw
     search_budget_jitter: float = 0. # uniform fractional band around each full/cheap budget; keeps its mean
-    solver_free_fraction: float = 0. # per-game hybrid cohort without frontier proofs or certificate reuse
+    solver_free_fraction: float = 0. # per-game hybrid cohort without threat solver, frontier proofs or certificate reuse
     # Deep-side self-play cohort: in a game drawn with probability deep_fraction (own-model games only), one random
     # side makes every search full, at deep_multiplier times full_sims (same jitter band) with deep_root_samples
     # (0 = root_samples). It plays the attacks the other side misjudges; both sides train.
@@ -90,6 +90,7 @@ class ActorSettings:
     q_range_floor: float = .3    # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
     puct: float = 1.8            # > 0: PUCT with this constant selects below the root (neural_search)
     urgency: float = .7          # PUCT's first-play reduction (neural_search)
+    threat_nodes: int = 64       # with tactics, what the threat solver may spend on a new position (neural_search); 0 = no solver
     root_noise: float = 0.       # full searches' noise share of root sampling, [0, 1) (neural_search); 0 = prior
     root_noise_concentration: float = 0.  # 0: uniform noise; > 0: shaped Dirichlet noise of this total concentration
     # Full searches' root sampling temperature (dense_selfplay.root_temperature): root_temperature_early at ply 0,
@@ -375,6 +376,7 @@ class EvaluationSettings:
     gumbel_scale: float = 1.
     puct: float = 1.8             # > 0: PUCT with this constant selects below the root (neural_search)
     urgency: float = .7           # PUCT's first-play reduction (neural_search)
+    threat_nodes: int = 64        # with tactics, what the threat solver may spend on a new position (neural_search); 0 = no solver
     anchor_every: int = 5         # the champion owes anchor_games more vs Seal per N checkpoints rated during its reign
     anchor_games: int = 100       # champion vs Seal, played before optional work; 0 = never
     anchor_session_games: int = 20  # most Seal anchor games before a pending trial gets its turn

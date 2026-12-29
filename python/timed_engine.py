@@ -39,12 +39,13 @@ def proof_settings(solver):
 
 
 READY_ROWS = 24  # queued rows at which a turn's owner stops gathering views and exports a batch
-PUCT = dict(puct=1.8, urgency=.7)  # how Bubble's searches in play select below their root (neural_search)
+# How Bubble's searches in play select below their root, and what the threat solver spends on a new position (neural_search)
+BELOW = dict(puct=1.8, urgency=.7, threat_nodes=64)
 # A clocked turn's search. Its graph owner runs `views` searches, its root and positions below it, each in passes of at
 # most `pass_simulations`; a pass is one Gumbel sequential halving from `root_samples` moves, and only the root view's
 # visits are root visits. `choice` plays the improved policy's best move or, with 'gumbel', the last pass's winner. TREE
 # holds the graph's own settings (neural_search).
-TREE = dict(PUCT, gumbel_scale=1., q_range_floor=0., round_overlap=0)
+TREE = dict(BELOW, gumbel_scale=1., q_range_floor=0., round_overlap=0)
 SEARCH = dict(TREE, views=8, pass_simulations=64, root_samples=16, choice='policy')
 SETTINGS = dict(search={'enabled', 'simulations', 'max_simulations', *SEARCH},
                 solver={'enabled', 'stamps', 'workers', 'budget'})

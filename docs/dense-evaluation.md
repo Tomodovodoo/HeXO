@@ -22,7 +22,7 @@ The dashboard also shows provisional external opponents in the scoreboard and as
 
 ## Variants
 
-A variant is a rated checkpoint's weights with overridden per-side settings (`sims`, `root_samples`, `tactics`, `search_graph`, `search_choice`, `q_range_floor`, `gumbel_scale`, `puct`, `urgency`, `solver_*`), rated in the league as `<checkpoint>@<name>`:
+A variant is a rated checkpoint's weights with overridden per-side settings (`sims`, `root_samples`, `tactics`, `search_graph`, `search_choice`, `q_range_floor`, `gumbel_scale`, `puct`, `urgency`, `threat_nodes`, `solver_*`), rated in the league as `<checkpoint>@<name>`:
 
 ```sh
 python python/dense_eval.py variant --run R --checkpoint champion --name solver --set solver_root_nodes=135 --set solver_finalists=2 --set solver_finalist_nodes=135 --set solver_threat_nodes=135
@@ -42,12 +42,13 @@ halving round. Proven roots retain shortest wins and longest resistance. `--eval
 for both model sides of ordinary matches, including runs whose saved configuration used Gumbel.
 Fixed-budget and timed play use the same policy choice by default. Training actors retain Gumbel exploration.
 
-A new run searches 8 root candidates with PUCT below the root ([neural-search.md](neural-search.md)). Its Gumbel draws
-stay on, although a search without them is stronger: a frozen suite has 50 openings, and two checkpoints that meet in
-the same one again would repeat their game. Reports count only under the search they were played with, so a run whose
-`config.json` does not name `puct`, `urgency`, `search_choice` or another of these settings keeps the search from before
-it existed. `--eval-puct 1.8 --eval-urgency 0.7 --eval-root-samples 8` moves such a run to the present one and starts its
-comparisons afresh.
+A new run searches 8 root candidates with PUCT below the root ([neural-search.md](neural-search.md)) and the threat
+solver at every new position ([threat-solver.md](threat-solver.md)). Its Gumbel draws stay on, although a search
+without them is stronger: a frozen suite has 50 openings, and two checkpoints that meet in the same one again would
+repeat their game. Reports count only under the search they were played with, so a run whose `config.json` does not
+name `puct`, `urgency`, `threat_nodes`, `search_choice` or another of these settings keeps the search from before it
+existed. `--eval-puct 1.8 --eval-urgency 0.7 --eval-root-samples 8 --eval-threat-nodes 64` moves such a run to the
+present one and starts its comparisons afresh.
 Historical reports without this field used `gumbel`; completed `@policy` benchmarks keep their original names.
 
 ## Fixed search comparisons

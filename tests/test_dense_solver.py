@@ -26,7 +26,7 @@ import hexnet
 from hexo import Game
 from neural_search import HOLD, NeuralSearch, checked, native
 from tactical_proof import NativeTactics, gated_nodes
-from tests import slow
+from tests import PATIENCE, slow
 from tests.test_dense import episode_rows, winning_game
 from tests.test_tactical_proof import FIXTURE, ONE_TURN, TWO_TURN
 
@@ -41,8 +41,9 @@ def tiny_model():
 
 
 def settings(**changes):
+    # Without the tree's own threat solver, which would find these proofs before the tactical solver is asked.
     base = dict(full_sims=8, cheap_sims=4, root_samples=4, max_plies=40, full_fraction=.5, opening_random_plies=3.,
-                leaf_batch=64)
+                leaf_batch=64, threat_nodes=0)
     return replace(dense_config.ActorSettings(hybrid_scheduler=False), **{**base, **changes})
 
 
@@ -502,6 +503,69 @@ class GraphSearch(unittest.TestCase):
         self.assertEqual(len(game.trees), 2)
         run([game])
         self.assertEqual(len(game.moves), 5)
+
+
+class ThreatNodes(unittest.TestCase):
+    """The tree's threat solver (threat_nodes) in self-play and evaluation games."""
+
+    def setUp(self):
+        self.opening = [tuple(m) for m in FIXTURE['positions'][PROOF]]
+        self.mover = dense_solver.mover(self.opening)
+
+    def play(self, plies=30, hybrid=False, **changes):
+        """The episode and rows of a seeded game from PROOF."""
+        s = settings(full_fraction=1., max_plies=len(self.opening)+plies, threat_nodes=1024)
+        if hybrid:
+            s = replace(s, hybrid_scheduler=True, hybrid_producers=1, hybrid_quantum=8, hybrid_proof_workers=0, game_graph=192)
+        entry = dict.fromkeys(dense_selfplay.RESTART_SOURCE)
+        game = dense_selfplay.SelfPlayGame([tiny_model()]*2, replace(s, **changes), 7, restart=(entry, self.opening),
+                                           hybrid=hybrid)
+        if hybrid:
+            from hybrid_selfplay import ActorEngine
+            engine = ActorEngine(game.settings)
+            self.addCleanup(engine.close)
+            engine.add(game)
+            end = time.monotonic()+PATIENCE
+            while engine.slots and time.monotonic() < end:
+                engine.step()
+            self.assertFalse(engine.slots)
+        else:
+            run([game])
+        return game.episode()
+
+    def test_a_won_position_is_played_out_and_labels_both_sides(self):
+        for hybrid in (False, True):
+            with self.subTest(hybrid=hybrid):
+                episode, rows = self.play(hybrid=hybrid)
+                self.assertEqual((episode['winner'], episode['reason']), (self.mover, 'six-in-a-row'))
+                self.assertEqual(len(rows), len(episode['moves'])-len(self.opening))
+                self.assertEqual([r['proven'] for r in rows], [1 if r['player'] == self.mover else -1 for r in rows])
+                self.assertEqual(rows[-1]['proof_plies'], 1)
+                for row in rows:  # a winner learns only winning moves, a lost side none
+                    self.assertEqual(row['policy'] is not None, row['proven'] > 0)
+                    if row['proven'] > 0:
+                        self.assertAlmostEqual(float(row['policy'].sum()), 1., places=5)
+                        self.assertLess(np.count_nonzero(row['policy']), 20)
+
+    def test_a_proof_can_end_the_game(self):
+        episode, rows = self.play(adjudicate_proven=True)
+        self.assertEqual((episode['winner'], episode['reason'], len(rows)), (self.mover, 'proven', 1))
+
+    def test_a_solver_free_game_searches_without_it(self):
+        episode, rows = self.play(plies=2, hybrid=True, solver_free_fraction=1.)
+        self.assertTrue(episode['solver_free'])
+        self.assertFalse(any(r.get('proven') for r in rows))
+        self.assertTrue(all(np.count_nonzero(r['policy']) > 20 for r in rows))
+
+    def test_the_side_with_the_solver_wins_a_sharp_position(self):
+        model = tiny_model()  # it misses the mover's win in 4 turns, and then the other side has one
+        for solver in (None, 0, 1):
+            with self.subTest(solver=solver):
+                options = [dict(threat_nodes=1024 if colour == solver else 0) for colour in range(2)]
+                game = dense_eval.MatchGame([model, model], self.opening, 1, 8, 4, True, len(self.opening)+14, {},
+                                            options=options)
+                record, = dense_eval.play([game], 64)
+                self.assertEqual(record['winner'], -1 if solver is None else solver)
 
 
 class Proofs(unittest.TestCase):

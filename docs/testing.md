@@ -36,6 +36,8 @@ The native tests outside Python:
 ```sh
 c++ -std=c++20 -O2 tests/tt_injection.cpp -o build/tt_injection && build/tt_injection
 c++ -std=c++20 -O2 tests/gumbel.cpp -o build/gumbel_test && build/gumbel_test
+c++ -std=c++20 -O2 tests/threat_solver.cpp -o build/threat_solver && build/threat_solver 1 60
+c++ -std=c++20 -O2 tests/threat_search.cpp -o build/threat_search && build/threat_search 1 24
 cargo test --release --manifest-path tools/tactical/Cargo.toml
 ```
 
@@ -43,7 +45,7 @@ cargo test --release --manifest-path tools/tactical/Cargo.toml
 
 | Workflow | Job | Pull requests | Manual dispatch |
 | --- | --- | --- | --- |
-| Native rules (`native.yml`) | `rules` | `tt_injection.cpp`, `gumbel.cpp`, the Rust solver tests, and `NativeRules` plus `test_leaf_tactics` against the profile-guided build | same |
+| Native rules (`native.yml`) | `rules` | `tt_injection.cpp`, `gumbel.cpp`, `threat_solver.cpp`, `threat_search.cpp`, the Rust solver tests, and `NativeRules` plus `test_leaf_tactics` against the profile-guided build | same |
 | Contracts (`contracts.yml`) | `contracts` | fast tier of every Python module except `test_web_*` | every test of those modules |
 | Browser engine (`web.yml`) | `parity` | fast tier of `test_web_*`, with Seal built | every test of those modules |
 
@@ -96,12 +98,14 @@ The code is still in `python/legacy/`. `tests/benchmark_policy.py`, `benchmark_r
 | `test_dense_solver.Scheduler` | 16 (1 slow) | Nonblocking fixed budgets, allocation from measured leads, late verdicts, pool abort | 2.2 | 8.9 | match batches at 2048 nodes | tactical_proof Gate | keep; seeded match equality between modes slow |
 | `test_dense_solver.Determinism` | 1 (slow) | Seeded self-play shards repeat across runs and solver backends | 0.0 | 6.1 | three self-play runs | actor_determinism | slow |
 | `test_dense_solver.ProvenTargets` | 5 | Proven rows get the right labels and learner targets | 0.1 | 0.0 | - | - | keep |
+| `test_dense_solver.ThreatNodes` | 4 | The solver in the tree wins and labels self-play games, ends them, stays out of solver-free ones and decides a match | 0.9 | 0.0 | tiny-model games | threat_search.cpp (the proofs themselves) | keep |
 | `test_dense_solver.Protocol` | 3 | Solver settings validation | 0.0 | 0.0 | - | - | keep |
 | `test_engine.NativeRules` | 11 | Native rules match the Python reference: radius, turn phase, axes, first-stone wins, overlines, make/unmake, TT hints, root admission | 1.6 | 0.0 | 6 axes of short searches | tt_injection.cpp (line storage, hints) | keep |
 | `test_forcing_material.ForcingMaterial` | 4 | Live-window counts and the gate level the solver budget follows | 0.0 | 0.0 | - | - | keep |
 | `test_isolated_tactics.Isolation` | 19 | Solver child process: reuse, hard kill at the deadline, abort, cancel, memory cap, size limits | 6.0 | 0.0 | a Python child per test, 0.1 to 0.3 s sleeps, 512 MB allocations | tactical_proof isolated cancel | keep |
 | `test_leaf_tactics.LeafTactics` | 5 | Depth-1 search finds forced wins and avoids forced losses on development positions, checked by the reference | 3.0 | 0.0 | 1 s searches | tt_injection.cpp development positions | keep |
 | `test_neural_search.NeuralTree` | 40 | Native Gumbel tree: uniform and shaped noise, root temperature, Q floor, choice, exact wins and losses, proof install, reuse, cache keys, batching, deadlines, input checks | 3.7 | 0.0 | 8 to 128 uniform-evaluator simulations | gumbel.cpp (shared turn node, shortest win, round barrier) | keep; legal-count pins rewritten (#458) |
+| `test_neural_search.ThreatSolver` | 4 | Proven positions are played out, a won root needs no evaluation, a threat narrows the search, the budget is checked | 0.5 | 0.0 | 8 to 64 uniform-evaluator simulations | threat_search.cpp | keep |
 | `test_neural_search.SharedGraph` | 25 | Shared game graph across views: archive, reconvergence, credits, eviction, proofs reaching earlier roots, PV recheck | 6.7 | 0.0 | one 2048-simulation search | gumbel.cpp archive and eviction blocks | keep |
 | `test_neural_search.HybridScheduler` | 43 | SearchPool and InferenceService: batching, coalescing, retargeting, cancellation, watermarks, fenced teardown, GPU launcher overlap, supply clocks | 6.1 | 0.0 | service threads with condition waits | - | keep |
 | `test_neural_search.NativeProofs` | 38 (1 slow) | Proof loop over the real solver: admission, scope closing, facts, shared workers, parked workers, owner budget, cancellation, verified certificates | 7.1 | 3.1 | real solver, condition waits | Rust token tests | keep; the 1.5 s owner-budget load comparison is slow; slice pin rewritten (#458) |

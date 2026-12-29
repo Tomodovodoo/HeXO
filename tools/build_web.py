@@ -52,7 +52,7 @@ ORT_FILES = ('ort.webgpu.min.mjs', 'ort-wasm-simd-threaded.asyncify.mjs', 'ort-w
              'ort.wasm.min.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm')
 GUMBEL_EXPORTS = ('malloc', 'free', 'hxg_new', 'hxg_free', 'hxg_error', 'hxg_begin', 'hxg_next', 'hxg_history',
                   'hxg_legal', 'hxg_fulfill', 'hxg_cancel', 'hxg_advance', 'hxg_stats', 'hxg_policy', 'hxg_policy_credits', 'hxg_completed',
-                  'hxg_done', 'hxg_tactics', 'hxg_graph', 'hxg_q_range_floor', 'hxg_gumbel_scale', 'hxg_puct', 'hxg_urgency', 'hxg_root_noise', 'hxg_round_barrier', 'hxg_exact',
+                  'hxg_done', 'hxg_tactics', 'hxg_graph', 'hxg_q_range_floor', 'hxg_gumbel_scale', 'hxg_puct', 'hxg_urgency', 'hxg_threat_nodes', 'hxg_forced_line', 'hxg_root_noise', 'hxg_round_barrier', 'hxg_exact',
                   'hxg_distance', 'hxg_census', 'hxg_mark_exact', 'hxg_prove', 'hxg_share', 'hxg_archive', 'hxg_archive_forward', 'hxg_archive_stats', 'hxg_root_at', 'hxg_store', 'hxg_q', 'hxg_eligible',
                   'hxg_facts', 'hxg_prove_loss', 'hxg_value', 'hxg_mean_value', 'hxg_view', 'hxg_view_counters', 'hxg_root_credits',
                   'hxgo_new', 'hxgo_free', 'hxgo_step', 'hxgo_step_ready', 'hxgo_cancel', 'hxgo_done', 'hxgo_feed', 'hxgo_admit',
@@ -99,7 +99,7 @@ def digest(path):
 
 def sources():
     """{relative path: sha256} of every source the wasm artefacts are built from."""
-    paths = [ROOT/'src'/name for name in ('gumbel.cpp', 'gumbel_owner.cpp', *GUMBEL_SOURCES, 'gumbel_feed.hpp', 'gumbel_parallel.hpp', 'gumbel_broker.hpp', 'fastmath.hpp', 'hexo.cpp', 'hexo.hpp', 'nnue.hpp')]
+    paths = [ROOT/'src'/name for name in ('gumbel.cpp', 'threat_solver.cpp', 'threat_solver.hpp', 'gumbel_owner.cpp', *GUMBEL_SOURCES, 'gumbel_feed.hpp', 'gumbel_parallel.hpp', 'gumbel_broker.hpp', 'fastmath.hpp', 'hexo.cpp', 'hexo.hpp', 'nnue.hpp')]
     paths += sorted(p for p in TACTICAL.rglob('*') if p.suffix in ('.rs', '.toml', '.lock') and 'target' not in p.parts)
     paths.append(TACTICAL/'stamps.json')
     paths += sorted(p for p in SHRIMP.rglob('*') if (p.suffix in ('.rs', '.lock') or p.name == 'Cargo.toml')

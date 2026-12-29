@@ -105,6 +105,7 @@ A final turn may hold one stone, whether it won or the turn is still open, and t
 - [Evaluation: promotion, opening books, variants](docs/dense-evaluation.md)
 - [Search: Gumbel MCTS, tree reuse](docs/neural-search.md)
 - [Outcomes on the search graph](docs/search-outcomes.md)
+- [Threat solver in the search](docs/threat-solver.md)
 - [Tactical solver and its scheduling](docs/tactical-solver.md)
 - [Six: Bubble as a Six engine, Six as an opponent](docs/six-engine.md)
 - [GPU kernels](docs/gpu-kernels.md)

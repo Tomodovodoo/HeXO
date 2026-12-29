@@ -38,7 +38,7 @@ from notation_v2 import Study, StudyRecord, dumps as dumps_v2, position_key as n
 from notation import NotationConflict, dumps, loads
 from process_tree import TreeProcess
 from time_control import Clock, TimeControl, duration, milliseconds
-from timed_engine import PUCT, saved_ids
+from timed_engine import BELOW, saved_ids
 
 ROOT = Path(__file__).resolve().parents[1]
 # Bubble's levels are work per stone (`simulations`, the hybrid owner's completed simulations) and root query nodes,
@@ -69,8 +69,8 @@ TURN_MS = dict(GPU=dict(lightning=120, quick=150, standard=300, strong=480, deep
 # all compare the position's best moves, and a visit knows nearly all before it. A larger search keeps a GPU busy: `views`
 # positions at once, root candidates drawn anew for each slice, a whole halving round in flight. A CPU gains nothing by it.
 FOCUSED = dict(most=dict(cuda=1024, cpu=65536), quantum=128, views=1, samples=8,
-               tree=dict(PUCT, round_barrier=False, gumbel_scale=0.))
-WIDE = dict(quantum=32, views=8, samples=16, tree=dict(PUCT, round_barrier=True, gumbel_scale=1.))
+               tree=dict(BELOW, round_barrier=False, gumbel_scale=0.))
+WIDE = dict(quantum=32, views=8, samples=16, tree=dict(BELOW, round_barrier=True, gumbel_scale=1.))
 PROOF_BUDGET = .1  # share of the owner's time its proof frontier may take (ProofLoop owner_budget)
 SEEDS = itertools.count(1740)  # owner seeds: repeated searches of a position draw new root samples
 REFRESH_SHARE = .25  # share of a saved analysis's simulations, the analysis budget's at most, a refresh searches again
@@ -872,7 +872,9 @@ def prove(bubble, prover, proofs, history, ms, watch=lambda n: None, live=None, 
                 nodes = min(4 * nodes, tactical_proof.MAX_NODES)
     asking = threading.Thread(target=ask, daemon=True)
     evaluator = bubble.scheduler()
-    graph = GameGraph(evaluator, bubble.sha256, history, seed=1740, cache=bubble.cache, tactics=True, round_barrier=True)
+    # Without the tree's threat solver, whose proofs come without the certificate and line this preset is for.
+    graph = GameGraph(evaluator, bubble.sha256, history, seed=1740, cache=bubble.cache, tactics=True,
+                      **WIDE['tree'] | dict(threat_nodes=0))
     pool = SearchPool([graph], quantum=64, views=8, depth=8, work=1, seed=1740)
     service, frame, event, shown = None, None, None, 0.
     try:
@@ -1445,6 +1447,17 @@ class TurnSearch:
         self.local.play(*self.moves[self.played])
         self.played += 1
 
+    def rest(self, history):
+        """How the proven game goes on after the turn, which ends at `history`: the line saved for that position when it
+        reaches six in a row, else the threat solver's."""
+        from neural_search import forced_line
+        winner, saved, turn = self.proof['winner'], self.known.known(history), len(self.moves)
+        pv = saved['pv'] if saved is not None and saved['winner'] == winner else []
+        if self.local.winner < 0 and proof_line_length(history, winner, pv) == math.inf:
+            found = forced_line(history, winner, proof_plies(self.proof, self.history)-turn)
+            pv = [[q, r, player_at(len(history)+i), i+1] for i, (q, r) in enumerate(found)] or pv
+        return [[*p[:3], p[3]+turn] for p in pv]
+
     def record(self):
         if self.tree is not None and self.played > 1 and not self.given:
             # The later stones' searches changed the graph under the first root: read that root again.
@@ -1458,10 +1471,8 @@ class TurnSearch:
         if self.top and all(len(r) > 4 and r[4] < 0 for r in self.top) and not self.proof:
             value = self.node_value
         pv = self.pv or ([[*m, self.player, i + 1] for i, m in enumerate(self.moves)] if self.proof else [])
-        extended = self.known is not None and pv and not self.pv
-        after = self.known.known([*self.history, *map(tuple, self.moves)]) if extended else None
-        if after is not None and after['winner'] == self.proof['winner']:
-            pv = pv + [[*p[:3], p[3] + len(self.moves)] for p in after['pv']]
+        if pv and not self.pv:
+            pv = pv + self.rest([*self.history, *map(tuple, self.moves)])
         found = dict(moves=self.moves, value=round(value, 4), node_value=self.node_value, top=self.top, proof=self.proof, pv=pv,
                     threat=self.threat, solved=self.solved, ms=round((time.perf_counter() - self.start) * 1000),
                     actual_completed=self.completed, actual_solver_nodes=self.solver_used, later=self.later)
