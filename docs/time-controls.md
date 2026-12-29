@@ -94,7 +94,7 @@ First-stone wins and final half-turns retain the behavior merged in [#228](https
 }
 ```
 
-Players can be `human`, `bubble`, `drip`, `six` with `command`, or `htttx` with `url`. The HTTP opponent requires a stateless capability and receives a host-allocated limit. Bubble gets full balances. `champion` and `newest` resolve to a model hash before play. Every searching Bubble turn runs on the hybrid scheduler ([search-scheduler-design.md](search-scheduler-design.md)): a native game graph kept across turns, batched inference and time-sliced proofs on CPU workers. `search.enabled: false` plays the network's raw policy instead, one forward per stone; with the solver on, a root proof of at most a quarter of the turn comes first. `search.max_simulations` optionally caps a turn's search; otherwise the clock ends it. `search.choice` is `policy`, the improved policy's best move, or `gumbel`, the winner of the last pass's halving. `views`, `pass_simulations` and `root_samples` shape the search, and `puct`, `urgency`, `gumbel_scale`, `q_range_floor` and `round_overlap` are its graph's settings ([neural-search.md](neural-search.md)); `SEARCH` in `timed_engine.py` holds the defaults. `solver.workers` (default 2) sets the proof workers of the turn's proof frontier and `solver.budget` (default `PROOF_BUDGET` in `timed_engine.py`) the share of the graph owner's time proof steps may take; both need search and solver on. The same keys work in `timed_match.py --a-settings`. Any other `search` or `solver` key is refused. A saved specification that still holds `search.hybrid_scheduler`, `solver.nodes` or `solver.leaf` loads without them.
+Players can be `human`, `bubble`, `drip`, `six` with `command`, or `htttx` with `url`. The HTTP opponent requires a stateless capability and receives a host-allocated limit. Bubble gets full balances. `champion` and `newest` resolve to a model hash before play. On a GPU whole turns compete for a Bubble turn's clock ([below](#a-clocked-turn)). On a CPU, under a cap of fewer than 4,096 simulations or with one of the settings `views`, `pass_simulations`, `root_samples` and `choice`, Bubble searches its stones one after the other on the hybrid scheduler ([search-scheduler-design.md](search-scheduler-design.md)): a native game graph kept across turns, batched inference and time-sliced proofs on CPU workers. `search.enabled: false` plays the network's raw policy instead, one forward per stone; with the solver on, a root proof of at most a quarter of the turn comes first. `search.max_simulations` optionally caps a turn's search; otherwise the clock ends it. `search.choice` is `policy`, the improved policy's best move, or `gumbel`, the winner of the last pass's halving. `views`, `pass_simulations` and `root_samples` shape a search a stone. `puct`, `urgency`, `threat_nodes`, `gumbel_scale`, `q_range_floor`, `round_overlap` and `in_flight` are the settings of the graphs in either search ([neural-search.md](neural-search.md)); `SEARCH` in `timed_engine.py` and `TREE` in `turn_search.py` hold the defaults. `solver.workers` (default 2) sets the proof workers of a search a stone and `solver.budget` (default `PROOF_BUDGET` in `timed_engine.py`) the share of the graph owner's time proof steps may take; both need search and solver on. The same keys work in `timed_match.py --a-settings`. Any other `search` or `solver` key is refused. A saved specification that still holds `search.hybrid_scheduler`, `solver.nodes` or `solver.leaf` loads without them.
 
 Creation returns HTTP 202, a `match_id` and `preparing` state. Poll until `ready`, then start. The initial history defaults to the origin. An optional `history` supplies an opening; `turn_cap_ms` adds a maximum time per turn.
 
@@ -135,6 +135,24 @@ When a restored match reloads its engines, it refreshes their identities in the 
 
 Notation records `version`, `utcdatetime`, players, control, winner and `endreason[time]` for timeout. It preserves a one-stone final turn. Its control grammar does not explicitly name units; Bubble uses seconds in text and milliseconds in JSON. Detailed clocks and finish reasons absent from notation remain in JSON. [Notation specification](https://github.com/hex-tic-tac-toe/hexagonal-tic-tac-toe-notation/blob/15bb7877ae020d661497e332adf0810d00d24e3e/README.md).
 
+## A clocked turn
+
+A search a stone gives the first stone its time before it knows the second, and one thread searches for one position. To
+fill the GPU's batches that thread has to work on seven other positions as well. `turn_search.py` compares whole turns
+instead, all stones of a turn at once.
+
+1. One simulation at the position itself finds the turns that win on the spot, and a position that is lost.
+2. The network's best 16 first stones get 48 simulations each. They rank the second stones, so that the pairs can be
+   sorted by the policy of both.
+3. The best 72 turns get a game graph each, whose root is the position after the turn. Twelve threads search six of
+   these graphs each. A graph has 8 evaluations pending while many turns are left and 32 at the end.
+4. The better half goes on with about twice the simulations each, by value and, while the values rest on little, by
+   policy. The rungs take the same time. The last 4 turns share the rest of the clock, half as much again as a rung.
+
+A turn is worth what the opponent's search after it expects of its best reply. Turns that the threat solver proves lost
+drop out for the next in line, and a turn that wins by force ends the search. A turn proven lost for every candidate is
+answered with the longest defence. The graphs stay for the game and forget the position at the next turn.
+
 ## Allocation and interruption
 
 Controls with fractional seconds remain in JSON because notation specifies integer controls.
@@ -145,8 +163,10 @@ The initial normal allowance divides remaining time and expected increments over
 
 A factorial match of a small network on the CPU measured two of the search defaults at 2,048 simulations a stone (200 pairs): playing the improved policy's best move instead of the last pass's winner is worth 80 Elo [45, 116], and PUCT below the root 39 [4, 75] with 11% fewer evaluations. Leaving out the root's Gumbel draws changed 12 ± 35.
 
-The first stone gets 60% of normal time and the second the rest. The worker publishes a complete legal candidate before any search and replaces it only with complete legal turns: each finished root, and for the second stone each progress snapshot of its comparison. At the search deadline the service stops admitting work and the turn waits until the response deadline for the root's final choice; without one it keeps the latest progress candidate or the legal fallback. A persistent worker owns the model and keeps the turn's graph and proof pool for the next turn while the model and settings agree. The controller can return the newest candidate while the worker drains, and generation IDs discard late results.
+The worker publishes a complete legal candidate before any search and replaces it only with complete legal turns. While whole turns compete these are the best turn so far whenever a rung opens. At the search deadline the searches that run are stopped and count with what they have.
 
-On CUDA the worker prepares its inference (the flat engine of [gpu-kernels.md](gpu-kernels.md), or captured graphs for a network that engine does not compute) and plays one 64-simulation hybrid turn before it reports ready, so the first clocked turn does not pay for packed inference start-up. The controller and host enforce the response deadline. This is not a hard real-time operating-system guarantee.
+A search a stone gives the first stone 60% of normal time and the second the rest. It publishes each finished root, and for the second stone each progress snapshot of its comparison. At the search deadline the service stops admitting work and the turn waits until the response deadline for the root's final choice; without one it keeps the latest progress candidate or the legal fallback. A persistent worker owns the model and keeps the turn's graphs and proof pool for the next turn while the model and settings agree. The controller can return the newest candidate while the worker drains, and generation IDs discard late results.
+
+On CUDA the worker prepares its inference (the flat engine of [gpu-kernels.md](gpu-kernels.md), or captured graphs for a network that engine does not compute) and plays one 64-simulation turn a stone at a time and one of 4,096 simulations with whole turns before it reports ready, so the first clocked turn does not pay for packed inference start-up. The controller and host enforce the response deadline. This is not a hard real-time operating-system guarantee.
 
 CPU verification covers half-turn accounting, single increments, pause/resume, timeout precedence, restoration, WebSocket rollback and clocks, responsive Six commands, hybrid turn deadlines and a real dense worker using a tiny CPU checkpoint. Training and production evaluation need no restart. Start the new API or restart an existing Six/play adapter to load the new Python code.

@@ -40,7 +40,9 @@ The network cannot read a board whose stones, with four cells around them, span 
 
 `NeuralSearch(..., puct=c, urgency=u)` (actor and evaluation settings `puct` and `urgency`, 1.8 and 0.7 by default) selects below the root by PUCT instead of the improved policy: the move with the largest Q + c * P * sqrt(1 + N) / (1 + n), for prior P, n visits of the move and N of its node. A move without a value counts as its node's value less u * sqrt(the prior mass of the visited moves), so a visit goes to a new move only when the visited ones disappoint or its prior is large. The root's halving, the final choice and the policy target stay as they are. With `puct` 1.8 and `urgency` 0.7 checkpoint 565000 played as well as with the improved policy at 256 simulations (+11 ± 25 Elo, 332 pairs) and asked for 14 percent fewer evaluations.
 
-`configure(...)` changes these settings between searches.
+`NeuralSearch(..., round_barrier=True, in_flight=n)` has at most n evaluations pending at a time; 0, the default, sets no limit. The fewer are pending, the more each simulation knows of the ones before it, and the fewer positions one search offers a batch. The search of whole turns ([time-controls.md](time-controls.md#a-clocked-turn)) runs many searches at once, each with a small limit.
+
+`configure(...)` changes these settings between searches. On a running service `InferenceService.retarget(..., in_flight=n, keep=k)` sets the limit for a root and has its graph keep at most k expanded nodes of what it searched before.
 
 `milliseconds` is a cooperative cap checked between batches. `action` is `None` only when no simulation started.
 
