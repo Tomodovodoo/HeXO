@@ -5449,7 +5449,15 @@ class EngineTests(unittest.TestCase):
                                        hybrid_model_producers=2,historical_fraction=.5)
         settings = dense_config.ActorSettings(hybrid_scheduler=True,game_graph=192,hybrid_producers=4,
                                               hybrid_model_producers=2,historical_fraction=.5)
-        self.assertEqual(settings.hybrid_model_producers,2)
+        self.assertEqual(settings.producers,(4,2))
+
+    def test_search_threads_follow_the_machine_unless_they_are_set(self):
+        for processors, threads, share, historical in ((None, 2, 1, 1), (8, 4, 2, 1), (24, 12, 6, 3), (128, 16, 8, 4)):
+            with unittest.mock.patch('dense_config.os.cpu_count', return_value=processors):
+                self.assertEqual(dense_config.ActorSettings().producers, (threads, share))
+                self.assertEqual(dense_config.ActorSettings(historical_fraction=.5).producers, (threads, historical))
+        self.assertEqual(dense_config.ActorSettings(hybrid_producers=6).producers, (6, 3))
+        self.assertEqual(dense_config.ActorSettings(hybrid_producers=6, hybrid_model_producers=6).producers, (6, 6))
 
     def test_native_pause_waits_for_acknowledgement_unless_caller_sets_timeout(self):
         from hybrid_scheduler import InferenceService

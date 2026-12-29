@@ -643,10 +643,11 @@ class ActorEngine:
             raise ValueError('Resume the hybrid actor before stepping')
         if self.engine is None:
             s = self.settings
-            self.engine = HybridGames(self.slots,dynamic=True,producers=s.hybrid_producers,
+            producers, share = s.producers
+            self.engine = HybridGames(self.slots,dynamic=True,producers=producers,
                 quantum=s.hybrid_quantum,views=s.hybrid_views,depth=s.hybrid_depth,
                 cache=s.cache_positions,batch_size=s.leaf_batch,proof_workers=s.hybrid_proof_workers,
-                slice_ms=s.hybrid_proof_slice_ms,progress=self.progress,model_producers=s.hybrid_model_producers,
+                slice_ms=s.hybrid_proof_slice_ms,progress=self.progress,model_producers=share,
                 proof_budget=s.hybrid_proof_budget,proof_stamps=s.hybrid_proof_stamps,proof_floor=s.hybrid_proof_floor)
         finished = self.engine.step()
         self.account()

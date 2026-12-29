@@ -6,6 +6,7 @@ Run files and launch commands are documented in docs/dense-training.md.
 import argparse
 from dataclasses import dataclass, asdict, field, fields, replace
 import json
+import os
 from pathlib import Path
 import time
 
@@ -59,8 +60,11 @@ class ActorSettings:
     native_packing: bool = False # native crop packing/output decoding; requires native_feed
     hybrid_scheduler: bool = True # persistent native owners, one model-keyed inference queue; False: neural_search trees
     hybrid_round_barrier: bool = False # explicit root sets, drain only before halving
-    hybrid_producers: int = 4
-    hybrid_model_producers: int = 1 # producers splitting each model's actor slots, within hybrid_producers
+    # Threads that search, and how many of them split one model's games. 0 chooses (producers): half the logical processors,
+    # and half of those threads, so that a new network's games start while the last games of the old one finish. With
+    # historical games it is a quarter, which leaves room for two opponents.
+    hybrid_producers: int = 0
+    hybrid_model_producers: int = 0
     hybrid_quantum: int = 128
     hybrid_views: int = 1
     hybrid_depth: int = 8
@@ -184,6 +188,12 @@ class ActorSettings:
     cuda_graphs: bool = False  # reuse bounded CUDA graphs for frozen fused actor models
 
     @property
+    def producers(self):
+        """The threads that search and how many of them split one model's games."""
+        threads = self.hybrid_producers or min(16, max(2, (os.cpu_count() or 2)//2))
+        return threads, self.hybrid_model_producers or max(1, threads//(4 if self.historical_fraction else 2))
+
+    @property
     def graph_nodes(self):
         """Expanded nodes each game graph keeps: game_graph, or HYBRID_GAME_GRAPH for a hybrid actor at 0."""
         return self.game_graph or (HYBRID_GAME_GRAPH if self.hybrid_scheduler else 0)
@@ -198,7 +208,7 @@ class ActorSettings:
                 raise ValueError('deep_multiplier makes the deep search budget or graph cap overflow a native int')
         if self.hybrid_round_barrier and not self.hybrid_scheduler:
             raise ValueError('hybrid_round_barrier requires hybrid_scheduler')
-        if not 1 <= self.hybrid_producers <= 16 or not 4 <= self.hybrid_quantum <= 128 or not 1 <= self.hybrid_views <= 64 or not 1 <= self.hybrid_depth <= 32:
+        if not 0 <= self.hybrid_producers <= 16 or not 4 <= self.hybrid_quantum <= 128 or not 1 <= self.hybrid_views <= 64 or not 1 <= self.hybrid_depth <= 32:
             raise ValueError('Invalid hybrid scheduler producer, quantum, view or depth setting')
         if (not 0 <= self.hybrid_proof_workers <= 16 or not 1 <= self.hybrid_proof_floor <= 16
                 or not 0 < self.hybrid_proof_slice_ms <= 1000 or not 0 < self.hybrid_proof_budget <= 1):
@@ -208,9 +218,10 @@ class ActorSettings:
                      self.solver_deep_nodes,self.solver_leaf_nodes))):
             raise ValueError('hybrid_scheduler uses frontier slices instead of legacy solver budgets, PV checks or '
                              'certificate line rows; set hybrid_scheduler to false for those')
-        if not 1 <= self.hybrid_model_producers <= self.hybrid_producers:
+        producers, share = self.producers
+        if not 1 <= share <= producers:
             raise ValueError('hybrid_model_producers must lie between one and hybrid_producers')
-        if self.hybrid_scheduler and self.historical_fraction and self.hybrid_producers<2*self.hybrid_model_producers:
+        if self.hybrid_scheduler and self.historical_fraction and producers < 2*share:
             raise ValueError('Hybrid historical games require two models of producers within hybrid_producers')
         if self.hybrid_scheduler and (not 1<=self.games_in_flight<=1024 or not 1<=self.leaf_batch<=1024):
             raise ValueError('Hybrid game slots and inference batches must lie in [1, 1024]')
