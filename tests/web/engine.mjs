@@ -594,7 +594,8 @@ if (job.kind === 'encode') {
       terminate() {}
     }};
   const source = readFileSync(workerUrl, 'utf8').replace(/^import .*;\r?$/gm, '')
-    .replaceAll('import.meta.url', JSON.stringify(workerUrl.href));
+    .replaceAll('import.meta.url', JSON.stringify(workerUrl.href))
+    .replace('threatNodes: 64', `threatNodes: ${job.threatNodes ?? 64}`);
   runInNewContext(source, context);
   await context.onmessage({data: {type: 'load', options: {prefer: 'wasm'}}});
   if (job.adapter) {

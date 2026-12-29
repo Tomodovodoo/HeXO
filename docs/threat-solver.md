@@ -126,9 +126,15 @@ longest.
 
 ## Strength
 
-The same network with and without the solver, over paired openings with the games played out. The network is a small one
-that runs on the CPU and is weak at tactics, so a stronger one gains less. In these matches a leaf got 64 nodes for each
-side's win and 128 for defences.
+All matches use paired openings and play the games out. The intervals are 95 percent.
+
+With the six-block [strip network](strip-networks.md) the solver gains 115 ± 28 Elo at equal time (276 pairs). An RTX
+3070 Ti and eight search threads played 2.4 times as many self-play placements a second without the solver, so the side
+with it got 256 simulations and the other 616. The solver's side needed 0.41 times the evaluations. At equal simulations
+128 nodes instead of 64 were worth +22 ± 27 Elo (226 pairs) and 32 instead of 64 +3 ± 32 (130 pairs).
+
+A small network that runs on the CPU and is weak at tactics gains more. These matches are at equal simulations, and a leaf
+got 64 nodes for each side's win and 128 for defences.
 
 | Simulations | Elo (95 percent) | Pairs | Evaluations |
 | --- | ---: | ---: | ---: |
@@ -136,7 +142,7 @@ side's win and 128 for defences.
 | 256 | +342 ± 49 | 200 | -23% |
 | 2,048, as on the play page | +413 ± 82 | 100 | -30% |
 
-The parts of the budget are not worth the same. At 256 simulations with the same network:
+The parts of the budget are not worth the same. At 256 simulations with the small network:
 
 | Change | Elo | Search time |
 | --- | ---: | ---: |

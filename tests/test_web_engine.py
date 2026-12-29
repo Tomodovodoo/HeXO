@@ -813,8 +813,8 @@ console.log(JSON.stringify(out));"""
     def test_frontier_certificate_is_visible_before_the_first_stone_and_after_reload(self):
         from tests.test_tactical_proof import LATE_WIN
         history = [list(p) for p in LATE_WIN] + [[-1, -11]]
-        # One root node leaves the proof to the owner's frontier, whose records the turn returns.
-        found = node(dict(kind='worker-turn', adapter=True, history=history, simulations=512, nodes=1))
+        # One root node and no threat solver leave the proof to the owner's frontier, whose records the turn returns.
+        found = node(dict(kind='worker-turn', adapter=True, history=history, simulations=512, nodes=1, threatNodes=0))
         self.assertEqual(found['proof']['winner'], 0)
         self.assertGreater(len(found['pv']), 5)
         self.assertIn(dict(history=history, winner=0, plies=found['proof']['plies'], pv=found['pv']), found['proofs'])
@@ -1237,9 +1237,9 @@ class Bundle(unittest.TestCase):
 
     def test_browser_worker_native_proofs_return_checked_evidence(self):
         # Two open threes give a short checked win. This tests the worker's
-        # evidence handoff independently of how quickly WASM solves a long line.
+        # evidence handoff independently of how quickly WASM solves a long line. The tree's threat solver would win first.
         history = [[0,0],[0,8],[2,8],[1,0],[2,0],[4,8],[6,8],[0,1],[0,2],[8,8],[10,8]]
-        answer = node(dict(kind='worker-turn',history=history,simulations=4096,nodes=1,ms=2000,solverSlice=128,proofStamps=False))
+        answer = node(dict(kind='worker-turn',history=history,simulations=4096,nodes=1,ms=2000,solverSlice=128,proofStamps=False,threatNodes=0))
         self.assertTrue(answer['proofs'])
         self.assertEqual((answer['proof']['winner'], answer['proof']['turns']), (0, 2))
         self.assertTrue(answer['solved'])
@@ -1753,8 +1753,8 @@ class Bundle(unittest.TestCase):
         history = [[0, 0], [4, 0], [7, 0], [-2, 0], [-1, 0], [1, 0], [6, 0], [5, 0], [-1, -1],
                    [-3, 1], [-1, 1], [-2, -1], [-4, 0], [-3, 0], [0, -1], [-2, -3], [-2, -2],
                    [-2, 1], [-2, -5], [-3, -1], [-1, -3], [-5, 1], [0, -4], [-4, 1], [-4, -1], [-5, -1]]
-        # One root node leaves the proof to the owner's frontier.
-        turn = node(dict(kind='worker-turn', history=history, simulations=2048, nodes=1, solverSlice=64))
+        # One root node and no threat solver leave the proof to the owner's frontier.
+        turn = node(dict(kind='worker-turn', history=history, simulations=2048, nodes=1, solverSlice=64, threatNodes=0))
         self.assertEqual((turn['proof']['winner'], turn['value']), (0, 0.))
         self.assertLess(turn['actual_completed'], 2048)
         self.assertGreater(turn['scheduler'][0]['proof']['installed'], 0)
