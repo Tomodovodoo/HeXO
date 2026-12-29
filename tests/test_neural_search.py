@@ -1939,7 +1939,7 @@ class HybridScheduler(unittest.TestCase):
         import time
         from neural_search import bind, ptr
         bind('hxgp_groups', C.c_int, ptr)
-        bind('hxgp_group', C.c_int, ptr, C.c_int, ptr)
+        bind('hxgp_shape', C.c_int, ptr, C.c_int, ptr)
         bind('hxgp_decode', C.c_int, ptr, C.c_int, C.c_int, C.c_int, ptr, C.c_int64)
         bind('hxgp_outputs', C.c_int, ptr, ptr)
         bind('hxgp_free', None, ptr)
@@ -1977,10 +1977,10 @@ class HybridScheduler(unittest.TestCase):
                 models.add(model.value)
                 value = .25 if model.value==0 else -.5
                 for group in range(native.hxgp_groups(snapshot)):
-                    size = np.empty(2, np.int64)
-                    self.assertTrue(native.hxgp_group(snapshot, group, size.ctypes.data))
-                    side, rows = map(int,size)
-                    output = np.zeros((rows,side*side+2), np.float32)
+                    shape = np.empty(3, np.int64)
+                    self.assertTrue(native.hxgp_shape(snapshot, group, shape.ctypes.data))
+                    height, width, rows = map(int,shape)
+                    output = np.zeros((rows,height*width+2), np.float32)
                     output[:,-1] = 2*np.arctanh(value)
                     self.assertTrue(native.hxgp_decode(snapshot, group, 0, rows, output.ctypes.data, output.size))
                 outputs = (ptr*4)()

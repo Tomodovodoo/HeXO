@@ -99,15 +99,11 @@ int main(){
   assert(t.root->expanded && t.root->exact_winner==0);
   const int edge=t.root->find(second);assert(edge>=0 && t.root->state(edge).eligible && t.root->state(edge).exact_winner==0);
  }
- // A node released between evictions, as an archive discard does, still has
- // its expired index entries swept by the next evict within the store limit.
+ // A discarded node leaves every index at once, also outside an eviction as when the archive discards it.
  {gumbel::Tree t(29);assert(hxg_share(&t,64));t.root_at({{0,0},{1,0}});t.root_at({});
-  auto key=gumbel::keys(std::vector<Cell>{{0,0},{1,0}}).second;
-  auto expired=[&]{return std::count_if(t.nodes.begin(),t.nodes.end(),[](const auto& e){return e.second.expired();});};
-  {auto node=t.store.at(key);t.store.erase(key);t.discard(node);}
-  assert(expired()==1 && t.store.size()<=t.limit);
-  t.evict();assert(expired()==0 && !t.nodes.contains(key) && t.state->swept==t.state->released);
-  t.evict();assert(t.state->swept==t.state->released);
+  const auto [position,context]=gumbel::keys(std::vector<Cell>{{0,0},{1,0}});assert(t.nodes.contains(context) && t.positions.contains(position) && !t.state->continuations.empty());
+  {auto node=t.store.at(context);t.store.erase(context);t.discard(node);}
+  assert(!t.nodes.contains(context) && !t.positions.contains(position) && t.state->continuations.empty());
  }
  // Stored continuations reconnect through both legal orders of a turn, but
  // rule-position identity alone cannot alias different neural turn inputs.
@@ -443,7 +439,7 @@ int main(){
   }}
  // A longer proof from a shared child never loosens a tighter proof already on an incoming edge.
  {gumbel::Tree t(0);t.graph=true;auto p=std::make_shared<gumbel::Node>(),c=std::make_shared<gumbel::Node>();
-  p->player=0;c->player=1;c->expanded=true;expand(*p,row(1));p->work(0).child=c;p->verdict(0,{0,3,true});c->parents.push_back(p);
+  p->player=0;c->player=1;c->expanded=true;expand(*p,row(1));p->work(0).child=c;p->verdict(0,{0,3,true});c->parents.push_back(p.get());
   c->exact_winner=0;c->distance=9;t.propagate(*c,nullptr);
   assert(p->state(0).distance==3 && p->state(0).bound);}
  // MCGS backup: a node's value is recomputed from its edges' visits and its children's current values; a playout
@@ -459,8 +455,8 @@ int main(){
   auto r=std::make_shared<gumbel::Node>(),a=std::make_shared<gumbel::Node>(),b=std::make_shared<gumbel::Node>(),c=std::make_shared<gumbel::Node>();
   r->player=0;a->player=b->player=1;c->player=0;c->expanded=true;c->n=1;c->q=.2;
   expand(*r,row(2));r->work(0).child=a;r->work(1).child=b;
-  for(auto x:{a,b}){expand(*x,row(1));auto& e=x->work(0);e.child=c;e.visits=1;c->parents.push_back(x);t.refresh(*x);}
-  a->parents.push_back(r);b->parents.push_back(r);
+  for(auto x:{a,b}){expand(*x,row(1));auto& e=x->work(0);e.child=c;e.visits=1;c->parents.push_back(x.get());t.refresh(*x);}
+  a->parents.push_back(r.get());b->parents.push_back(r.get());
   assert(std::abs(b->q+.1)<1e-12);
   c->exact_winner=0;c->distance=1;
   gumbel::Path p;p.leaf=c.get();p.edges={{r.get(),0},{a.get(),0}};for(auto [n,i]:p.edges)++n->work(i).pending;t.backup(p,1);
@@ -546,6 +542,18 @@ int main(){
   for(int i=0;i<3;++i){auto& e=m.work(i);e.visits=i<2?2:9;e.sum=i==0?1.:-1.;}
   m.verdict(2,{1,-1,false,false});
   auto r=tree.transformed(m);assert(std::abs(r[0]-5.2)<1e-10 && std::abs(r[1])<1e-12);}
+ // The search's own exp and log follow the library's over the ranges it uses.
+ {std::mt19937_64 rng(3);std::uniform_real_distribution<float> power(-80,80);
+  for(int i=0;i<20000;++i){const float x=power(rng),y=std::exp(x);
+   const auto e=fastmath::exp(fastmath::Floats{x,x/9,0,-x/90}),l=fastmath::log(fastmath::Floats{y,1+x/1e6f,1,1-std::ldexp(1.f,-24)});
+   assert(std::abs(e[0]/y-1)<1e-5 && std::abs(e[1]/std::exp(x/9)-1)<1e-6 && e[2]==1);
+   assert(std::abs(l[0]-std::log(y))<=2e-7*std::max(1.f,std::abs(x)) && std::abs(l[1]-std::log1p(double(1+x/1e6f)-1))<1e-11+2e-7*std::abs(x/1e6) && l[2]==0 && l[3]<0);}}
+ // The root's Gumbel noise: its mean, its variance and its tails, drawn anew for every search.
+ {gumbel::Tree t(11);t.gumbel_scale=2;t.root_edges.assign(200001,{});t.draw_gumbels();
+  double mean=0,square=0;int below=0,above=0;for(const auto& e:t.root_edges){const double x=e.gumbel/2;mean+=x;square+=x*x;below+=x<0;above+=x>4;}
+  const double n=double(t.root_edges.size());mean/=n;
+  assert(std::abs(mean-.5772)<.012 && std::abs(square/n-mean*mean-1.6449)<.04 && std::abs(below/n-.3679)<.005 && std::abs(above/n-.01815)<.0015);
+  const auto first=t.root_edges;t.draw_gumbels();int same=0;for(size_t i=0;i<first.size();++i)same+=first[i].gumbel==t.root_edges[i].gumbel;assert(same<100);}
  // Final selection excludes eliminated actions despite a larger stale score.
  tree.root->value=0;expand(*tree.root,{{0,1},{1,1}},{100,0});
  tree.prepare_root();tree.root_edges[0].epoch=1;tree.root_edges[1].epoch=4;
