@@ -194,6 +194,28 @@ class Network(unittest.TestCase):
                 for a, b in zip(got, want):
                     self.assertLess(float((a.float()-b.float()).norm()/b.float().norm()), .01)
 
+    @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
+    def test_training_kernels_use_the_weights_of_the_last_update(self):
+        """The strips of a training step share packed weights, which an update has to renew."""
+        torch.manual_seed(1)
+        model = hexnet2.HexNet2(hexnet2.Config(64, 2, '1', policy_hidden=32, value_hidden=32), 'fused').cuda()
+        optimiser, cpu = strip_learn.Muon(model), full_strip(self.planes)
+        strip = hexstrip.Strip(hexstrip.Layout([25]*len(self.planes), 25, 'cuda'), cpu.codes.cuda())
+        inside = strip.mask.bool()
+
+        def outputs(kernels):
+            out = model.set_kernels(kernels).heads(strip)
+            return torch.cat((out['spatial'][inside].flatten(), out['value'].flatten()))
+        for _ in range(4):
+            for p in model.parameters():
+                p.grad = None
+            before = outputs('fused')
+            (before-1).square().mean().backward()
+            optimiser.step(.05, .05, 0.)
+            got, want = outputs('fused'), outputs('reference')
+            self.assertGreater(float((want-before).norm()/want.norm()), .1)    # the update shows
+            self.assertLess(float((got-want).norm()/want.norm()), .03)
+
 
 class Data(unittest.TestCase):
     @classmethod

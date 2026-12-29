@@ -443,6 +443,8 @@ class Muon:
         for group in self.vectors.param_groups:
             group['lr'], group['weight_decay'] = vector_lr, weight_decay if group['decay'] else 0.
         self.vectors.step()
+        # The fused AdamW leaves the version counters as they are, by which hexstrip.kept knows that its packed weights are old.
+        torch.autograd.graph.increment_version([p for group in self.vectors.param_groups for p in group['params']])
 
     def state_dict(self):
         return dict(buffers={f'{m}x{n}': b for (m, n), b in self.buffers.items()}, vectors=self.vectors.state_dict())
