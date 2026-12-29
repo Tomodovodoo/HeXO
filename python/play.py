@@ -38,7 +38,7 @@ from notation_v2 import Study, StudyRecord, dumps as dumps_v2, position_key as n
 from notation import NotationConflict, dumps, loads
 from process_tree import TreeProcess
 from time_control import Clock, TimeControl, duration, milliseconds
-from timed_engine import saved_ids
+from timed_engine import PUCT, saved_ids
 
 ROOT = Path(__file__).resolve().parents[1]
 # Bubble's levels are work per stone (`simulations`, the hybrid owner's completed simulations) and root query nodes,
@@ -68,7 +68,6 @@ TURN_MS = dict(GPU=dict(lightning=120, quick=150, standard=300, strong=480, deep
 # How a Bubble search spends its simulations (see `search`, docs/play.md), in slices of `quantum`. Up to `most` a stone they
 # all compare the position's best moves, and a visit knows nearly all before it. A larger search keeps a GPU busy: `views`
 # positions at once, root candidates drawn anew for each slice, a whole halving round in flight. A CPU gains nothing by it.
-PUCT = dict(puct=1.8, urgency=.7)
 FOCUSED = dict(most=dict(cuda=1024, cpu=65536), quantum=128, views=1, samples=8,
                tree=dict(PUCT, round_barrier=False, gumbel_scale=0.))
 WIDE = dict(quantum=32, views=8, samples=16, tree=dict(PUCT, round_barrier=True, gumbel_scale=1.))
