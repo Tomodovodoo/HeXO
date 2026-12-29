@@ -54,6 +54,7 @@ struct Target {
     int32_t far_cells;        // legal cells outside the box
     int32_t remaining;        // placements left this turn
     int32_t cells;            // height*width
+    int32_t x, y;             // the box's first cell in the request's symmetry
 };
 
 int player_at(int64_t t) { return int(((t+1)/2) & 1); }
@@ -224,7 +225,7 @@ API void hxr_render(const Store *s, const Request *requests, int n, const int32_
         const int me = player_at(t), remaining = remaining_at(t), w = stride[i], winner = s->winner[requests[i].game];
         Target &out = targets[i];
         std::memset(&out, 0, sizeof out);
-        out.remaining = remaining, out.cells = b.height*b.width;
+        out.remaining = remaining, out.cells = b.height*b.width, out.x = b.x0, out.y = b.y0;
         uint8_t *code = codes+first[i], *later = when+first[i];
         std::memset(code, 0, size_t(b.height+1)*w), std::memset(later, 0, size_t(b.height+1)*w);
         const auto inside = [&](int x, int y) { return x >= b.x0 && x < b.x0+b.width && y >= b.y0 && y < b.y0+b.height; };

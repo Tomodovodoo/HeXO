@@ -12,8 +12,10 @@ averaged weights to RUN/checkpoints/<step>.pt, which hexnet.load_model reads. re
 games to the store at any time; the next cycle sees them.
 
 `init` also saves the network it started from as RUN/teacher.pt. Parts with a `teacher` weight learn its policy instead
-of a stored search: dense targets for any position, which carry a grown network over to smaller boards and keep its
-policy while few good searches are at hand.
+of a stored search, and its value beside the result: dense targets for any position, which carry a grown network over to
+smaller boards and keep what it knows while few good searches are at hand. The teacher sees the position in another
+symmetry than the student, whose best answer is then the teacher's mean over the symmetries. On 300 searched positions that
+mean was closer to the searches than a single view, by 0.02 nats, and single values differed between symmetries by 0.03.
 """
 import argparse
 import contextlib
@@ -44,7 +46,7 @@ LINE = 128    # replay's code bit of the six that ended the game
 class Part:
     """A share of every batch: trainable positions of the sources matching `source`, with (True), without (False) or with
     and without (None) a search policy. `policy`, `teacher` and `value` scale the losses against the search policy, the
-    teacher's policy and the values for its rows; `surprise` is the part of the sampling weight that follows the search's
+    teacher and the values for its rows; `surprise` is the part of the sampling weight that follows the search's
     surprise instead of being uniform. `newest` limits the part to the positions stored last; 0 takes all."""
     source: str
     share: float
@@ -95,6 +97,7 @@ class Settings:
     averages: float = .4          # each of the three temporal value averages
     occupancy: float = .5         # per position the cell losses of four maps, summed over empty cells and divided by 100
     line: float = .5
+    teacher_value: float = 1.
 
 
 # Data
@@ -137,12 +140,17 @@ class Item:
     weights: np.ndarray
 
 
+def symmetries(store, rows, rng):
+    """[2, positions]: a tight symmetry for the board of every position and, independently, one for its lesson."""
+    return np.stack([store.tighten(rows, k) for k in rng.integers(0, 12, (2, len(rows)))])
+
+
 def render(store, rows, symmetry, weights, margin, lesson_margin, max_cells):
     taught = np.flatnonzero(weights[:, 2])
-    lessons = store.render(rows[taught], symmetry[taught], margin=lesson_margin, max_cells=max_cells) if len(taught) else []
+    lessons = store.render(rows[taught], symmetry[1, taught], margin=lesson_margin, max_cells=max_cells) if len(taught) else []
     for b in lessons:
         b.index = taught[b.index]
-    return Item(store.render(rows, symmetry, margin=margin, max_cells=max_cells), lessons, weights)
+    return Item(store.render(rows, symmetry[0], margin=margin, max_cells=max_cells), lessons, weights)
 
 
 class Feed:
@@ -160,7 +168,7 @@ class Feed:
 
     def batch(self, step):
         rows = np.concatenate([e.take(step*n, n) for e, n in zip(self.epochs, self.counts.tolist())])
-        symmetry = self.store.tighten(rows, np.random.default_rng((self.s.seed, 1 << 20, step)).integers(0, 12, len(rows)))
+        symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)))
         weights = self.weights.copy()
         weights[:, 0] *= self.store.trust[rows]
         return render(self.store, rows, symmetry, weights, *self.margins, self.s.max_cells)
@@ -213,40 +221,64 @@ class Batch:
         self.value, self.value_weight = move(t['value']), move(t['value_weight'])
         self.far_cells, self.remaining = move(t['far_cells']), move(t['remaining'])
         self.policy_scale, self.value_scale, self.taught = (move(weights[boards.index, k]) for k in range(3))
-        self.lesson = None if guide is None else guide(self.strip, move(boards.index))
+        self.lesson = None if guide is None else guide(self.strip, boards)
 
 
-def cell_softmax(logits, strip):
-    """Probabilities over the legal cells of each board, fp32 [N]."""
+def cell_softmax(logits, strip, far, far_cells):
+    """The policy of each board, fp32: probabilities of its legal cells [N] and of all legal cells outside together
+    [samples], whose logit is `far` where there are any."""
     sample, samples = strip.layout.sample, strip.layout.samples
     logits = logits.float().masked_fill((strip.codes & LEGAL).eq(0), -math.inf)
-    top = torch.full((samples,), -math.inf, device=logits.device).index_reduce(0, sample, logits, 'amax')
-    p = (logits-top[sample]).exp().nan_to_num(0.)    # boards without legal cells
-    return p/torch.zeros(samples, device=p.device).index_add(0, sample, p).clamp_min(1e-30)[sample]
+    far = far.float().masked_fill(far_cells.eq(0), -math.inf)
+    top = far.index_reduce(0, sample, logits, 'amax')
+    inside, outside = (logits-top[sample]).exp(), (far-top).exp()
+    total = outside.index_add(0, sample, inside)
+    return inside/total[sample], outside/total
+
+
+@functools.lru_cache(None)
+def turns():
+    """[12, 12, 2, 2]: (x, y) of a cell under symmetry i times turns()[i, j] is its (x, y) under symmetry j."""
+    m = replay.symmetries().reshape(12, 2, 2)
+    return np.rint(np.linalg.inv(m)).astype(np.int64)[:, None] @ m
 
 
 @torch.no_grad()
-def teach(teacher, item, inset, device):
-    """The teacher's policy for the positions of an Item, whose lessons draw `inset` more cells on every side: a function
-    (strip, positions) -> (its probabilities on the cells of a strip [N], its mass on legal cells outside [samples])."""
+def teach(teacher, item, device):
+    """The teacher's judgement of the positions of an Item: a function (strip, boards) -> (its probabilities on the cells of
+    the Boards drawn in a strip [N], its mass on legal cells outside them [samples], its value [samples]). The lessons may
+    show a position in another symmetry and with another margin than the boards."""
     if not item.lessons:
         return None
-    move, size = mover(device), len(item.weights)
-    first, stride, begin, parts = np.zeros(size, np.int64), np.zeros(size, np.int64), 0, []
+    move, size, begin, cells = mover(device), len(item.weights), 0, []
+    place = np.zeros((size, 7), np.int64)    # of a position's lesson: symmetry, x, y, width, height, stride, first cell
+    outside, value = (torch.zeros(size, device=device) for _ in range(2))
     for b in item.lessons:
-        strip = Strip(Layout(b.heights, b.width, device), move(b.codes), move(b.targets['cells'].astype(np.float32)))
-        parts.append(cell_softmax(teacher.heads(strip, policy_only=True)['spatial'][:, 0], strip))
-        first[b.index], stride[b.index] = begin+(np.cumsum(b.heights)-b.heights)*b.width, b.width
+        t, index = b.targets, move(b.index)
+        strip = Strip(Layout(b.heights, b.width, device), move(b.codes), move(t['cells'].astype(np.float32)))
+        out, far_cells = teacher.heads(strip, policy_only=True), move(t['far_cells'])
+        inside, far = cell_softmax(out['spatial'][:, 0], strip, out['far'][:, 0], far_cells)
+        cells.append(inside)
+        outside[index], value[index] = far/far_cells.clamp_min(1), out['value'][:, 0].float().sigmoid()
+        rows = b.heights-1    # without the padding
+        place[b.index] = np.stack((b.symmetry, t['x'], t['y'], t['cells']//rows, rows, np.full(len(t), b.width),
+                                   begin+(np.cumsum(b.heights)-b.heights)*b.width), 1)
         begin += len(b.codes)
-    flat, first, stride = torch.cat(parts), move(first), move(stride)
+    cells = torch.cat(cells)
 
-    def lesson(strip, index):
-        layout, p = strip.layout, torch.arange(len(strip), device=device)
-        sample, row, column = layout.sample, layout.rows[p//layout.width, 3], p % layout.width
-        taught = (strip.codes & LEGAL).ne(0) & (stride[index] > 0)[sample]
-        at = first[index][sample]+(row+inset)*stride[index][sample]+column+inset
-        inside = torch.where(taught, flat[torch.where(taught, at, 0)], 0)
-        return inside, (1-torch.zeros(layout.samples, device=device).index_add(0, sample, inside)).clamp_min(0)
+    def lesson(strip, boards):
+        layout, t, at, index = strip.layout, boards.targets, place[boards.index], move(boards.index)
+        turn = turns()[boards.symmetry, at[:, 0]]
+        corner = (np.stack((t['x'], t['y']), 1)[:, None] @ turn)[:, 0]-at[:, 1:3]    # the board's first cell on the lesson's
+        p = torch.arange(len(strip), device=device)
+        x, y, xx, xy, yx, yy, width, height, stride, first = move(
+            np.concatenate((corner, turn.reshape(-1, 4), at[:, 3:]), 1).astype(np.int32))[layout.sample].unbind(1)
+        column, row = p % layout.width, layout.rows[p//layout.width, 3]
+        x, y = x+column*xx+row*yx, y+column*xy+row*yy
+        drawn = (x >= 0) & (x < width) & (y >= 0) & (y < height)
+        inside = torch.where(drawn, cells[torch.where(drawn, first+y*stride+x, 0)], outside[index][layout.sample])
+        inside = torch.where((strip.codes & LEGAL).ne(0) & (stride > 0), inside, 0)
+        return inside, (1-torch.zeros(layout.samples, device=device).index_add(0, layout.sample, inside)).clamp_min(0), value[index]
     return lesson
 
 
@@ -277,10 +309,12 @@ def objective(out, b, s):
                              + torch.where(far_soft > 0, far[:, 3].clamp_min(-1e9), 0)*far_soft)/mass
     own = b.weight[:, 0]*b.policy_scale
 
-    # The divergence of the policy, and of the soft one, from the teacher's, softened as the stored searches are.
+    # The divergences of the policy, the soft one and the value from the teacher's, softened as the stored searches are.
     lessons = {}
     if b.lesson is not None:
-        target, rest = b.lesson
+        target, rest, judged = b.lesson
+        lessons['teacher_value'] = (F.binary_cross_entropy_with_logits(out['value'][:, 0].float(), judged, reduction='none')
+                                    - torch.special.entr(judged)-torch.special.entr(1-judged)), b.taught, s.teacher_value
         rest = torch.where(b.far_cells > 0, rest, 0)
         for name, column in (('teacher', 0), ('teacher_soft', POLICIES.index('soft'))):
             if column:
@@ -427,7 +461,7 @@ class Learner:
         print(json.dumps(dict(step=self.at, **values)), flush=True)
 
     def batches(self, item):
-        guide = teach(self.teacher, item, self.margins[1]-self.margins[0], self.device)
+        guide = teach(self.teacher, item, self.device)
         for boards in item.boards:
             yield Batch(boards, item.weights, self.device, guide)
 
@@ -504,8 +538,8 @@ class Learner:
             for k in range(0, len(rows), s.batch):
                 part_rows = rows[k:k+s.batch]
                 weights = np.repeat(np.array([[1, 1, self.teacher is not None]], np.float32), len(part_rows), 0)
-                symmetry = store.tighten(part_rows, rng.integers(0, 12, len(part_rows)))
-                for b in self.batches(render(store, part_rows, symmetry, weights, *self.margins, s.max_cells)):
+                item = render(store, part_rows, symmetries(store, part_rows, rng), weights, *self.margins, s.max_cells)
+                for b in self.batches(item):
                     heads = model.heads(b.strip)
                     for name, (total, weight) in {**objective(heads, b, s)[1], **quality(heads, b)}.items():
                         a = sums.setdefault(name, [0., 0.])
@@ -532,7 +566,7 @@ def quality(out, b):
     p = out['value'].float().sigmoid()
     lesson = {}
     if b.lesson is not None:
-        inside, rest = (v.clamp_min(1e-9).log() for v in b.lesson)
+        inside, rest = (v.clamp_min(1e-9).log() for v in b.lesson[:2])
         cross = -torch.zeros(b.samples, device=logits.device).index_add(0, owner, prob*inside[b.entry_cell])-b.far[:, 0]*rest
         lesson = dict(teacher_policy=((cross*has).sum(), has.sum()))
     return lesson | dict(target_entropy=((entropy*has).sum(), has.sum()), best_move=((agree*has).sum(), has.sum()),

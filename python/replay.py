@@ -36,7 +36,7 @@ HORIZONS = (4., 12., 36.)    # mean look-ahead of the temporal value averages in
 REQUEST = np.dtype([('ply', '<i8'), ('game', '<i4'), ('symmetry', '<i4')])
 SIZE = np.dtype([('height', '<i4'), ('width', '<i4'), ('entries', '<i4', 3)])
 TARGET = np.dtype([('far', '<f4', 3), ('weight', '<f4', 3), ('value', '<f4', 4), ('value_weight', '<f4', 4), ('known', '<f4', 3),
-                   ('far_cells', '<i4'), ('remaining', '<i4'), ('cells', '<i4')])
+                   ('far_cells', '<i4'), ('remaining', '<i4'), ('cells', '<i4'), ('x', '<i4'), ('y', '<i4')])
 
 
 class _Store(C.Structure):
@@ -340,7 +340,7 @@ class Store:
             e = slice(entry[3*a], entry[3*b])
             out.append(Boards(order[a:b], sizes['height'][a:b]+1, int(stride[a]), codes[first[a]:first[b]], when[first[a]:first[b]],
                               entry_cell[e]-first[a], entry_prob[e], np.repeat(np.arange(3*(b-a)), sizes['entries'][a:b].reshape(-1)),
-                              targets[a:b]))
+                              targets[a:b], requests['symmetry'][a:b]))
             a = b
         return out
 
@@ -357,6 +357,7 @@ class Boards:
     entry_prob: np.ndarray    # float32 [entries]
     entry_head: np.ndarray    # int64 [entries] sample*3 + index into HEADS
     targets: np.ndarray       # TARGET [samples]
+    symmetry: np.ndarray      # [samples] that each is drawn with
 
 
 def main():
