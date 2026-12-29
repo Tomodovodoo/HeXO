@@ -1,5 +1,6 @@
 #include "hexo.hpp"
 #include "gumbel_feed.hpp"
+#include "thread_error.hpp"
 #include "gumbel_parallel.hpp"
 #include "fastmath.hpp"
 #include <algorithm>
@@ -20,7 +21,6 @@
 #include <cstdio>
 #endif
 
-namespace gumbel { extern thread_local std::string error; }
 extern "C" {
 int hxg_next(void*);
 int hxg_history(void*,int,int64_t*);

@@ -2,6 +2,7 @@
 #include "hexo.cpp"
 #include "fastmath.hpp"
 #include "gumbel_feed.hpp"
+#include "thread_error.hpp"
 #include <atomic>
 #include <memory>
 #include <memory_resource>
@@ -1397,7 +1398,7 @@ struct Tree {
   }
  }
 };
-thread_local std::string error;
+constinit thread_local Message error;
 // The board's twelve orientations: three-axis rotations by k%6 sixths, of the mirrored board for k>=6.
 struct Orientation {int qq,qr,rq,rr;Cell operator()(Cell c)const {return {c.q*qq+c.r*qr,c.q*rq+c.r*rr};}};
 constexpr std::array<Orientation,12> orientations=[]{

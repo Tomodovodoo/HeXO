@@ -4,6 +4,7 @@
 #include <cassert>
 #include <iostream>
 #include <functional>
+#include <thread>
 static feeding::PredictionPtr evaluation(std::vector<float> logits){
  auto p=std::make_shared<feeding::Prediction>();p->logits=std::move(logits);p->complete();return p;
 }
@@ -465,6 +466,12 @@ int main(){
   fulfill(view,view.request());Cell action=view.root->action(0);view.priority={action};view.defence[action]=2.;view.hold=true;
   view.advance(action);view.root_at({{0,0}});
   assert(view.hold && view.priority==std::vector<Cell>{action} && view.defence.at(action)==2. && view.budget==8);
+ }
+ // A native thread that reported an error can end without harm (thread_error.hpp).
+ for(int round=0;round<250;++round){
+  std::vector<std::thread> threads;
+  for(int i=0;i<8;++i)threads.emplace_back([]{[[maybe_unused]] void* batch=hxgp_new_rect(nullptr,nullptr,0,0);assert(!batch && std::strlen(hxg_error())>15);});
+  for(auto& thread:threads)thread.join();
  }
  std::cout<<"Exhaustive backup signs and partial proof trees, sequential-halving schedule and mixed-Q transform passed\n";
 }

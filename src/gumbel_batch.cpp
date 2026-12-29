@@ -1,5 +1,6 @@
 #include "hexo.hpp"
 #include "gumbel_feed.hpp"
+#include "thread_error.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,7 +12,6 @@
 #include <string>
 #include <vector>
 
-namespace gumbel { extern thread_local std::string error; }
 extern "C" int hxg_encode(void*,int,uint8_t*,int,int64_t*,int64_t*);
 extern "C" int hxg_encode_rect(void*,int,uint8_t*,int,int64_t*,int64_t*);
 extern "C" int hxg_legal(void*,int,int64_t*);

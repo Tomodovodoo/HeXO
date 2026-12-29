@@ -8,6 +8,7 @@
 // The driver library is resolved at run time: building needs no CUDA toolkit, and hosts without a GPU only fail when
 // they construct an engine.
 #include "hexo.hpp"
+#include "thread_error.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -22,7 +23,6 @@
 #include <dlfcn.h>
 #endif
 
-namespace gumbel { extern thread_local std::string error; }
 extern "C" int hxgp_rows(void*);
 extern "C" const uint8_t* hxgp_crop(void*,int,int*);
 extern "C" int hxgp_crop_decode(void*,int,const float*,float,float);
