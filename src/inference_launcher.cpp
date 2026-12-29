@@ -1,17 +1,26 @@
-// Keeps an inference service running without the interpreter: one thread takes batches from the broker and launches them
-// on their model's flat engine, a second one waits for them in order, decodes them and hands their predictions back. So
-// packing, forward and decoding overlap, and none of them waits for a lock that Python threads pass around.
+// Keeps an inference service running without the interpreter. As many threads as the broker lets batches fly at once
+// each take a batch, launch it on its model's flat engine, wait for it, decode it and hand its predictions back. So one
+// packs or decodes while the device computes for another, and none waits for a lock that Python threads pass around or
+// for another launcher thread to wake up, which takes long on a busy machine.
 #include "hexo.hpp"
 #include "thread_error.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 extern "C" {
 int hxb_take_rows(void*,int,double,uint64_t*,int*,void**);
@@ -24,64 +33,57 @@ void hxgp_free(void*);
 }
 
 namespace launching {
+using Clock=std::chrono::steady_clock;
 // Computes and completes a batch that has no engine or a board too wide for its kernels: 1, or 0 when it failed.
 using Fallback=int(*)(uint64_t token,int model,void* batch,int rows);
-struct Flight { uint64_t token;void *engine,*batch;int id; };
 
 class Launcher {
- void* const broker;const int limit;const Fallback fallback;
- std::mutex mutex;std::condition_variable wake;
- std::vector<void*> engines;std::deque<Flight> flights;
- bool halted=false,landed=false;   // `landed`: no flight will follow
- std::string failure;uint64_t batches=0,full=0;
- std::thread launcher,collector;
+ void* const broker;const int limit,flights;const Fallback fallback;
+ std::mutex mutex,modules;std::condition_variable wake;
+ std::vector<void*> engines;bool halted=false;std::string failure;uint64_t batches=0,full=0;
+ std::vector<std::thread> threads;
 
  void fail(const std::string& message){
   {std::lock_guard lock(mutex);if(failure.empty())failure=message.empty()?"The inference launcher failed":message;halted=true;}
   wake.notify_all();hxb_cancel(broker);
  }
- void launch(){
-  for(;;){
-   uint64_t token=0;int model=0;void *batch=nullptr,*engine=nullptr;
-   {std::lock_guard lock(mutex);if(halted)break;}
-   const int rows=hxb_take_rows(broker,limit,2.,&token,&model,&batch);
-   if(rows<0){fail(gumbel::error);break;}
-   if(!rows){std::unique_lock lock(mutex);wake.wait_for(lock,std::chrono::milliseconds(1),[&]{return halted;});continue;}
-   {std::lock_guard lock(mutex);++batches;full+=rows==limit;if(size_t(model)<engines.size())engine=engines[model];}
-   const int id=engine?hxf_submit(engine,batch):-1;
-   if(id>0){std::lock_guard lock(mutex);flights.push_back({token,engine,batch,id});}
-   else {
-    std::string message;if(!id)message=gumbel::error;
-    const bool done=id<0 && fallback(token,model,batch,rows);
-    hxgp_free(batch);if(!done){hxb_abort(broker,token);fail(message);break;}
-   }
-   wake.notify_all();
-  }
-  {std::lock_guard lock(mutex);landed=true;}wake.notify_all();
+ bool compute(void* engine,uint64_t token,int model,void* batch,int rows){
+  const int flight=engine?hxf_submit(engine,batch):-1;
+  if(flight<0){std::lock_guard lock(modules);return fallback(token,model,batch,rows)!=0;}
+  return flight && hxf_collect(engine,flight,1) && hxb_complete_rows(broker,token,batch);
  }
- void collect(){
+ void run(){
+#ifdef _WIN32
+  // Every search waits for these threads, which sleep most of the time.
+  SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
+#endif
   for(;;){
-   Flight flight;bool usable;
-   {std::unique_lock lock(mutex);wake.wait(lock,[&]{return !flights.empty() || landed;});
-    if(flights.empty())return;
-    flight=flights.front();flights.pop_front();usable=failure.empty();}
-   if(!hxf_collect(flight.engine,flight.id,usable) || !usable || !hxb_complete_rows(broker,flight.token,flight.batch)){
-    if(usable)fail(gumbel::error);
-    hxb_abort(broker,flight.token);
+   {std::lock_guard lock(mutex);if(halted)return;}
+   uint64_t token=0;int model=0;void *batch=nullptr,*engine=nullptr;
+   const auto began=Clock::now();const int rows=hxb_take_rows(broker,limit,2.,&token,&model,&batch);
+   if(rows<0){fail(gumbel::error);return;}
+   if(!rows){
+    // The broker returns before the wait is over while the service is paused, cancelled or done.
+    if(Clock::now()-began<std::chrono::milliseconds(1)){std::unique_lock lock(mutex);wake.wait_for(lock,std::chrono::milliseconds(1),[&]{return halted;});}
+    continue;
    }
-   hxgp_free(flight.batch);
+   {std::lock_guard lock(mutex);++batches;full+=rows==limit;if(size_t(model)<engines.size())engine=engines[model];}
+   gumbel::error="";
+   if(compute(engine,token,model,batch,rows)){hxgp_free(batch);continue;}
+   const std::string message=gumbel::error;
+   hxb_abort(broker,token);hxgp_free(batch);fail(message);return;
   }
  }
 
 public:
- Launcher(void* broker_,int limit_,Fallback fallback_):broker(broker_),limit(limit_),fallback(fallback_){}
+ Launcher(void* broker_,int limit_,int flights_,Fallback fallback_):broker(broker_),limit(limit_),flights(flights_),fallback(fallback_){}
  ~Launcher(){stop();}
- void start(){launcher=std::thread([this]{launch();});collector=std::thread([this]{collect();});}
- // Lands every flight and joins both threads.
+ void start(){for(int i=0;i<flights;++i)threads.emplace_back([this]{run();});}
+ // Lands every flight and joins the threads.
  void stop(){
   {std::lock_guard lock(mutex);halted=true;}wake.notify_all();
-  if(launcher.joinable())launcher.join();
-  if(collector.joinable())collector.join();
+  for(auto& t:threads)t.join();
+  threads.clear();
  }
  void engine(int model,void* pointer){
   std::lock_guard lock(mutex);if(model<0)throw std::runtime_error("Invalid model of an inference launcher");
@@ -94,8 +96,9 @@ public:
 }
 
 extern "C" {
-// A launcher for batches of at most `limit` rows. The broker, the engines and the fallback must outlive it.
-HX_API void* hxl_new(void* broker,int limit,launching::Fallback fallback){return new launching::Launcher(broker,limit,fallback);}
+// A launcher for batches of at most `limit` rows, `flights` at a time. The broker, the engines and the fallback, which
+// one thread at a time calls, must outlive it.
+HX_API void* hxl_new(void* broker,int limit,int flights,launching::Fallback fallback){return new launching::Launcher(broker,limit,flights,fallback);}
 // The flat engine of a model, or null to leave its batches to the fallback. At any time.
 HX_API int hxl_engine(void* p,int model,void* engine){try{static_cast<launching::Launcher*>(p)->engine(model,engine);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxl_start(void* p){try{static_cast<launching::Launcher*>(p)->start();return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
