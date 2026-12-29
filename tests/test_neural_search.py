@@ -1530,7 +1530,6 @@ class HybridScheduler(unittest.TestCase):
                 parent = graph.view(history) if limit == 1 else None
                 try:
                     pool = self.pool([graph], quantum=32, views=8, depth=8, work=64, seed=1740, cache=4096)
-                    pool.proof_mode(0, False)
                     finish(pool, evaluator)
                     game = pool.games[0]
                     expected = a if len(history)%2 else b

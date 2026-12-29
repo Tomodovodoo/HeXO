@@ -85,7 +85,6 @@ First-stone wins and final half-turns retain the behavior merged in [#228](https
       "kind": "bubble",
       "checkpoint": "champion",
       "search": {"enabled": true, "root_samples": 16},
-      "solver": {"enabled": true, "workers": 2},
       "net_kernels": "fused"
     },
     "circle": {"kind": "human"}
@@ -94,7 +93,7 @@ First-stone wins and final half-turns retain the behavior merged in [#228](https
 }
 ```
 
-Players can be `human`, `bubble`, `drip`, `six` with `command`, or `htttx` with `url`. The HTTP opponent requires a stateless capability and receives a host-allocated limit. Bubble gets full balances. `champion` and `newest` resolve to a model hash before play. Every searching Bubble turn runs on the hybrid scheduler ([search-scheduler-design.md](search-scheduler-design.md)): a native game graph kept across turns, batched inference and time-sliced proofs on CPU workers. `search.enabled: false` plays the network's raw policy instead, one forward per stone; with the solver on, a root proof of at most a quarter of the turn comes first. `search.max_simulations` optionally caps a turn's search; otherwise the clock ends it. `search.choice` is `policy`, the improved policy's best move, or `gumbel`, the winner of the last pass's halving. `views`, `pass_simulations` and `root_samples` shape the search, and `puct`, `urgency`, `gumbel_scale`, `q_range_floor` and `round_overlap` are its graph's settings ([neural-search.md](neural-search.md)); `SEARCH` in `timed_engine.py` holds the defaults. `solver.workers` (default 2) sets the proof workers of the turn's proof frontier and `solver.budget` (default `PROOF_BUDGET` in `timed_engine.py`) the share of the graph owner's time proof steps may take; both need search and solver on. The same keys work in `timed_match.py --a-settings`. Any other `search` or `solver` key is refused. A saved specification that still holds `search.hybrid_scheduler`, `solver.nodes` or `solver.leaf` loads without them.
+Players can be `human`, `bubble`, `drip`, `six` with `command`, or `htttx` with `url`. The HTTP opponent requires a stateless capability and receives a host-allocated limit. Bubble gets full balances. `champion` and `newest` resolve to a model hash before play. Every searching Bubble turn runs on the hybrid scheduler ([search-scheduler-design.md](search-scheduler-design.md)): a native game graph kept across turns, batched inference and the threat solver at the positions the search returns to. `search.enabled: false` plays the network's raw policy instead, one forward per stone; with `solver.enabled` (the default) a root proof of at most a quarter of the turn comes first. `search.max_simulations` optionally caps a turn's search; otherwise the clock ends it. `search.choice` is `policy`, the improved policy's best move, or `gumbel`, the winner of the last pass's halving. `views`, `pass_simulations` and `root_samples` shape the search, and `puct`, `urgency`, `threat_nodes`, `gumbel_scale`, `q_range_floor` and `round_overlap` are its graph's settings ([neural-search.md](neural-search.md)); `SEARCH` in `timed_engine.py` holds the defaults. The same keys work in `timed_match.py --a-settings`. Any other `search` or `solver` key is refused. A saved specification that still holds `search.hybrid_scheduler` or the `nodes`, `leaf`, `workers` or `budget` of a `solver` loads without them.
 
 Creation returns HTTP 202, a `match_id` and `preparing` state. Poll until `ready`, then start. The initial history defaults to the origin. An optional `history` supplies an opening; `turn_cap_ms` adds a maximum time per turn.
 
@@ -127,7 +126,7 @@ fixed budget and are refused.
 python python/timed_match.py --run runs/dense-v1 --a main/132500 --b main/115000 --tc 180+2 --pairs 50 --device cuda --net-kernels fused --out artifacts/timed-matches/132500-v-115000
 ```
 
-`180` is Absolute and `180+2` is Fischer, in seconds. `--opening file.htttx` supplies a position. Each pair swaps colors. `--b-command` selects a Six opponent; `--b-url` selects an HTTP HTTTX opponent. `--a-settings` and `--b-settings` take a JSON file of `search` and `solver` keys for that Bubble, for example `{"solver": {"enabled": false}}` to play without proofs. One game runs at a time so unrelated inference queues do not consume the competitors' clocks.
+`180` is Absolute and `180+2` is Fischer, in seconds. `--opening file.htttx` supplies a position. Each pair swaps colors. `--b-command` selects a Six opponent; `--b-url` selects an HTTP HTTTX opponent. `--a-settings` and `--b-settings` take a JSON file of `search` and `solver` keys for that Bubble, for example `{"search": {"threat_nodes": 0}}` to search without the threat solver. One game runs at a time so unrelated inference queues do not consume the competitors' clocks.
 
 Each match saves its specification, append-only events, final JSON and notation. Identities include the model, source revision, settings and native-library hashes. Timeout, illegal reply and engine crash are explicit outcomes. Placement caps are censored. Results stay outside the fixed-simulation league.
 

@@ -13,7 +13,8 @@ of that question.
 
 ## Implementation status
 
-The hybrid scheduler runs search in native graph owners, proofs on CPU workers and network batches on the GPU.
+The hybrid scheduler runs search in native graph owners and network batches on the GPU; analysis on the Play page
+adds a proof frontier on CPU workers.
 Self-play runs it by default (`ActorSettings.hybrid_scheduler`), and so do every searching timed Bubble turn
 (`timed_engine.hybrid_turn`) and every Bubble search of the Play page (`play.search`, docs/play.md). With the actor setting off, the Python-coordinated search of `python/neural_search.py`
 and `python/dense_selfplay.py` runs instead; the evaluator's games (`dense_eval.MatchGame`) always run on that search.
@@ -43,8 +44,7 @@ and `python/dense_selfplay.py` runs instead; the evaluator's games (`dense_eval.
 | Capture accounting | Attribute capture reservations to their model instead of a constructor-time device baseline | PR439 merged after actual two-model CUDA validation |
 | Shared proof workers | Optional globally bounded service lends workers across producer loops; originating graph owners install results | PR443 merged; private native and browser builds completed. Earlier caller timings used separate loop-owned workers |
 
-These are source deliveries. The hybrid actor and continuous-proof modes remain opt-in.
-They do not establish that production has loaded these binaries, that training
+These are source deliveries. They do not establish that production has loaded these binaries, that training
 is using every mechanism, or that learning has improved. The fixed-work
 evaluator remains a separate reproducible configuration.
 
@@ -130,24 +130,16 @@ remaining device time can be filled with useful search. Historical batch-32 back
 rates, single-game rates and sustained actor rates have different shapes and
 supply conditions and cannot be substituted for each other.
 
-The proof owner budget (`hybrid_proof_budget`, `ProofLoop` `owner_budget`) was swept on October 7 with the real
-actor: 128 slots, 384 games, 48-ply cap, 12 shared proof workers, frozen main/200000, logical CPUs 0-15, medians
-of four trials per arm in rotating order (receipts `proof-budget-actor-*-20261007.json`).
+Self-play and clocked turns run without the proof frontier. Beside the search's own threat solver
+([threat-solver.md](threat-solver.md)) it is not worth its processors (December 29, shared machine). In simulated
+self-play two proof workers answered 21,700 queries in two minutes and installed no proof; without them the same
+producers played 244-280 instead of 182-223 placements/s, on 2.7-5.0 instead of 4.7-7.2 processors, because the
+producers also copy every new position for the frontier. In 24 one-second turns 12,950 queries installed three
+proofs. In a clocked match at 200 ms a turn the search without proof workers completed 24% more simulations and won
+by 51 Elo (128 pairs, 95% interval 15 to 87).
 
-| Budget | NN rows/s | Placements/s | Fresh solver nodes | Installed proofs | Proven rows/game | Machine CPU | SM |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1.0 | 4,882 | 169 | 9.9M | 2,570 | 3.43 | 50% | 76% |
-| 0.3 | 4,924 | 169 | 10.0M | 2,458 | 2.96 | 49% | 76% |
-| 0.2 | 4,817 | 171 | 9.8M | 2,663 | 3.40 | 49% | 74% |
-| 0.1 | 4,951 | 177 | 7.8M | 2,157 | 3.31 | 42% | 75% |
-| 0.05 | 5,109 | 180 | 3.5M | 1,069 | 2.97 | 26% | 78% |
-| 0.02 | 5,206 | 185 | 1.0M | 362 | 2.57 | 19% | 80% |
-
-At 0.2 and above the cap never binds. At 0.1 the actor keeps 96% of its proven rows and 84% of its installed
-proofs while placements rise 4% and machine CPU falls 8 points; below it the proof work collapses faster than rows
-grow. The actor default is 0.1. Hybrid timed play keeps 2 proof workers and budget 1 (`timed_engine.PROOF_BUDGET`);
-with two workers the owner stays far below any cap. The analysis solver preset (docs/play.md) gives the proof
-workers the whole budget, since there the proof is the answer. Out of the box, the Play page's Standard analysis
+The analysis solver preset (docs/play.md) gives the proof workers the whole owner budget (`ProofLoop`
+`owner_budget`), since there the proof is the answer. Out of the box, the Play page's Standard analysis
 proves 46 of the 66 puzzles in Tom's set on main/185000 within about 2.3 s, on the hybrid search as on the older
 one, and the other 20 never; a 4-million-node root query proved one more.
 
