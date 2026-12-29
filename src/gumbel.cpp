@@ -1282,12 +1282,15 @@ struct Tree : Settings {
  }
  using Found=hexo::threat::Verdict;
  // What the threat solver may spend on the position `path` leads to: `times` threat_nodes for the opponent's win, as many for
- // trying defences and four times as many for the mover's own win. A stone never helps the other side, so after a calm
- // position only the side that just placed one can have a new win.
+ // trying defences, and twice as many for the mover's own win, or four times at a root, whose win decides the move. A stone
+ // never helps the other side, so after a position that was calm for as much only the side that just placed one can have a
+ // new win.
  hexo::threat::Budget allowance(const Path& path,int times)const {
-  const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(times);const Node* before=path.edges.empty()?nullptr:path.edges.back().first;
-  const bool calm=before && before->calm,same=calm && before->player==path.player;
-  return {calm && !same?0:4*nodes,same?0:nodes,nodes};
+  const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(times),own=(times>1?4:2)*nodes;const Node* before=nullptr;
+  if(!path.edges.empty())before=path.edges.back().first;
+  else if(!lineage.empty() && lineage.front().first->stones+1==int(path.history.size()))before=lineage.front().first;
+  const bool calm=before && before->calm && before->studied>=times,same=calm && before->player==path.player;
+  return {calm && !same?0:own,same?0:nodes,nodes};
  }
  // The solver that a game keeps has a small table, which stays in the processor's cache while many games take turns.
  hexo::threat::Solver& solver(){
