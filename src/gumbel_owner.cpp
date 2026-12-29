@@ -334,12 +334,12 @@ struct Pool {
  void (*proof_bind)(void*,int)=nullptr;
  bool (*proof_ready)(void*)=nullptr;void (*proof_listen)(void*,std::shared_ptr<Signal>)=nullptr;
  void* inference_owner=nullptr;
- Pool(void** sources,int count,int capacity,int quantum,int views,int depth,uint64_t work,const char* version,uint64_t seed):owned_feed(hxgf_new(capacity)),feed(owned_feed.get()),model(version?version:""){
+ Pool(void** sources,int count,int capacity,int quantum,int views,int depth,uint64_t work,const char* version,uint64_t seed,int samples):owned_feed(hxgf_new(capacity)),feed(owned_feed.get()),model(version?version:""){
   if(!sources || count<1 || count>1024 || !feed || model.empty())throw std::runtime_error("Invalid multi-game pool");
   games.reserve(count);failed.resize(count);
   for(int i=0;i<count;++i){
    if(!sources[i])throw std::runtime_error("Missing pool source");
-   games.push_back(std::make_unique<Owner>(*static_cast<Tree*>(sources[i]),capacity,quantum,views,depth,work,0,seed+i,feed));
+   games.push_back(std::make_unique<Owner>(*static_cast<Tree*>(sources[i]),capacity,quantum,views,depth,work,0,seed+i,feed,samples));
   }
  }
  ~Pool(){stop();
@@ -444,7 +444,7 @@ struct Pool {
 };
 Pool& caller(void* p){auto& pool=*static_cast<Pool*>(p);if(pool.inference_owner)throw std::runtime_error("Pool belongs to its native inference producer");return pool;}
 }
-extern "C" HX_API void* hxgm_new(void** sources,int count,int capacity,int quantum,int views,int depth,uint64_t work,const char* version,uint64_t seed){try{return new owner::Pool(sources,count,capacity,quantum,views,depth,work,version,seed);}catch(const std::exception& e){gumbel::error=e.what();return nullptr;}}
+extern "C" HX_API void* hxgm_new(void** sources,int count,int capacity,int quantum,int views,int depth,uint64_t work,const char* version,uint64_t seed,int samples){try{return new owner::Pool(sources,count,capacity,quantum,views,depth,work,version,seed,samples);}catch(const std::exception& e){gumbel::error=e.what();return nullptr;}}
 extern "C" HX_API int hxgm_free(void* p){auto& pool=*static_cast<owner::Pool*>(p);if(pool.inference_owner){gumbel::error="Close the inference service before freeing its search pool";return 0;}if(pool.proof_owner){gumbel::error="Close the proof loop before freeing its search pool";return 0;}pool.stop();int64_t stats[6];hxgf_stats(pool.feed,stats);if(stats[4]){gumbel::error="Drain or fenced-abandon global tasks before freeing pool";return 0;}delete &pool;return 1;}
 extern "C" HX_API int hxgm_step(void* p){try{return owner::caller(p).step();}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
 extern "C" HX_API int hxgm_step_neural(void* p,int neural){try{return owner::caller(p).step(neural!=0);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}

@@ -10,7 +10,7 @@ from native_feed import NativeFeed
 
 
 bind('hxgm_new', ptr, ptr, C.c_int, C.c_int, C.c_int, C.c_int, C.c_int,
-     C.c_uint64, C.c_char_p, C.c_uint64)
+     C.c_uint64, C.c_char_p, C.c_uint64, C.c_int)
 for name, result, args in (
     ('free', C.c_int, [ptr]), ('step', C.c_int, [ptr]), ('cancel', C.c_int, [ptr]),
     ('done', C.c_int, [ptr]), ('feed', ptr, [ptr]), ('admit', C.c_int, [ptr]),
@@ -381,13 +381,14 @@ class SearchView:
 class SearchPool:
     """Independent games share neural work; same-game views share graph evidence.
 
+    A root comparison spends `quantum` simulations on up to `samples` candidates.
     `work` is an optional diagnostic ceiling, not the unit for speed acceptance.
     Arm a common clock after backend setup. Queued work can be abandoned only
     after every submitted GPU batch is fenced. close() rejects undrained work.
     Native host workers own independent games during joined phases; caller-side
     control, inspection, and proof delivery must stay between those phases.
     """
-    def __init__(self, sources, quantum=64, views=8, depth=8, work=128, seed=220, cache=8192, workers=1):
+    def __init__(self, sources, quantum=64, views=8, depth=8, work=128, seed=220, cache=8192, workers=1, samples=16):
         if not sources or any(not s.ptr for s in sources):
             raise ValueError('Open shared graphs are required')
         versions = {s.model_version for s in sources}
@@ -396,7 +397,7 @@ class SearchPool:
         self.model_version = versions.pop()
         pointers = np.asarray([s.ptr for s in sources], np.uintp)
         self._ptr = native.hxgm_new(pointers.ctypes.data, len(sources), cache, quantum, views,
-                                   depth, work, self.model_version.encode(), seed)
+                                   depth, work, self.model_version.encode(), seed, samples)
         if not self._ptr:
             checked(False)
         self.games = [SearchView(self, i) for i in range(len(sources))]

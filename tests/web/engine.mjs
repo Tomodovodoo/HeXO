@@ -1,6 +1,6 @@
 // Node runner for tests/test_web_engine.py: reads one JSON job from stdin, writes one JSON answer to stdout.
 // {kind: 'encode', positions: [{history, actions}]} -> [{size, cells, far, ones: [flat plane indices], features: base64 float32}]
-// {kind: 'search', cases: [{history, seed, tactics, q_range_floor, root_noise, limit, steps: [{simulations, root_samples, batch_size, marks, at}], batches}]}
+// {kind: 'search', cases: [{history, seed, tactics, settings, limit, steps: [{simulations, root_samples, batch_size, marks, at}], batches}]}
 //   replays the recorded evaluations batch by batch, a step's `marks` ([q, r, winner, distance]) settled before its search;
 //   with `limit` the tree is a GameGraph and a step's `at` (a history) moves its root before the search, else each step
 //   advances by the previous step's action -> [[{action, policy, visits, completed, proven, unmarked}] per step]
@@ -81,8 +81,8 @@ async function drive(tree, {simulations = 128, rootSamples = null, batchSize = 1
 }
 
 async function search(item) {
-  const options = {seed: item.seed, tactics: item.tactics, qRangeFloor: item.q_range_floor ?? 0, rootNoise: item.root_noise ?? 0,
-    history: item.history};
+  const options = {seed: item.seed, tactics: item.tactics, history: item.history, ...Object.fromEntries(
+    Object.entries(item.settings ?? {}).map(([name, value]) => [name.replace(/_(.)/g, (_, c) => c.toUpperCase()), value]))};
   const batches = item.batches.slice(), tree = item.limit == null ? new NeuralSearch(native, options) : new GameGraph(native, {...options, limit: item.limit});
   const cache = new EvaluationCache(), out = [];
   const evaluate = async leaves => {
@@ -459,10 +459,13 @@ if (job.kind === 'encode') {
   [third[1],third[9]] = [third[9],third[1]];[third[2],third[10]] = [third[10],third[2]];
   const bounded = new GameGraph(native, {history: original, seed: 7, limit: 1, archiveBytes: 65536});
   try {
-    for (const history of [original,second,third]) {
+    // Other positions fill the archive; the verdicts on the third history's moves then also go to its two dormant peers.
+    const fillers = [1,-1].flatMap(r => [4,5,6,7,8,9,10].map(q => [...original.slice(0,10),[q,r]]));
+    for (const history of [...fillers,original,second,third]) {
       bounded.at(history);await drive(bounded, {simulations:1,rootSamples:1,batchSize:1,evaluate,cache});
     }
     bounded.at(third);const before = bounded.archive(), winner = 1-native.game(third).player;
+    await bounded.settle(new Map(native.legal(third).slice(0,200).map(action => [action.join(),{action,winner,distance:5}])),{evaluate,cache});
     bounded.proveLoss(winner,7);
     const after = bounded.archive();
     bounded.at(original);
@@ -546,7 +549,7 @@ if (job.kind === 'encode') {
     Proofs, answered, settled, proofTurns, proofKey, proofEvidence, winningLine, proven,
     URL, performance, setTimeout, clearTimeout, onmessage: null,
     postMessage: message => messages.push({...message, root: graph?.history.map(p => [...p]), at: performance.now()}),
-    probe: async () => ({provider: 'wasm', precisions: ['fp32']}), runtime: async () => ({env: {wasm: {numThreads: 1}}}),
+    probe: async () => ({provider: job.provider ?? 'wasm', precisions: ['fp32']}), runtime: async () => ({env: {wasm: {numThreads: 1}}}),
     Stages, errorReport, stall,
     Network: {create: async () => ({version: 'uniform', precision: 'fp32', threads: 1,
       evaluateNative: Network.prototype.evaluateNative, maxBatch: 64,
