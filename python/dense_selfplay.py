@@ -138,10 +138,6 @@ class Evaluator(hexnet.DenseEvaluator):
     Host staging: each handle owns one set of pinned buffers (an input and an output buffer per crop size, grown
     to the largest group seen) that collect returns to `free`, so the pipelined Engine cycles two sets."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.free = []
-
     @torch.inference_mode()
     def submit_leaves(self, leaves):
         return self.submit(hexcrop.encode_leaves(native, leaves, allow_span=True, rectangular=True))

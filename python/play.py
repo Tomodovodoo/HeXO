@@ -533,7 +533,6 @@ class Bubble:
         import hexnet
         if self.native is None:
             self.native = hexnet.DenseEvaluator(self.evaluator.model, self.evaluator.device, self.sha256, max_batch=128)
-            self.native.free = []  # Packed forwards own their staging until their completion fence.
         return self.native
 
 

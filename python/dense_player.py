@@ -69,7 +69,6 @@ class DensePlayer:
         model = hexnet.load_model(path, net_kernels=self.net_kernels)
         self.evaluator = hexnet.DenseEvaluator(model, self.device, digest(path), max_batch=128,
                                                cuda_graphs=self.net_kernels == 'fused')
-        self.evaluator.free = []  # Packed forwards own staging until their completion fence.
         if self.evaluator.graph is not None:
             self.evaluator.graph.max_batch = 128
         self.checkpoint, self.model_sha256 = checkpoint, digest(path)

@@ -674,6 +674,7 @@ class DenseEvaluator:
         self.model = model.to(self.device, memory_format=self.memory_format).eval()
         self.max_batch = max_batch
         self.staging = {}
+        self.free = []  # staging sets of finished split forwards; one in flight keeps its own until it is collected
         self.graph = None
         if cuda_graphs and self.cuda:
             self.graph = graph_class()(self.model)
