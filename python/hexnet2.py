@@ -13,11 +13,11 @@ What changes against hexnet.HexNet:
     the winning line.
 
 `convert` turns a HexNet into the HexNet2 with margin 8 that computes the same function, `revert` turns one trained as
-`plain` back, and `grow` widens and deepens a HexNet2 without changing its outputs: new channels and blocks start with zero
-outgoing weights. The module follows HexNet's evaluator interface (forward, set_kernels, config), so hexnet.DenseEvaluator, ActorGraph and hexnet.load_model
+`plain` back, `keep` takes blocks away, and `grow` widens and deepens a HexNet2 without changing its outputs: new channels
+and blocks start with zero outgoing weights. The module follows HexNet's evaluator interface (forward, set_kernels, config), so hexnet.DenseEvaluator, ActorGraph and hexnet.load_model
 accept it.
 """
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 
 import torch
@@ -37,13 +37,13 @@ HALO = 8        # hexcrop's legal radius: planes hold the box of all legal cells
 
 @dataclass(frozen=True)
 class Config:
-    channels: int = 160
-    blocks: int = 16
-    pools: str = '2,5,8,11,14'    # blocks whose first convolution gets a bias from the pooled board
+    channels: int = 96
+    blocks: int = 6
+    pools: str = '2,5'            # blocks whose first convolution gets a bias from the pooled board
     attention: str = ''           # blocks followed by a layer in which every cell attends to the stones
-    policy_hidden: int = 64
-    value_hidden: int = 256
-    margin: int = 5               # cells drawn around the stones; hexnet's boards have 8
+    policy_hidden: int = 32
+    value_hidden: int = 128
+    margin: int = 4               # cells drawn around the stones; hexnet's boards have 8
 
     def __post_init__(self):
         if self.channels % 32 or not self.pooled | self.attended <= set(range(self.blocks)):
@@ -365,6 +365,22 @@ def revert(model):
     net.future_masked.weight.zero_(), net.future_masked.bias.zero_()
     head(net.future_masked, model.spatial, [SPATIAL.index(k) for k in ('own_20', 'opponent_20')], 1)
     return net
+
+
+@torch.no_grad()
+def keep(source, blocks, margin):
+    """`source` with only these of its blocks, on boards with `margin` cells around the stones. Training has to repair what is
+    lost; of a network of ten blocks the last four did little."""
+    c, blocks, old = source.config, list(blocks), source.state_dict()
+    if c.attended:
+        raise ValueError('Cannot take blocks from a network with attention')
+    model = HexNet2(replace(c, blocks=len(blocks), pools=','.join(str(i) for i, b in enumerate(blocks) if b in c.pooled), margin=margin))
+
+    def origin(name):
+        first, *rest = name.split('.')
+        return '.'.join((first, str(blocks[int(rest[0])]), *rest[1:])) if first == 'blocks' else name
+    model.load_state_dict({name: old[origin(name)] for name in model.state_dict()})
+    return model
 
 
 @torch.no_grad()

@@ -20,6 +20,7 @@ import native_dense
 from neural_search import GameGraph, checked, native
 import replay
 import strip_learn
+import strip_lessons
 
 BITS = torch.tensor([1, 2, 4, 8, 0, 64, 16, 32])    # hexcrop.PLANES as cell code bits
 
@@ -89,6 +90,8 @@ class Network(unittest.TestCase):
     def test_conversion_computes_the_hexnet_and_growth_keeps_it(self):
         net = random_hexnet()
         converted, strip, crop = hexnet2.convert(net).eval(), full_strip(self.planes), self.planes[:, 3] > 0
+        self.assertTrue(all(torch.equal(p, q) for p, q in zip(converted.state_dict().values(), hexnet2.keep(converted, range(3), 4).state_dict().values())))
+        self.assertTrue(torch.equal(hexnet2.keep(converted, (0, 2), 4).blocks[1].taps, converted.blocks[2].taps))
         with torch.no_grad():
             want, got = net(self.planes, self.planes[:, 3:4], aux=False), converted.heads(strip)
         logits = got['spatial'][:, 0].view(len(crop), 25, 25)[:, :24, :24]
@@ -328,8 +331,8 @@ class Data(unittest.TestCase):
             side = [int((np.ptp(moves @ m, axis=0)).max()) for m in hexcrop.SYMMETRIES]
             self.assertEqual(set(choices), {k for k in range(12) if side[k] == min(side)})
             self.assertIn(hexcrop.encode(moves.tolist(), rectangular=True).symmetry, choices)
-        boards, lessons = strip_learn.symmetries(self.store, rows, np.random.default_rng(1), turned=.9)
-        self.assertTrue(all(k in choices for k, choices in zip(lessons, drawn)))
+        self.assertTrue(all(k in choices for k, choices in zip(strip_learn.symmetries(self.store, rows, np.random.default_rng(1)), drawn)))
+        boards = strip_learn.symmetries(self.store, rows, np.random.default_rng(1), turned=.9)
         self.assertTrue(any(k not in choices for k, choices in zip(boards, drawn)))
         for row, k, tight, sides in zip(rows, boards, drawn[:, 0], self.store.sides(rows, boards)):
             stones = self.store.moves[self.store.start[self.store.games(np.array([row]))[0]]:row].astype(int)
@@ -349,64 +352,53 @@ class Data(unittest.TestCase):
             for c, v in zip(self.legal[i][keep].tolist(), p[keep]/max(p[keep].sum(), 1e-9)):
                 self.assertAlmostEqual(got[tuple(c)], v, places=5)
 
-    def test_lessons_are_the_teachers_judgement_in_another_symmetry(self):
+    def test_lessons_are_the_teachers_mean_over_four_orientations(self):
         rng = np.random.default_rng(5)
-        rows = rng.choice(self.store.rows(), 24, replace=False)
-        symmetry, weights = rng.integers(0, 12, (2, len(rows))), np.ones((len(rows), 4), np.float32)
-        weights[::4, 2] = 0
-        example = self.store.render(rows, symmetry[0])[0]
-        strip = hexstrip.Strip(hexstrip.Layout(example.heights, example.width), torch.from_numpy(example.codes))
-        wide = hexnet2.convert(random_hexnet()).eval()
-        narrow = hexnet2.grow(wide, strip, 32, 3, policy_hidden=8, value_hidden=16).eval()    # its boards leave out legal cells
-        for teacher in (wide, narrow):
-            item = strip_learn.render(self.store, rows, symmetry, weights, 5, teacher.config.margin, 9000)
-            guide = strip_learn.teach([teacher], item, 'cpu')
-            for boards in item.boards:
-                self.check_lessons(teacher, rows, symmetry, weights, boards, strip_learn.Batch(boards, weights, 'cpu', guide))
-        other = hexnet2.convert(random_hexnet()).eval()
+        rows, teachers = np.sort(rng.choice(self.store.rows(), 24, replace=False)), [hexnet2.convert(random_hexnet()).eval() for _ in range(2)]
         with torch.no_grad():
-            for p in other.parameters():
+            for p in teachers[1].parameters():
                 p += .1*torch.randn_like(p)
-        item = strip_learn.render(self.store, rows, symmetry, weights, 5, 8, 9000)
-        guides = [strip_learn.teach(teachers, item, 'cpu') for teachers in ([wide], [other], [wide, other])]
-        for boards in item.boards:
-            one, two, both = (strip_learn.Batch(boards, weights, 'cpu', guide).lesson for guide in guides)
-            self.assertGreater(float((one[2]-two[2]).abs().max()), 1e-3)
-            for a, b, c in zip(one, two, both):
-                torch.testing.assert_close((a+b)/2, c, atol=1e-6, rtol=1e-5)
-
-    def check_lessons(self, teacher, rows, symmetry, weights, boards, b):
-        got, codes = (v.view(-1, boards.width) for v in (b.lesson[0], b.strip.codes))
-        top = np.concatenate(([0], np.cumsum(boards.heights)))
-        for j, i in enumerate(boards.index):
-            game = self.store.games(rows[i:i+1])[0]
-            view = hexcrop.encode(self.store.moves[self.store.start[game]:rows[i]].tolist(), symmetry=int(symmetry[1, i]), rectangular=True)
-            with torch.no_grad():
-                out = teacher(torch.from_numpy(view.planes).float()[None])
-            p = out['policy'][0][torch.as_tensor(np.asarray(view.cells))].softmax(0)
-            target, h = boards.targets[j], boards.heights[j]-1
-            w = target['cells']//h
-            x, y = (np.asarray(view.actions) @ hexcrop.SYMMETRIES[symmetry[0, i]]-(target['x'], target['y'])).T
-            inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
-            want = torch.zeros(boards.heights[j], boards.width)
-            want[y[inside], x[inside]] = p[torch.from_numpy(inside)]*float(weights[i, 2])
-            self.assertEqual(int(((codes[top[j]:top[j+1]] & 4) > 0).sum()), inside.sum())
-            self.assertTrue(((codes[top[j]:top[j+1]][y[inside], x[inside]] & 4) > 0).all())
-            torch.testing.assert_close(got[top[j]:top[j+1]], want, atol=1e-5, rtol=1e-3)
-            self.assertAlmostEqual(float(b.lesson[1][j]), 1-float(want.sum()), places=4)
-            if weights[i, 2]:
-                self.assertAlmostEqual(float(b.lesson[2][j]), float(out['value_logit'][0].sigmoid()), places=4)
-        out = random_heads(b)
-        _, stats = strip_learn.objective(out, b, strip_learn.Settings(''))
-        self.assertTrue(all(float(stats[k][0]) > 0 and float(stats[k][1]) == b.taught.sum() for k in ('teacher', 'teacher_soft', 'teacher_value')))
-        loss, first = 0., 0
-        for j, height in enumerate(boards.heights):    # the divergence, position by position
-            cells = slice(first, first := first+height*boards.width)
-            legal = (b.strip.codes[cells] & 4) > 0
-            p, q = (torch.cat((a[cells][legal], z[j:j+1])) for a, z in ((b.lesson[0], b.lesson[1]*(b.far_cells > 0)),
-                                                                      (out['spatial'][:, 0], out['far'][:, 0].masked_fill(b.far_cells == 0, -1e9))))
-            loss += float(b.taught[j]*(p*(p.clamp_min(1e-30).log()-q.log_softmax(0))).sum())
-        self.assertAlmostEqual(float(stats['teacher'][0]), loss, delta=1e-3*max(1, loss))
+        with tempfile.TemporaryDirectory() as run:
+            (Path(run)/'lessons').mkdir()
+            np.savez(Path(run)/'lessons'/'0.npz', rows=rows, **strip_lessons.judge(teachers, strip_lessons.draw(self.store, rows, 8), 'cpu'))
+            lessons = strip_lessons.Lessons(run, self.store)
+        np.testing.assert_array_equal(strip_learn.Part('*', 1., None, teacher=1.).rows(self.store, 0., lessons=lessons), rows)
+        symmetry, weights = strip_learn.symmetries(self.store, rows, rng), np.ones((len(rows), 4), np.float32)
+        views = strip_lessons.orientations(self.store, rows)
+        for boards in strip_learn.render(self.store, rows, symmetry, weights, 4, 9000, lessons=lessons).boards:
+            b = strip_learn.Batch(boards, weights, 'cpu')
+            (got, rest, value), top = b.lesson, np.concatenate(([0], np.cumsum(boards.heights)))
+            got = got.view(-1, boards.width)
+            for j, i in enumerate(boards.index):
+                moves = self.store.moves[self.store.start[self.store.games(rows[i:i+1])[0]]:rows[i]].tolist()
+                said = []
+                for k in views[:, i]:
+                    view = hexcrop.encode(moves, symmetry=int(k), rectangular=True)
+                    for teacher in teachers:
+                        with torch.no_grad():
+                            out = teacher(torch.from_numpy(view.planes).float()[None])
+                        said.append((out['policy'][0][torch.as_tensor(np.asarray(view.cells))].softmax(0), out['value_logit'][0].sigmoid()))
+                p, chance = (torch.stack(v).mean(0) for v in zip(*said))
+                p = torch.where(p >= p.topk(min(64, len(p))).values[-1], p, 0)
+                p /= p.sum()
+                target, h = boards.targets[j], boards.heights[j]-1
+                x, y = (np.asarray(view.actions) @ hexcrop.SYMMETRIES[symmetry[i]]-(target['x'], target['y'])).T
+                inside = (x >= 0) & (x < target['cells']//h) & (y >= 0) & (y < h)
+                want = torch.zeros(boards.heights[j], boards.width)
+                want[y[inside], x[inside]] = p[torch.from_numpy(inside)]
+                torch.testing.assert_close(got[top[j]:top[j+1]], want, atol=1e-4, rtol=2e-3)
+                self.assertAlmostEqual(float(rest[j]), 1-float(want.sum()), places=3)
+                self.assertAlmostEqual(float(value[j]), float(chance), places=4)
+            out = random_heads(b)
+            _, stats = strip_learn.objective(out, b, strip_learn.Settings(''))
+            self.assertTrue(all(float(stats[k][0]) > 0 and float(stats[k][1]) == b.taught.sum() for k in ('teacher', 'teacher_soft', 'teacher_value')))
+            loss, first = 0., 0
+            for j, height in enumerate(boards.heights):
+                cells = slice(first, first := first+height*boards.width)
+                legal, z = (b.strip.codes[cells] & 4) > 0, out['far'][:, 0].masked_fill(b.far_cells == 0, -math.inf)
+                p, q = (torch.cat((a[cells][legal], far[j:j+1])) for a, far in ((b.lesson[0], rest), (out['spatial'][:, 0], z)))
+                loss += float((torch.xlogy(p, p)-p*q.log_softmax(0).clamp_min(-1e9)).sum())
+            self.assertAlmostEqual(float(stats['teacher'][0]), loss, delta=1e-3*max(1, loss))
 
     def test_epochs_visit_every_row_and_resume(self):
         part = strip_learn.Part('first', 1., surprise=.5)

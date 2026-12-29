@@ -4,25 +4,23 @@ One process, one GPU. A background thread samples and renders each step's positi
 of equal width, accumulates their gradients and updates once. Every batch is a function of the seed and the step, so a
 resumed run continues with the batches it would have seen.
 
-    python strip_learn.py init RUN --source CHECKPOINT --store STORE [--channels 160 --blocks 16]
+    python strip_learn.py init RUN --source CHECKPOINT --store STORE [--channels 96 --blocks 6 --margin 4]
+    python strip_lessons.py RUN
     python strip_learn.py train RUN [--cycles N]
 
 RUN/config.json holds Settings; edit it between cycles. A cycle warms up, follows a cosine to `floor` and exports the
 averaged weights to RUN/checkpoints/<step>.pt, which hexnet.load_model reads. replay.py may append
 games to the store at any time; the next cycle sees them.
 
-`init` also saves the network it started from as RUN/teacher.pt. Parts with a `teacher` weight learn its policy instead
-of a stored search, and its value beside the result: dense targets for any position, which carry a network over to smaller
-boards and keep what it knows while few good searches are at hand. Of several files RUN/teacher*.pt the mean judgement
-counts. Teachers see the position in another symmetry than the student, whose best answer is then their mean over the
-symmetries. On 300 searched positions that mean was closer to the searches than a single view, by 0.02 nats, and single
-values differed between symmetries by 0.03.
+`init` also saves the network it started from as RUN/teacher.pt, and strip_lessons.py keeps what it says of the store's
+positions. Parts with a `teacher` weight learn from these lessons, besides a stored search where there is one: dense targets
+for any position, which carry a network over to smaller boards or fewer blocks and keep what it knows while few good
+searches are at hand.
 """
 import argparse
 import contextlib
 from dataclasses import asdict, dataclass, field
 import fnmatch
-import functools
 import json
 import math
 import os
@@ -39,6 +37,7 @@ import hexnet2
 from hexnet2 import MAPS, POLICIES, VALUES
 from hexstrip import CROP, LEGAL, OPPONENT, OWN, Layout, Strip
 import replay
+from strip_lessons import Lessons
 
 LINE = 128    # replay's code bit of the six that ended the game
 
@@ -68,35 +67,40 @@ class Part:
         """Of its rows in an Item."""
         return self.policy, self.value, self.teacher, self.placed
 
-    def rows(self, store, held_out, validation=False):
-        """Its training positions, ascending, or the held-out ones of the same period."""
+    def rows(self, store, held_out, validation=False, lessons=None):
+        """Its training positions, ascending, or the held-out ones of the same period; with a teacher weight only those that
+        `lessons` cover, if given."""
         def pick(validation):
             return np.sort(np.concatenate([np.zeros(0, np.int64)]+[
                 store.rows(s, policy=self.searched, validation=validation, fraction=held_out)
                 for s in store.meta['sources'] if fnmatch.fnmatchcase(s, self.source)]))
         rows = pick(False)
-        if not len(rows):
-            raise ValueError(f'No positions for {self}; the store has {store.meta["sources"]}')
         first = rows[-self.newest] if 0 < self.newest < len(rows) else 0
         rows = pick(True) if validation else rows
-        return rows[np.searchsorted(rows, first):]
+        rows = rows[np.searchsorted(rows, first):]
+        if self.teacher and lessons is not None:
+            rows = rows[lessons.has(rows)]
+        if not len(rows) and not validation:
+            raise ValueError(f'No positions for {self}; the store has {store.meta["sources"]}, and strip_lessons.py judges them')
+        return rows
 
 
 @dataclass
 class Settings:
     store: str
-    parts: list = field(default_factory=lambda: [asdict(Part('*', 1.))])
-    batch: int = 512
+    parts: list = field(default_factory=lambda: [asdict(Part('*', .4, policy=.25, teacher=1.)),
+                                                 asdict(Part('*', .6, None, policy=0., value=0., teacher=1.))])
+    batch: int = 768
     steps: int = 10000            # of one cycle
     until: float = 0.             # or the time.time() at which this cycle ends: its rate then follows the clock
-    warmup: int = 500
-    lr: float = 1e-3              # peak rate of Muon's matrices
-    vector_lr: float = 5e-4       # peak rate of everything else (AdamW)
+    warmup: int = 200
+    lr: float = 6e-4              # peak rate of Muon's matrices; at twice that six blocks lost what they had learned
+    vector_lr: float = 3e-4       # peak rate of everything else (AdamW)
     floor: float = .02            # rate at the end of a cycle over its peak
     weight_decay: float = .02
     clip: float = 4.              # of the global gradient norm
     ema: float = .999
-    turned: float = .5            # share of the boards drawn in any symmetry: three times as many views as the evaluators'
+    turned: float = 0.            # share of the boards drawn in any symmetry: three times as many views as the evaluators'
     max_cells: int = 200000       # of one strip: bounds the memory of its activations
     min_cells: int = 80000        # boards of one width with fewer share a wider strip: a step launches fewer kernels
     held_out: float = .02         # share of games kept for validation
@@ -108,16 +112,16 @@ class Settings:
     policy: float = 1.
     partner: float = .15
     reply: float = .15
-    soft: float = 8.              # KataGo's; its gradients are far smaller than those of the policy
+    soft: float = 1.              # KataGo's 8 takes most of the gradient of a small network
     optimistic: float = 1.
     value: float = 1.
     own: float = .75              # share of the position's own search value in the value's target, where it was searched
     bootstrap: float = .7         # share of the long average in the rest of it; what remains is the result (see objective)
     averages: float = .4          # each of the three temporal value averages
     doubt: float = 2.
-    occupancy: float = .5         # per position the cell losses of four maps, summed over empty cells and divided by 100
-    line: float = .5
-    teacher_value: float = 1.
+    occupancy: float = .25        # per position the cell losses of four maps, summed over empty cells and divided by 100
+    line: float = .25
+    teacher_value: float = 2.
 
 
 # Data
@@ -125,8 +129,8 @@ class Settings:
 class Epochs:
     """Endless rows of one part: every epoch visits each row floor(w) or ceil(w) times, w its weight over the mean."""
 
-    def __init__(self, store, part, held_out, seed):
-        self.rows = part.rows(store, held_out)
+    def __init__(self, store, part, held_out, seed, lessons=None):
+        self.rows = part.rows(store, held_out, lessons=lessons)
         weight = np.ones(len(self.rows))
         surprise = np.asarray(store.surprise[self.rows], np.float64)
         known = np.isfinite(surprise)
@@ -153,38 +157,36 @@ class Epochs:
 
 @dataclass
 class Item:
-    """The positions of one step, or some to validate on: strips for the network and, for those with a teacher weight,
-    strips for the teacher. weights [positions, 4]: of the search policy, the values, the teacher and the placement."""
+    """The positions of one step, or some to validate on, as strips. weights [positions, 4]: of the search policy, the
+    values, the teacher and the placement."""
     boards: list
-    lessons: list
     weights: np.ndarray
 
 
 def symmetries(store, rows, rng, turned=0.):
-    """[2, positions]: a tight symmetry, as evaluators use, for the board of every position and, independently, for its lesson.
-    A share `turned` of the boards takes any of the twelve instead, unless that makes the longer side half as long again."""
-    out = np.stack([store.tighten(rows, k) for k in rng.integers(0, 12, (2, len(rows)))])
+    """A tight symmetry, as evaluators use, for the board of every position. A share `turned` of them takes any of the twelve
+    instead, unless that makes the longer side half as long again."""
+    out = store.tighten(rows, rng.integers(0, 12, len(rows)))
     if turned:
         other, longer = rng.integers(0, 12, len(rows)), lambda k: store.sides(rows, k).max(1)
-        out[0] = np.where((rng.random(len(rows)) < turned) & (longer(other) <= 1.5*longer(out[0])), other, out[0])
+        out = np.where((rng.random(len(rows)) < turned) & (longer(other) <= 1.5*longer(out)), other, out)
     return out
 
 
-def render(store, rows, symmetry, weights, margin, lesson_margin, max_cells, min_cells=12000):
-    taught = np.flatnonzero(weights[:, 2])
-    cells = dict(max_cells=max_cells, min_cells=min_cells)
-    lessons = store.render(rows[taught], symmetry[1, taught], margin=lesson_margin, **cells) if len(taught) else []
-    for b in lessons:
-        b.index = taught[b.index]
-    return Item(store.render(rows, symmetry[0], margin=margin, **cells), lessons, weights)
+def render(store, rows, symmetry, weights, margin, max_cells, min_cells=12000, lessons=None):
+    boards = store.render(rows, symmetry, margin=margin, max_cells=max_cells, min_cells=min_cells)
+    if lessons is not None:
+        for b in boards:
+            lessons.attach(b, rows)
+    return Item(boards, weights)
 
 
 class Feed:
     """The Items of steps first, first+1, ... from a background thread."""
 
-    def __init__(self, store, s, margins, first=0, depth=4):
-        self.store, self.s, self.margins, parts = store, s, margins, [Part(**p) for p in s.parts]
-        self.epochs = [Epochs(store, p, s.held_out, (s.seed, i)) for i, p in enumerate(parts)]
+    def __init__(self, store, s, margin, first=0, depth=4, lessons=None):
+        self.store, self.s, self.margin, self.lessons, parts = store, s, margin, lessons, [Part(**p) for p in s.parts]
+        self.epochs = [Epochs(store, p, s.held_out, (s.seed, i), lessons) for i, p in enumerate(parts)]
         share = np.cumsum([0]+[p.share for p in parts])/sum(p.share for p in parts)
         self.counts = np.diff(np.round(share*s.batch).astype(int))
         self.weights = np.repeat([p.weights for p in parts], self.counts, 0).astype(np.float32)
@@ -197,7 +199,7 @@ class Feed:
         symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)), self.s.turned)
         weights = self.weights.copy()
         weights[:, 0] *= self.store.trust[rows]
-        return render(self.store, rows, symmetry, weights, *self.margins, self.s.max_cells, self.s.min_cells)
+        return render(self.store, rows, symmetry, weights, self.margin, self.s.max_cells, self.s.min_cells, self.lessons)
 
     def _run(self, step):
         try:
@@ -234,9 +236,10 @@ def mover(device):
 
 
 class Batch:
-    """One strip of positions and targets on the training device; `guide` is teach()'s result."""
+    """One strip of positions and targets on the training device. `lesson`, where its boards have one (strip_lessons): the
+    teacher's probabilities on the cells [N], on all legal cells outside [samples] and its value [samples]."""
 
-    def __init__(self, boards, weights, device, guide=None):
+    def __init__(self, boards, weights, device):
         move, t = mover(device), boards.targets
         self.samples = len(t)
         codes = move(boards.codes)
@@ -247,7 +250,10 @@ class Batch:
         self.value, self.value_weight = move(t['value']), move(t['value_weight'])
         self.far_cells, self.remaining = move(t['far_cells']), move(t['remaining'])
         self.policy_scale, self.value_scale, self.taught, self.placed = (move(weights[boards.index, k]) for k in range(4))
-        self.lesson = None if guide is None else guide(self.strip, boards)
+        self.lesson = None
+        if hasattr(boards, 'lesson'):
+            cell, prob, rest, value = map(move, boards.lesson)
+            self.lesson = torch.zeros(len(codes), device=device).index_add(0, cell.flatten(), prob.flatten()), rest, value
 
 
 def cell_softmax(logits, strip, far, far_cells):
@@ -259,55 +265,6 @@ def cell_softmax(logits, strip, far, far_cells):
     inside, outside = (logits-top[sample]).exp(), (far-top).exp()
     total = outside+strip.layout.total(inside)
     return inside/total[sample], outside/total
-
-
-@functools.lru_cache(None)
-def turns():
-    """[12, 12, 2, 2]: (x, y) of a cell under symmetry i times turns()[i, j] is its (x, y) under symmetry j."""
-    m = replay.symmetries().reshape(12, 2, 2)
-    return np.rint(np.linalg.inv(m)).astype(np.int64)[:, None] @ m
-
-
-@torch.no_grad()
-def teach(teachers, item, device):
-    """The teachers' mean judgement of the positions of an Item: a function (strip, boards) -> (its probabilities on the cells of
-    the Boards drawn in a strip [N], its mass on legal cells outside them [samples], its value [samples]). The lessons may
-    show a position in another symmetry and with another margin than the boards."""
-    if not item.lessons:
-        return None
-    move, size, begin, cells = mover(device), len(item.weights), 0, []
-    place = np.zeros((size, 7), np.int64)    # of a position's lesson: symmetry, x, y, width, height, stride, first cell
-    outside, value = (torch.zeros(size, device=device) for _ in range(2))
-    for b in item.lessons:
-        t, index = b.targets, move(b.index)
-        strip = Strip(Layout(b.heights, b.width, device), move(b.codes), move(t['cells'].astype(np.float32)))
-        far_cells, views = move(t['far_cells']), []
-        for teacher in teachers:
-            out = teacher.heads(strip, policy_only=True)
-            views.append((*cell_softmax(out['spatial'][:, 0], strip, out['far'][:, 0], far_cells), out['value'][:, 0].float().sigmoid()))
-        inside, far, value[index] = (sum(v)/len(views) for v in zip(*views))
-        cells.append(inside)
-        outside[index] = far/far_cells.clamp_min(1)
-        rows = b.heights-1    # without the padding
-        place[b.index] = np.stack((b.symmetry, t['x'], t['y'], t['cells']//rows, rows, np.full(len(t), b.width),
-                                   begin+(np.cumsum(b.heights)-b.heights)*b.width), 1)
-        begin += len(b.codes)
-    cells = torch.cat(cells)
-
-    def lesson(strip, boards):
-        layout, t, at, index = strip.layout, boards.targets, place[boards.index], move(boards.index)
-        turn = turns()[boards.symmetry, at[:, 0]]
-        corner = (np.stack((t['x'], t['y']), 1)[:, None] @ turn)[:, 0]-at[:, 1:3]    # the board's first cell on the lesson's
-        p = torch.arange(len(strip), device=device)
-        x, y, xx, xy, yx, yy, width, height, stride, first = move(
-            np.concatenate((corner, turn.reshape(-1, 4), at[:, 3:]), 1).astype(np.int32))[layout.sample].unbind(1)
-        column, row = p % layout.width, layout.rows[p//layout.width, 3]
-        x, y = x+column*xx+row*yx, y+column*xy+row*yy
-        drawn = (x >= 0) & (x < width) & (y >= 0) & (y < height)
-        inside = torch.where(drawn, cells[torch.where(drawn, first+y*stride+x, 0)], outside[index][layout.sample])
-        inside = torch.where((strip.codes & LEGAL).ne(0) & (stride > 0), inside, 0)
-        return inside, (1-layout.total(inside)).clamp_min(0), value[index]
-    return lesson
 
 
 # Losses
@@ -484,10 +441,7 @@ class Learner:
         if self.s.plain:
             hexnet2.plain(self.model)
         self.average = hexnet2.from_checkpoint(state['average'], self.device, kernels).requires_grad_(False)
-        self.teachers = [hexnet2.from_checkpoint(torch.load(file, map_location='cpu', weights_only=True), self.device,
-                                                 kernels).requires_grad_(False).eval()
-                         for file in sorted(self.run.glob('teacher*.pt')) if any(p.get('teacher') for p in self.s.parts)]
-        self.margins = self.model.config.margin, (self.teachers or [self.model])[0].config.margin    # that of all teachers
+        self.taught = any(p.get('teacher') for p in self.s.parts)
         self.optimiser, self.at = Muon(self.model), state['step']
         self.begin, self.over = state['begin'], state.get('over', 0.)    # of the current cycle: its first step, the share done
         if self.device.type == 'cuda':
@@ -514,17 +468,13 @@ class Learner:
             file.write(json.dumps(dict(step=self.at, time=round(time.time()), **values))+'\n')
         print(json.dumps(dict(step=self.at, **values)), flush=True)
 
-    def batches(self, item):
-        guide = teach(self.teachers, item, self.device)
-        for boards in item.boards:
-            yield Batch(boards, item.weights, self.device, guide)
-
     def step(self, item, lr):
         """One update from an Item; returns the gradient norm and the summed statistics."""
         totals = {}
         for p in self.model.parameters():
             p.grad = None
-        for b in self.batches(item):
+        for boards in item.boards:
+            b = Batch(boards, item.weights, self.device)
             loss, stats = objective(self.model.heads(b.strip), b, self.s)
             (loss/self.s.batch).backward()
             for name, (total, weight) in stats.items():
@@ -556,10 +506,12 @@ class Learner:
         """Finish the current cycle, or `steps` steps of it. The end of a cycle exports and validates the averaged weights,
         and the next step begins another one, whose length may differ. The log of a new run begins with the source's losses."""
         s, store = self.s, replay.Store(self.s.store)
-        feed, last = Feed(store, s, self.margins, self.at), math.inf if steps is None else self.at+steps
+        lessons = Lessons(self.run, store) if self.taught else None
+        feed = Feed(store, s, self.model.config.margin, self.at, lessons=lessons)
+        last = math.inf if steps is None else self.at+steps
         try:
             if self.at == 0:
-                self.log(validation=self.validate(store))
+                self.log(validation=self.validate(store, lessons))
             seen, skipped, waited, sums, t = 0, 0, 0., {}, time.time()
             while self.over < 1 and self.at < last and not stop():
                 w = time.time()
@@ -582,35 +534,36 @@ class Learner:
                 if self.at % save_every == 0:
                     self.save()
                 if (self.at-self.begin) % s.check == 0 and self.over < 1:
-                    self.export('averages', store)
+                    self.export('averages', store, lessons)
         finally:
             feed.close()
         if self.over == 1:
-            self.export('checkpoints', store)
+            self.export('checkpoints', store, lessons)
             self.begin, self.over = self.at, 0.
         self.save()
 
-    def export(self, folder, store):
+    def export(self, folder, store, lessons=None):
         """Write the averaged weights to RUN/folder/<step>.pt and log how they do on held-out games."""
         (self.run/folder).mkdir(exist_ok=True)
         hexnet2.save_model(self.run/folder/f'{self.at}.pt', self.average)
-        self.log(validation=self.validate(store))
+        self.log(validation=self.validate(store, lessons))
 
     @torch.no_grad()
-    def validate(self, store, model=None):
+    def validate(self, store, lessons=None, model=None):
         """{part: metrics} of the averaged weights on a fixed sample of each part's held-out games."""
         out, s = {}, self.s
         model = (model or self.average).eval()    # drops weights packed before the last update
         for i, part in enumerate(Part(**p) for p in s.parts):
-            rows = part.rows(store, s.held_out, validation=True)
+            rows = part.rows(store, s.held_out, validation=True, lessons=lessons)
             rng = np.random.default_rng((s.seed, 1 << 21, i))
             rows = np.sort(rng.permutation(rows)[:s.validation])
             sums = {}
             for k in range(0, len(rows), s.batch):
                 part_rows = rows[k:k+s.batch]
-                weights = np.repeat(np.array([[1, 1, len(self.teachers) > 0, part.placed > 0]], np.float32), len(part_rows), 0)
-                item = render(store, part_rows, symmetries(store, part_rows, rng), weights, *self.margins, s.max_cells, s.min_cells)
-                for b in self.batches(item):
+                weights = np.repeat(np.array([[1, 1, part.teacher > 0, part.placed > 0]], np.float32), len(part_rows), 0)
+                for boards in render(store, part_rows, symmetries(store, part_rows, rng), weights, model.config.margin, s.max_cells,
+                                     s.min_cells, lessons).boards:
+                    b = Batch(boards, weights, self.device)
                     heads = model.heads(b.strip)
                     for name, (total, weight) in {**objective(heads, b, s)[1], **quality(heads, b)}.items():
                         a = sums.setdefault(name, [0., 0.])
@@ -646,13 +599,15 @@ def quality(out, b):
                 middle_error=(((p[:, 2]-b.value[:, 2])**2*b.value_weight[:, 2]).sum(), b.value_weight[:, 2].sum()))
 
 
-def initialise(run, source, settings, channels, blocks, pools=(), attention=(), margin=5, seed=0):
-    """Create a run whose network is `source` (a HexNet or HexNet2 checkpoint), grown to the given size and margin."""
+def initialise(run, source, settings, channels, blocks, pools=(), attention=(), margin=4, seed=0):
+    """Create a run whose network is `source` (a HexNet or HexNet2 checkpoint), grown or cut to the given size and margin."""
     from hexnet import load_model, save_file
     run = Path(run)
     model = load_model(source)
     model = teacher = model if isinstance(model, hexnet2.HexNet2) else hexnet2.convert(model)
-    if (channels, blocks, margin) != (model.config.channels, model.config.blocks, model.config.margin) or pools or attention:
+    if blocks < model.config.blocks or margin != model.config.margin:
+        model = hexnet2.keep(model, range(min(blocks, model.config.blocks)), margin)
+    if (channels, blocks) != (model.config.channels, model.config.blocks) or pools or attention:
         store, rng = replay.Store(settings.store), np.random.default_rng(seed)
         rows = np.unique(np.concatenate([Part(**p).rows(store, settings.held_out) for p in settings.parts]))
         rows = rng.choice(rows, 64, replace=False)
@@ -673,10 +628,10 @@ def main():
     sub = p.add_subparsers(dest='command', required=True)
     q = sub.add_parser('init')
     q.add_argument('run'), q.add_argument('--source', required=True), q.add_argument('--store', required=True)
-    q.add_argument('--channels', type=int, default=160), q.add_argument('--blocks', type=int, default=16)
+    q.add_argument('--channels', type=int, default=96), q.add_argument('--blocks', type=int, default=6)
     q.add_argument('--pools', default='', help='blocks to pool besides those of the source, comma-separated')
     q.add_argument('--attention', default='', help='blocks to follow with attention to the stones')
-    q.add_argument('--margin', type=int, default=5, help='cells drawn around the stones')
+    q.add_argument('--margin', type=int, default=4, help='cells drawn around the stones')
     q.add_argument('--set', action='append', default=[], metavar='NAME=JSON', help='override a setting')
     q = sub.add_parser('train')
     q.add_argument('run'), q.add_argument('--cycles', type=int, default=1), q.add_argument('--steps', type=int)
