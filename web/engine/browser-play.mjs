@@ -4,7 +4,7 @@ import {notePace} from './device.mjs';
 import {compressFile} from './notation.mjs';
 
 /** The tag the page shows for the device of an engine's load or loading stage: GPU when its network runs on WebGPU,
- * CPU otherwise (ONNX Runtime on WebAssembly, or an engine with no network). */
+ * CPU otherwise. */
 export function deviceLabel(device) {
   return device?.provider === 'webgpu' ? 'GPU' : 'CPU';
 }
@@ -30,7 +30,7 @@ export async function mountPlay(engines, legacy) {
     const adapt = engine => ({
       ready: async (f, checkpoint) => {
         const report = (fraction, stage) => { tag(stage); f(fraction, stage); };
-        entry.device = deviceLabel(await engine.load(report));
+        entry.device = deviceLabel(await engine.load(report, session.native.compiled));
         await engine.prepare?.(checkpoint, {progress: (fraction, live, stage) => report(fraction, stage)});
       },
       turn: async (history, budget, options) => {
@@ -66,17 +66,20 @@ export async function mountPlay(engines, legacy) {
     const [status, data, type] = await session.request(url.pathname + url.search, body, method);
     return new Response(type === 'application/json' ? JSON.stringify(data) : data, {status, headers: {'Content-Type': type}});
   };
-  let revision = -1, frame = null, pending;
+  let frame = null, pending;
   session.onchange = data => {
     const hint = document.getElementById('browser-storage');
     if (hint && data.storage.error) hint.textContent = data.storage.error;
     pending = data;
+    session.onprogress();
+  };
+  session.onprogress = () => {
     if (frame !== null) return;
     frame = requestAnimationFrame(() => {
       frame = null;
-      const value = pending;
-      globalThis.accept(value.revision === revision ? {instance: value.instance, revision: value.revision, jobs: value.jobs, clock: value.clock} : value);
-      revision = value.revision;
+      const progress = session.progressState(), value = pending ? {...pending, ...progress} : progress;
+      pending = null;
+      globalThis.accept(value);
     });
   };
   // Engine adapters can register without changing storage, routes or the Play UI.

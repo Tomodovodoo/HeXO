@@ -6,18 +6,17 @@ import {WEBGPU} from './device.mjs';
 export const GPU_PRESETS = {lightning: {simulations: 16, solver_nodes: 1024}, quick: {simulations: 64, solver_nodes: 2048},
   standard: {simulations: 256, solver_nodes: 4096}, strong: {simulations: 512, solver_nodes: 8192},
   deep: {simulations: 1024, solver_nodes: 16384}, dangerous: {simulations: 65536, solver_nodes: 4000000}};
-/** The same levels on WebAssembly, as the CPU server's ladder (python/play.py CPU_PRESETS): a simulation costs about
- * seven times as long there, so Lightning stays near a quarter of a second a turn. */
+/** The same levels on WebAssembly, as the CPU server's ladder (python/play.py CPU_PRESETS). */
 export const CPU_PRESETS = {lightning: {simulations: 4, solver_nodes: 512}, quick: {simulations: 8, solver_nodes: 1024},
   standard: {simulations: 16, solver_nodes: 2048}, strong: {simulations: 32, solver_nodes: 4096},
   deep: {simulations: 64, solver_nodes: 8192}, dangerous: {simulations: 1024, solver_nodes: 131072}};
 /** The ladder of this device: GPU_PRESETS on WebGPU, CPU_PRESETS on WebAssembly. */
 export const PRESETS = WEBGPU ? GPU_PRESETS : CPU_PRESETS;
-/** Milliseconds per two-stone turn at each level of `presets`, measured on 2026-10-08 (RTX 3070 Ti, ONNX Runtime
- * Web on 8 WebAssembly threads, network 205000) over three positions of 3 to 13 stones: the strength slider shows
- * these until the page has timed its own turns (device.mjs notePace). */
+/** Initial milliseconds per two-stone turn until notePace has measured this
+ * device. See docs/web-engine.md for the 6x96 SIMD and older ONNX timings. */
 export function turnTimes(presets) {
   return presets === GPU_PRESETS ? {lightning: 340, quick: 1000, standard: 2600, strong: 4100, deep: 4900}
+    : FAST_CPU ? {lightning: 40, quick: 40, standard: 120, strong: 210, deep: 460}
     : {lightning: 270, quick: 500, standard: 1100, strong: 1900, deep: 3400};
 }
 
@@ -48,32 +47,56 @@ export async function isolate() {
 
 import {EngineWorker} from './engine-worker.mjs';
 import {json, workerUrl} from './assets.mjs';
-import {loadFiles, modelFiles, probe} from './network.mjs';
+import {deviceThreads, loadFiles, modelFiles, probe} from './network.mjs';
 
-/** The exported networks (python tools/build_web.py model), newest first, as model/networks.json (here, else the
- * public site's) lists them:
- * [{name, manifest (relative to model/), model_version}]; empty when the site holds a single model/manifest.json. */
-export const NETWORKS = await json('model/networks.json').then(found => found.data.networks, () => []);
+const BUNDLED = 'strip/manifest.json';
+
+/** Prefer a released six-block strip on CPU. The bundled strip also works in a
+ * checkout with no exported models. A saved checkpoint always wins in the UI. */
+async function networks() {
+  const released = await json('model/networks.json').then(found => found.data.networks, () => []);
+  if (WEBGPU) return released;
+  // Keep the original single-manifest layout working for local exports.
+  if (!released.length && await json('model/manifest.json').then(() => true, () => false)) return released;
+  const strip = released.find(n => n.strip?.blocks === 6 && n.strip.channels === 96 && n.strip.margin === 4);
+  if (strip) return [strip, ...released.filter(n => n !== strip)];
+  if (released.some(n => n.name === '6x96')) return released;
+  const bundled = await json(BUNDLED).then(found => found.data, () => null);
+  if (!bundled?.strip) return released;
+  const first = {name: '6x96', path: BUNDLED, model_version: bundled.model_version, strip: bundled.strip};
+  return [first, ...released];
+}
+export const NETWORKS = await networks();
+/** Spend some of the SIMD speedup on search. Small devices keep Lightning. */
+export const FAST_CPU = !WEBGPU && Boolean(NETWORKS[0]?.strip) && deviceThreads() >= 4;
 
 /** The manifest of network `name` relative to web/engine: the newest when null, model/manifest.json without a list. */
 export function networkManifest(name = null) {
   const network = name === null ? NETWORKS[0] : NETWORKS.find(n => n.name === name);
   if (name !== null && !network) throw new Error(`Bubble has no network ${name}`);
-  return network ? `model/${network.manifest}` : 'model/manifest.json';
+  return network ? network.path ?? `model/${network.manifest}` : 'model/manifest.json';
 }
 
 export class BubbleEngine extends EngineWorker {
   /** `model` is the default manifest's path under web/engine; `prefer` 'wasm', 'webgpu-fp32' or 'webgpu-fp16' narrows the device choice. */
   constructor({model = networkManifest(), prefer = null, threads = null} = {}) {
-    super(workerUrl('worker.mjs'), 'Bubble (browser)', {model, prefer, threads});
+    super(workerUrl('worker.mjs'), 'Bubble (browser)', {model, prefer: model === BUNDLED ? 'wasm' : prefer, threads});
   }
 
-  /** The downloaded files (assets.mjs records) a load on this device may read: ONNX Runtime and the model graphs,
-   * with the WebAssembly runtime and the fp32 graph a WebGPU fallback needs. */
-  async files() {
+  /** A static play session already compiled the search binary for its game rules. */
+  load(progress, compiled) {
+    if (compiled) this.options.compiled = compiled;
+    return super.load(progress);
+  }
+
+  /** Files for startup and the seat's selected checkpoints, including CPU fallback. */
+  async files(chosen = []) {
     const {provider, precisions} = await probe(this.options.prefer), {prefer} = this.options;
-    const graphs = provider === 'webgpu' && !prefer ? [...new Set([...precisions, 'fp32'])] : precisions;
-    return [...await loadFiles(provider, prefer), ...(await modelFiles(graphs, this.options.model)).files];
+    const models = new Set([this.options.model, ...chosen.filter(name => NETWORKS.some(n => n.name === name)).map(networkManifest)]);
+    const exports = await Promise.all([...models].map(model => modelFiles(precisions, model, provider, provider === 'webgpu' && !prefer)));
+    const files = exports.flatMap(m => m.files), needsCpuRuntime = exports.some(m => !m.simd);
+    if (provider === 'wasm' && !needsCpuRuntime) return files;
+    return [...await loadFiles(provider, prefer || !needsCpuRuntime), ...files];
   }
 
   /**

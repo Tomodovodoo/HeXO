@@ -58,14 +58,15 @@ GUMBEL_EXPORTS = ('malloc', 'free', 'hxg_new', 'hxg_free', 'hxg_error', 'hxg_beg
                   'hxgo_new', 'hxgo_free', 'hxgo_step', 'hxgo_step_ready', 'hxgo_cancel', 'hxgo_done', 'hxgo_feed', 'hxgo_admit',
                   'hxgo_root', 'hxgo_install', 'hxgo_choice', 'hxgo_policy', 'hxgo_root_credits', 'hxgo_stats', 'hxgo_records', 'hxgo_record_history',
                   'hxgm_new', 'hxgm_free', 'hxgm_step', 'hxgm_step_neural', 'hxgm_cancel', 'hxgm_done', 'hxgm_feed', 'hxgm_admit',
-                  'hxgm_clock', 'hxgm_ready_limit', 'hxgm_owner', 'hxgm_install', 'hxgm_retarget',
+                  'hxgm_clock', 'hxgm_ready_limit', 'hxgm_owner', 'hxgm_install', 'hxgm_install_rows', 'hxgm_retarget',
                   'hxpe_new', 'hxpe_take', 'hxpe_request', 'hxpe_complete', 'hxpe_cancelled', 'hxpe_neural',
                   'hxp_neural', 'hxp_neural_stats', 'hxp_endpoint_queue_stats', 'hxp_neural_record',
                   'hxp_budget', 'hxp_step', 'hxp_cancel', 'hxp_drain', 'hxp_free', 'hxp_stats', 'hxp_record', 'hxp_offer',
                   'hxgf_layout', 'hxgf_take', 'hxgf_stats', 'hxgf_queued', 'hxgf_abandon_all',
-                  'hxgp_new', 'hxgp_new_rect', 'hxgp_shape', 'hxgp_free', 'hxgp_groups', 'hxgp_group', 'hxgp_features', 'hxgp_decode_split', 'hxgp_outputs',
+                  'hxgp_new', 'hxgp_new_rect', 'hxgp_shape', 'hxgp_free', 'hxgp_groups', 'hxgp_group', 'hxgp_features', 'hxgp_decode_split',
+                  'hxgp_crop', 'hxgp_board_decode', 'hxnet_new', 'hxnet_free', 'hxnet_forward',
                   'hx_new', 'hx_free', 'hx_play', 'hx_winner', 'hx_player', 'hx_remaining', 'hx_moves')
-GUMBEL_SOURCES = ('gumbel_proof.cpp', 'gumbel_feed.cpp', 'gumbel_batch.cpp')
+GUMBEL_SOURCES = ('gumbel_proof.cpp', 'gumbel_feed.cpp', 'gumbel_batch.cpp', 'gumbel_simd.cpp')
 NATIVE_EXPORTS = ('malloc', 'free', 'hx_new', 'hx_free', 'hx_play', 'hx_winner', 'hx_player', 'hx_remaining', 'hx_search')
 WASM_FLAGS = ['-std=c++20', '-O3', '-fwasm-exceptions', '-msimd128', '-sMODULARIZE', '-sEXPORT_ES6',
                 '-sENVIRONMENT=web,worker,node', '-sALLOW_MEMORY_GROWTH', '-sMAXIMUM_MEMORY=4GB', '-sFILESYSTEM=0',
@@ -337,6 +338,8 @@ def list_networks(folder):
         data = json.loads(manifest.read_text(encoding='utf-8'))
         networks.append(dict(name=manifest.parent.name, manifest=f'{manifest.parent.name}/manifest.json',
                              model_version=data['model_version'], source_sha256=data['source_sha256']))
+        if 'strip' in data:
+            networks[-1]['strip'] = data['strip']
     networks.sort(key=lambda n: (not n['name'].isdigit(), -int(n['name']) if n['name'].isdigit() else 0, n['name']))
     listing = json.dumps(dict(schema='bubble-web-networks-v1', networks=networks), indent=1)
     (folder/'networks.json').write_text(listing+'\n', encoding='utf-8')
@@ -351,8 +354,12 @@ def build_model(checkpoint, release):
     with tempfile.TemporaryDirectory() as folder:
         for name, data in sources:
             target = out/name
-            if (target/'manifest.json').exists() and json.loads((target/'manifest.json').read_text(encoding='utf-8'))['source_sha256'] == hashlib.sha256(data).hexdigest():
-                continue
+            if (target/'manifest.json').exists():
+                manifest = json.loads((target/'manifest.json').read_text(encoding='utf-8'))
+                if (manifest.get('export_version') == export_web.EXPORT_VERSION and
+                        manifest['source_sha256'] == hashlib.sha256(data).hexdigest() and
+                        all((target/file).is_file() for file in manifest['files'])):
+                    continue
             source = Path(folder)/f'{name}.pt'
             source.write_bytes(data)
             export_web.export(source, target)

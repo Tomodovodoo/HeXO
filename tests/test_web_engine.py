@@ -1148,6 +1148,25 @@ class Loading(unittest.TestCase):
 
 
 class Bundle(unittest.TestCase):
+    @unittest.skipUnless(BUILT, 'needs node and gumbel.wasm')
+    def test_simd_strip_matches_pytorch_on_active_and_far_cells(self):
+        torch.manual_seed(19)
+        net = hexnet2.HexNet2(hexnet2.Config(blocks=2, pools='1')).eval()
+        with torch.no_grad():
+            for parameter in net.parameters():
+                parameter.add_(.025*torch.randn_like(parameter))  # include the line, pool, context and both heads
+        histories = [[], NINE_STONES, [[0, 0], [1, 0], [0, 1], [6, 0]], [[4*i, 0] for i in range(10)]]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/export_web.SIMD_FILE
+            self.assertTrue(export_web.export_simd(net, path))
+            results = node(dict(kind='simd', file=str(path), histories=histories))
+        with torch.inference_mode():
+            for history, result in zip(histories, results, strict=True):
+                sample = hexcrop.encode(history, rectangular=True)
+                expected = net(torch.from_numpy(sample.planes[None]).float())
+                np.testing.assert_allclose(result['logits'], expected['policy'][0].numpy()[sample.cells], atol=.01, rtol=0)
+                self.assertAlmostEqual(result['q'], np.tanh(expected['value_logit'].item()/2), delta=.002)
+
     def test_worker_cannot_return_more_endpoints_than_requested(self):
         request=dict(history=[[0,0]],attacker='mover',neural_frontier=1)
         endpoint=dict(path=[[1,0]],reason=0)
@@ -1217,10 +1236,12 @@ class Bundle(unittest.TestCase):
         self.assertEqual((answer['proof']['installed'],answer['proof']['active'],answer['waits']),(0,0,0))
 
     def test_browser_worker_native_proofs_return_checked_evidence(self):
-        history = [[0,0],[0,8],[2,8],[1,0],[2,0],[4,8],[6,8]]
+        # Two open threes give a short checked win. This tests the worker's
+        # evidence handoff independently of how quickly WASM solves a long line.
+        history = [[0,0],[0,8],[2,8],[1,0],[2,0],[4,8],[6,8],[0,1],[0,2],[8,8],[10,8]]
         answer = node(dict(kind='worker-turn',history=history,simulations=4096,nodes=1,ms=2000,solverSlice=128,proofStamps=False))
         self.assertTrue(answer['proofs'])
-        self.assertTrue(answer['proof'])
+        self.assertEqual((answer['proof']['winner'], answer['proof']['turns']), (0, 2))
         self.assertTrue(answer['solved'])
         self.assertGreater(answer['actual_solver_nodes'], 0)
         self.assertGreater(answer['scheduler'][0]['proof']['installed'], 0)
@@ -1423,8 +1444,8 @@ class Bundle(unittest.TestCase):
         self.assertLess(result['ms'], 1000 + 500)
         self.assertGreater(result['actual_completed'], 256)
 
-    def test_a_stone_gets_its_simulations_at_the_position_and_below_it_too_on_webgpu(self):
-        for budget, provider, wide in ((2, 'wasm', False), (2, 'webgpu', False), (64, 'wasm', False), (64, 'webgpu', True)):
+    def test_only_large_webgpu_searches_spread_simulations_across_views(self):
+        for budget, provider, wide in ((64, 'wasm', False), (64, 'webgpu', False), (1024, 'webgpu', False), (1025, 'webgpu', True)):
             result = node(dict(kind='worker-turn', history=[[0,0]], simulations=budget, nodes=0, provider=provider))
             self.assertEqual(len(result['moves']), 2)
             self.assertEqual([stats['completed'] for stats in result['scheduler']], [budget]*2)
@@ -1743,6 +1764,10 @@ class Bundle(unittest.TestCase):
         record = json.loads((ENGINE/'build.json').read_text(encoding='utf-8'))
         self.assertEqual(record['sources'], build_web.sources())
         self.assertEqual(record['artefacts'], {name: build_web.digest(ENGINE/name) for name in record['artefacts']})
+        strip = json.loads((ENGINE/'strip'/'manifest.json').read_text(encoding='utf-8'))
+        for name, info in strip['files'].items():
+            path = ENGINE/'strip'/name
+            self.assertEqual(info, dict(bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
         for name, digest in record['artefacts'].items():
             if name.endswith('.wasm'):
                 self.assertEqual(digest, hashlib.sha256((ENGINE/name).read_bytes()).hexdigest())
