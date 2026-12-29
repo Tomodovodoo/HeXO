@@ -421,15 +421,15 @@ def download(run, fetch=fetch):
     step = int(re.search(r'(\d+)', tag).group(1))
     import tempfile
     (Path(run) / 'checkpoints').mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix='download.', dir=Path(run) / 'checkpoints'))
-    (staging / 'ema.pt').write_bytes(fetch(f'{RELEASES}download/{tag}/ema.pt')[0])
-    try:
-        (staging / 'manifest.json').write_bytes(fetch(f'{RELEASES}download/{tag}/manifest.json')[0])
-    except HTTPError:
-        pass
-    target = install(run, staging / 'ema.pt', step)
-    shutil.rmtree(staging)
-    return target
+    with tempfile.TemporaryDirectory(prefix='download.', dir=Path(run) / 'checkpoints',
+                                     ignore_cleanup_errors=True) as staging:
+        staging = Path(staging)
+        (staging / 'ema.pt').write_bytes(fetch(f'{RELEASES}download/{tag}/ema.pt')[0])
+        try:
+            (staging / 'manifest.json').write_bytes(fetch(f'{RELEASES}download/{tag}/manifest.json')[0])
+        except HTTPError:
+            pass
+        return install(run, staging / 'ema.pt', step)
 
 
 def positive(text):
