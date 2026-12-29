@@ -68,17 +68,12 @@ class ActorSettings:
     hybrid_quantum: int = 128
     hybrid_views: int = 1
     hybrid_depth: int = 8
-    hybrid_proof_workers: int = 12 # most CPU proof workers shared by every producer's live games
-    hybrid_proof_floor: int = 2 # fewest serving proof workers when the GPU waits for rows (hybrid_selfplay.ProofSizer); at or above hybrid_proof_workers fixes the count
-    hybrid_proof_slice_ms: int = 8
-    hybrid_proof_budget: float = .1 # share of each graph owner's time proof steps may take before it stops admitting jobs (docs/search-scheduler-design.md)
-    hybrid_proof_stamps: bool = True # proof loops reuse the solver's stamp library of earlier certificates (tactical_proof stamps)
     full_sims: int = 64          # recorded policy targets come from these searches
     cheap_sims: int = 12         # value-only positions; no policy row
     full_fraction: float = .25   # KataGo playout-cap randomization share
     full_turns: bool = False     # a turn's second stone repeats its first stone's full or cheap draw
     search_budget_jitter: float = 0. # uniform fractional band around each full/cheap budget; keeps its mean
-    solver_free_fraction: float = 0. # per-game hybrid cohort without threat solver, frontier proofs or certificate reuse
+    solver_free_fraction: float = 0. # per-game hybrid cohort without the threat solver, played out past a proven root
     # Deep-side self-play cohort: in a game drawn with probability deep_fraction (own-model games only), one random
     # side makes every search full, at deep_multiplier times full_sims (same jitter band) with deep_root_samples
     # (0 = root_samples). It plays the attacks the other side misjudges; both sides train.
@@ -210,13 +205,10 @@ class ActorSettings:
             raise ValueError('hybrid_round_barrier requires hybrid_scheduler')
         if not 0 <= self.hybrid_producers <= 16 or not 4 <= self.hybrid_quantum <= 128 or not 1 <= self.hybrid_views <= 64 or not 1 <= self.hybrid_depth <= 32:
             raise ValueError('Invalid hybrid scheduler producer, quantum, view or depth setting')
-        if (not 0 <= self.hybrid_proof_workers <= 16 or not 1 <= self.hybrid_proof_floor <= 16
-                or not 0 < self.hybrid_proof_slice_ms <= 1000 or not 0 < self.hybrid_proof_budget <= 1):
-            raise ValueError('Invalid hybrid proof worker, slice or budget setting')
         if self.hybrid_scheduler and (self.pv_check or self.proven_line_rows or
                 any((self.solver_root_nodes,self.solver_finalist_nodes,self.solver_threat_nodes,
                      self.solver_deep_nodes,self.solver_leaf_nodes))):
-            raise ValueError('hybrid_scheduler uses frontier slices instead of legacy solver budgets, PV checks or '
+            raise ValueError('hybrid_scheduler has the threat solver instead of legacy solver budgets, PV checks or '
                              'certificate line rows; set hybrid_scheduler to false for those')
         producers, share = self.producers
         if not 1 <= share <= producers:
@@ -485,11 +477,14 @@ class RunConfig:
 
 SECTIONS = dict(model=ModelSettings, actor=ActorSettings, learner=LearnerSettings, evaluation=EvaluationSettings)
 # Settings of earlier versions, ignored when a config or a checkpoint manifest is read.
-RETIRED = dict(actor=('flat_engine',), evaluation=('round_games', 'model_cache', 'uncertainty_parity'),
+RETIRED = dict(actor=('flat_engine', 'hybrid_proof_workers', 'hybrid_proof_floor', 'hybrid_proof_slice_ms',
+                      'hybrid_proof_budget', 'hybrid_proof_stamps', 'native_proof_workers', 'native_proof_slice_ms',
+                      'native_proof_budget'),
+               evaluation=('round_games', 'model_cache', 'uncertainty_parity'),
                learner=('policy_cache_mb', 'protect_steps', 'replace_interval', 'replace_margin', 'perturb'))
 # Settings older configs and manifests store under another name, read as their current one.
 RENAMED = dict(actor={'native_'+key: 'hybrid_'+key for key in ('scheduler', 'round_barrier', 'producers', 'model_producers',
-               'quantum', 'views', 'depth', 'proof_workers', 'proof_slice_ms', 'proof_budget')})
+               'quantum', 'views', 'depth')})
 
 
 def append_line(path, record):

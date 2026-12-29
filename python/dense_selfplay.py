@@ -721,7 +721,7 @@ class SelfPlayGame:
         self.sides, self.settings, self.seed, self.reason, self.adjudicated = sides, settings, seed, None, None
         self.solver, self.schedule = dense_solver.Budgets.of(settings), dense_solver.Schedule.of(settings)
         if hybrid and (dense_solver.active(self.solver, self.schedule) or settings.solver_leaf_nodes):
-            raise ValueError('Hybrid self-play uses frontier slice settings, not legacy solver query budgets')
+            raise ValueError('Hybrid self-play has the threat solver, not legacy solver query budgets')
         self.learner, self.opponent = learner, opponent
         self.rng = np.random.default_rng(seed)
         budget_seed, cohort_seed, deep_seed = np.random.SeedSequence(seed).spawn(3)
@@ -1380,27 +1380,10 @@ def shard_name(after=''):
     return f'{ms:013d}{os.getpid() % 1000:03d}'
 
 
-def without_missing_proofs(settings):
-    """`settings` with no hybrid proof workers when the tactical solver build does not load; search itself needs
-    no solver."""
-    if not (settings.hybrid_scheduler and settings.hybrid_proof_workers):
-        return settings
-    try:
-        from tactical_proof import NativeTactics
-        NativeTactics().close()
-    except (OSError, ValueError, KeyError):
-        return replace(settings, hybrid_proof_workers=0)
-    return settings
-
-
 def worker(args):
     run = Path(args.run)
     config = dense_config.load(run)
-    requested = dense_config.override(config.actor, args)
-    settings = without_missing_proofs(requested)
-    if settings != requested:
-        log_event(run, 'actor', 'warning', 'tactical solver not built: hybrid search runs without proof workers',
-                  process=args.worker)
+    settings = dense_config.override(config.actor, args)
     config = replace(config, actor=settings)
     torch.backends.cudnn.benchmark = False
     status_path = run/('actor-status.json' if args.worker == 0 else f'actor-status-{args.worker}.json')

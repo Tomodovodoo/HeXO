@@ -12,9 +12,6 @@ from urllib.error import URLError
 from hexo import Game, library
 from time_control import allowance
 
-PROOF_WORKERS = 2   # hybrid timed turns: proof workers of the turn's private loop (solver.workers)
-PROOF_BUDGET = 1.   # share of the graph owner's time proof steps may take (solver.budget, ProofLoop owner_budget)
-
 
 def precise_timer():
     """Request precise Windows waits in this process; the owner must release it."""
@@ -26,16 +23,6 @@ def precise_timer():
     if timer.timeBeginPeriod(1):
         raise RuntimeError('Could not request 1 ms native search timers')
     return timer
-
-
-def proof_settings(solver):
-    """The checked proof workers and owner budget of a timed Bubble's `solver` settings."""
-    workers, budget = solver.get('workers', PROOF_WORKERS), solver.get('budget', PROOF_BUDGET)
-    if type(workers) is not int or not 1 <= workers <= 64:
-        raise ValueError('solver.workers must be an integer from 1 to 64')
-    if type(budget) not in (int, float) or not 0 < budget <= 1:
-        raise ValueError('solver.budget must lie in (0, 1]')
-    return workers, float(budget)
 
 
 READY_ROWS = 24  # queued rows at which a turn's owner stops gathering views and exports a batch
@@ -50,12 +37,11 @@ STONES = dict(views=8, pass_simulations=64, root_samples=16, choice='policy')
 SEARCH = TREE | STONES
 WHOLE = 4096    # simulations a turn from which whole turns compete (dense_turn)
 SETTINGS = dict(search={'enabled', 'simulations', 'max_simulations', *SEARCH},
-                solver={'enabled', 'stamps', 'workers', 'budget'})
+                solver={'enabled', 'stamps'})
 
 
 def check_settings(search, solver):
-    """Raise ValueError unless `search` and `solver` hold only timed Bubble SETTINGS with valid values. Proof
-    workers and budget apply only while both search and solver are on."""
+    """Raise ValueError unless `search` and `solver` hold only timed Bubble SETTINGS with valid values."""
     for group, options in (('search', search), ('solver', solver)):
         if not isinstance(options, dict) or options.keys()-SETTINGS[group]:
             raise ValueError(f'Unsupported {group} settings: {options}')
@@ -73,15 +59,11 @@ def check_settings(search, solver):
     for name in TREE:
         if type(chosen[name]) not in (int, float) or not 0 <= chosen[name] < float('inf'):
             raise ValueError(f'search.{name} must be a finite nonnegative number')
-    if search.get('enabled', True) and solver.get('enabled', True):
-        proof_settings(solver)
-    elif {'workers', 'budget'} & solver.keys():
-        raise ValueError('Proof workers and budget apply to searching turns with the solver on')
 
 
 SAVED_IDS = dict(kind=('native', 'drip'), engine=('native:Native', 'drip:Drip'), id=('native:Native', 'drip:Drip'),
                  name=('Native', 'Drip'), checkpoint=('native', 'drip'), badge=('native', 'drip'))
-RETIRED = dict(search=('hybrid_scheduler', 'native_scheduler'), solver=('nodes', 'leaf'))
+RETIRED = dict(search=('hybrid_scheduler', 'native_scheduler'), solver=('nodes', 'leaf', 'workers', 'budget'))
 
 
 def saved_ids(record):
@@ -215,8 +197,8 @@ def whole_turn(player, history, limits, cancel, publish=lambda result: None):
     game.close()
     result = dict(moves=legal_turn(history), backend='dense', checkpoint=player.checkpoint,
                   model_sha256=player.model_sha256, player=side, win_probability=None, suggestions=[], winning_line=[],
-                  threat=None, proof_status='UNKNOWN', solver_status='off', settings=dict(player.options),
-                  completed=0, scheduler_completed=0, evaluated=0, solver_nodes=0, stones=[], root_searches=[])
+                  threat=None, proof_status='UNKNOWN', settings=dict(player.options),
+                  completed=0, scheduler_completed=0, evaluated=0, stones=[], root_searches=[])
 
     def stopped():
         return cancel.is_set() or time.monotonic() >= normal
@@ -311,17 +293,14 @@ def policy_turn(player, history, limits, cancel, publish=lambda result: None):
 
 
 def graph_key(player, limits):
-    """What a later turn must share with a turn of `limits` to go on with its graph and proof pool."""
+    """What a later turn must share with a turn of `limits` to go on with its graph and pool."""
     limits = SEARCH | limits
-    return (player.model_sha256, player.options['solver'], bool(getattr(player.prover, 'stamps', False)),
-            limits.get('proof_workers', PROOF_WORKERS), limits.get('proof_budget', PROOF_BUDGET),
-            limits['views'], limits['pass_simulations'], *(limits[name] for name in TREE))
+    return player.model_sha256, limits['views'], limits['pass_simulations'], *(limits[name] for name in TREE)
 
 
 def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
-    """A clocked hybrid turn: native graph owner, batched inference and concurrent proof slices, with SEARCH for the
-    search settings `limits` leaves out. The graph and its proof pool stay on `player._timed_hybrid` for the next turn
-    while `graph_key` agrees."""
+    """A clocked hybrid turn: native graph owner and batched inference, with SEARCH for the search settings `limits`
+    leaves out. The graph and its pool stay on `player._timed_hybrid` for the next turn while `graph_key` agrees."""
     started = time.monotonic()
     limits = SEARCH | limits
     import numpy as np
@@ -331,17 +310,14 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
     hard = limits.get('response_deadline', turn_deadline)
     normal = min(turn_deadline-limits['reserve_ms']/1000,
                  limits.get('search_deadline', started + limits['normal_ms']/1000))
-    workers, budget = limits.get('proof_workers', PROOF_WORKERS), limits.get('proof_budget', PROOF_BUDGET)
     game = Game(history)
     side, remaining = game.player, game.remaining
     result = dict(moves=legal_turn(history), backend='dense', checkpoint=player.checkpoint,
                   model_sha256=player.model_sha256, player=side, win_probability=None,
                   suggestions=[], winning_line=[], threat=None,
-                  proof_status='UNKNOWN', solver_status='concurrent' if player.options['solver'] else 'off',
-                  settings=dict(player.options) | dict(simulations=limits.get('simulations'), solver_slice_ms=8,
-                      search_choice=limits['choice'],
-                      proof_workers=workers, proof_budget=budget),
-                  completed=0, scheduler_completed=0, evaluated=0, solver_nodes=0, stones=[], root_searches=[])
+                  proof_status='UNKNOWN',
+                  settings=dict(player.options) | dict(simulations=limits.get('simulations'), search_choice=limits['choice']),
+                  completed=0, scheduler_completed=0, evaluated=0, stones=[], root_searches=[])
     service = None
     def stopped():
         return cancel.is_set() or time.monotonic() >= normal
@@ -408,16 +384,9 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
             graph = GameGraph(player.evaluator, player.model_sha256, history, seed=1740,
                               cache=player.cache, tactics=True, round_barrier=True,
                               **{name: limits[name] for name in TREE})
-            pool = None
             try:
                 pool = SearchPool([graph], quantum=passes, views=views, depth=8, work=1, seed=1740)
-                if player.options['solver']:
-                    pool.enable_proofs(player.tactical_package, workers=workers, queue=8*workers,
-                                       slice_ms=8, stamps=bool(getattr(player.prover, 'stamps', False)),
-                                       owner_budget=budget)
             except BaseException:
-                if pool is not None:
-                    pool.close()
                 graph.close()
                 raise
             kept = player._timed_hybrid = graph, pool, key
@@ -425,7 +394,6 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
         # The preceding service stopped the pool. Re-arm its retained graph only
         # while detached, before a new service takes exclusive ownership.
         pool.retarget(0, history, work=1)
-        before = pool.proofs.stats() if pool.proofs is not None else None
         # The views' leaves split into batches of about READY_ROWS, several in flight, so the GPU runs one batch
         # while the producer installs another (Play turns at 1 s, quiet GPU: 3.3k -> 3.7k evaluations/s).
         service = InferenceService([pool], [player.evaluator], batch_size=128, quantum=min(128, max(64, passes)),
@@ -589,11 +557,6 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
                 service.close()
                 result['inference'] = service.stats()
                 result['evaluated'] = result['inference']['launched_rows']
-                if pool.proofs is not None:
-                    after = pool.proofs.stats()
-                    result['proof_work'] = {key: after[key]-before[key] for key in
-                        ('submitted', 'finished', 'installed', 'unknown', 'fresh_nodes', 'missing_fresh', 'worker_service_ms')}
-                    result['solver_nodes'] = result['proof_work']['fresh_nodes']
         finally:
             game.close()
     result['elapsed_ms'] = (time.monotonic()-started)*1000
@@ -648,11 +611,10 @@ def _worker(connection, cancellation, config):
                 identity['kernel_preparation'] = dict(milliseconds=(time.monotonic()-started)*1000)
             search_limits = {name: value for name, value in search.items() if name in SEARCH}
             search_limits['simulations'] = search.get('max_simulations', search.get('simulations'))
-            search_limits['proof_workers'], search_limits['proof_budget'] = proof_settings(solver)
             if player.options['search'] and player.evaluator.cuda:
-                # CUDA capture alone does not initialize packed inference,
-                # its launcher thread or the proof pool. Exercise that path
-                # before accepting short clocks, then discard its searches.
+                # CUDA capture alone does not initialize packed inference
+                # or its launcher thread. Exercise that path before
+                # accepting short clocks, then discard its searches.
                 started = time.monotonic()
                 prepared = hybrid_turn(player, [[0, 0]], allowance(movetime=1000) |
                     search_limits | dict(simulations=64), cancellation)

@@ -79,7 +79,7 @@ struct RootEvent {
   void timing(const char* name,double ms){text.pop_back();text+=",\""+std::string(name)+"\":"+std::to_string(ms)+'}';}
 };
 struct Command {int game,samples,views;uint64_t token,work;double ms,noise,concentration,temperature;std::vector<int64_t> cells;
- int kind=0;std::shared_ptr<gumbel::GameStore> replacement;gumbel::Settings settings;bool proof_enabled=true;uint64_t seed=0;Clock::time_point queued{};
+ int kind=0;std::shared_ptr<gumbel::GameStore> replacement;gumbel::Settings settings;uint64_t seed=0;Clock::time_point queued{};
  int in_flight=-1,keep=-1;};   // the root's limit of pending evaluations from now on, and the graph's of nodes for this move; below 0 what they have
 struct Producer:std::enable_shared_from_this<Producer> {
  Broker& broker;owner::Pool& pool;int model,index,worker_request=0;
@@ -344,7 +344,7 @@ struct Broker {
    for(auto& p:producers)if(p)p->thread=std::thread([source=p]{source->run();});
   }catch(...){lock.unlock();cancel();for(auto& p:producers)if(p && p->thread.joinable())p->thread.join();throw;}
  }
- void retarget(int producer,int game,uint64_t expected,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,gumbel::Tree* source=nullptr,const char* version=nullptr,uint64_t seed=0,bool proof_enabled=true,int in_flight=-1,int keep=-1){
+ void retarget(int producer,int game,uint64_t expected,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,gumbel::Tree* source=nullptr,const char* version=nullptr,uint64_t seed=0,int in_flight=-1,int keep=-1){
   auto queued=Clock::now();
   if(!continuous || !started || cancelled || producer<0 || producer>=int(producers.size()) || count<0 || (count && !cells) ||
      (!work && !(ms>0) && !source) || !std::isfinite(ms) || ms<0 || samples<1 || samples>1024 || views<1 || views>64 || !std::isfinite(noise) || noise<0 || noise>1 || !std::isfinite(concentration) || concentration<0 || !std::isfinite(temperature) || !(temperature>0))
@@ -363,7 +363,7 @@ struct Broker {
       std::any_of(source->state->pins.begin(),source->state->pins.end(),[&](const auto& pin){return pin.first!=source;}))
     throw std::runtime_error("Replacement requires a fresh graph of the slot's frozen model");
    for(int i=0;i<count;++i)if(source->board.cells[i]!=Cell{cells[2*i],cells[2*i+1]})throw std::runtime_error("Replacement history mismatch");
-   command.kind=2;command.replacement=source->state;command.settings=*source;command.seed=seed;command.proof_enabled=proof_enabled;
+   command.kind=2;command.replacement=source->state;command.settings=*source;command.seed=seed;
   }
   p.commands.push_back(std::move(command));p.requested[game]=true;p.progress[game]={};
   // A successful replacement transfers the source Tree. Destroy its caller
@@ -639,7 +639,7 @@ inline void Producer::run()noexcept{
     if(command.kind==2){
      gumbel::Tree source(command.seed,command.replacement);source.shared=source.graph=true;source.configure(command.settings);
      std::vector<Cell> history;for(size_t i=0;i<command.cells.size();i+=2)history.push_back({command.cells[i],command.cells[i+1]});source.root_at(history);
-     auto retired=pool.replace(command.game,source,command.samples,command.views,command.work,command.ms,command.noise,command.concentration,command.temperature,command.seed,command.proof_enabled);
+     auto retired=pool.replace(command.game,source,command.samples,command.views,command.work,command.ms,command.noise,command.concentration,command.temperature,command.seed);
      broker.reclaim_owner(*this,std::move(retired));
      auto& o=*pool.games[command.game];
      if(command.ms){o.started=command.queued;if(o.expired()){o.deadline=true;o.stop();}}
@@ -799,7 +799,7 @@ inline RootEvent Producer::result(int index,uint64_t token,uint64_t sequence){
  int producer=this->index;
  std::ostringstream out;out<<std::setprecision(17);
  auto cells=[&](const std::vector<Cell>& h){out<<'[';for(size_t j=0;j<h.size();++j){if(j)out<<',';out<<'['<<h[j].q<<','<<h[j].r<<']';}out<<']';};
-  out<<"{\"producer\":"<<producer<<",\"model\":"<<model<<",\"game\":"<<index<<",\"token\":"<<token<<",\"proof_enabled\":"<<(o.proof_enabled?"true":"false")<<",\"history\":";cells(o.focus);
+  out<<"{\"producer\":"<<producer<<",\"model\":"<<model<<",\"game\":"<<index<<",\"token\":"<<token<<",\"history\":";cells(o.focus);
  if(sequence)out<<",\"kind\":\"progress\",\"snapshot_sequence\":"<<sequence<<",\"comparison_passes\":"<<o.views[0].passes<<",\"credit_source\":\"completed_comparisons\"";
  out<<",\"action\":["<<action[0]<<','<<action[1]<<"],\"exact_winner\":"<<n.exact_winner<<",\"proof_plies\":"<<n.distance<<",\"completed\":"<<o.completed<<",\"issued\":"<<o.issued<<",\"root_completed\":"<<o.views[0].completed<<",\"elapsed_ms\":"<<o.elapsed()<<",\"node_value\":"<<n.evaluation()<<",\"mean_value\":"<<n.q<<",\"network_value\":";
  if(raw_known)out<<raw;else out<<"null";
@@ -844,10 +844,9 @@ HX_API void hxb_owner_reclaim_stats(void* p,uint64_t* out){auto& b=*static_cast<
  std::array<uint64_t,6> values{uint64_t(std::count_if(b.garbage.begin(),b.garbage.end(),[](const auto& r){return bool(r.game);})),uint64_t(b.reclaiming_owner),b.reclaimed_owners,b.owner_reclaim_ns,uint64_t(b.retirement_reserved),b.retirement_deferred};std::copy(values.begin(),values.end(),out);}
 HX_API int hxb_start(void* p,double ms){try{static_cast<inference::Broker*>(p)->start(ms);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_continuous(void* p){auto& b=*static_cast<inference::Broker*>(p);if(b.started){gumbel::error="Configure continuous mode before starting";return 0;}b.continuous=true;return 1;}
-HX_API int hxb_retarget(void* p,int producer,int game,uint64_t expected,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,int in_flight,int keep){try{static_cast<inference::Broker*>(p)->retarget(producer,game,expected,cells,count,work,ms,samples,views,noise,concentration,temperature,nullptr,nullptr,0,true,in_flight,keep);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+HX_API int hxb_retarget(void* p,int producer,int game,uint64_t expected,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,int in_flight,int keep){try{static_cast<inference::Broker*>(p)->retarget(producer,game,expected,cells,count,work,ms,samples,views,noise,concentration,temperature,nullptr,nullptr,0,in_flight,keep);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_release(void* p,int producer,int game,uint64_t expected){try{static_cast<inference::Broker*>(p)->release(producer,game,expected);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_replace(void* p,int producer,int game,uint64_t expected,void* source,const char* version,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,uint64_t seed){try{if(!source)throw std::runtime_error("Missing replacement graph");static_cast<inference::Broker*>(p)->retarget(producer,game,expected,cells,count,work,ms,samples,views,noise,concentration,temperature,static_cast<gumbel::Tree*>(source),version,seed);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
-HX_API int hxb_replace_proofs(void* p,int producer,int game,uint64_t expected,void* source,const char* version,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,uint64_t seed,int enabled){try{if(!source || (enabled!=0 && enabled!=1))throw std::runtime_error("Invalid replacement proof mode");static_cast<inference::Broker*>(p)->retarget(producer,game,expected,cells,count,work,ms,samples,views,noise,concentration,temperature,static_cast<gumbel::Tree*>(source),version,seed,enabled!=0);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_wait_event(void* p,double ms){return static_cast<inference::Broker*>(p)->wait_event(ms);}
 HX_API const char* hxb_event(void* p){try{return static_cast<inference::Broker*>(p)->event();}catch(const std::exception& e){gumbel::error=e.what();return nullptr;}}
 // Borrowed immutable storage lasts until the next event or service destruction.

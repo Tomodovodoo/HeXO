@@ -516,7 +516,7 @@ class ThreatNodes(unittest.TestCase):
         """The episode and rows of a seeded game from PROOF."""
         s = settings(full_fraction=1., max_plies=len(self.opening)+plies, threat_nodes=1024)
         if hybrid:
-            s = replace(s, hybrid_scheduler=True, hybrid_producers=1, hybrid_quantum=8, hybrid_proof_workers=0, game_graph=192)
+            s = replace(s, hybrid_scheduler=True, hybrid_producers=1, hybrid_quantum=8, game_graph=192)
         entry = dict.fromkeys(dense_selfplay.RESTART_SOURCE)
         game = dense_selfplay.SelfPlayGame([tiny_model()]*2, replace(s, **changes), 7, restart=(entry, self.opening),
                                            hybrid=hybrid)
@@ -548,12 +548,15 @@ class ThreatNodes(unittest.TestCase):
                         self.assertLess(np.count_nonzero(row['policy']), 20)
 
     def test_a_proof_can_end_the_game(self):
-        episode, rows = self.play(adjudicate_proven=True)
-        self.assertEqual((episode['winner'], episode['reason'], len(rows)), (self.mover, 'proven', 1))
+        for hybrid in (False, True):
+            with self.subTest(hybrid=hybrid):
+                episode, rows = self.play(hybrid=hybrid, adjudicate_proven=True)
+                self.assertEqual((episode['winner'], episode['reason'], len(rows)), (self.mover, 'proven', 1))
 
     def test_a_solver_free_game_searches_without_it(self):
-        episode, rows = self.play(plies=2, hybrid=True, solver_free_fraction=1.)
+        episode, rows = self.play(plies=2, hybrid=True, solver_free_fraction=1., adjudicate_proven=True)
         self.assertTrue(episode['solver_free'])
+        self.assertEqual((episode['reason'], len(rows)), ('cap', 2))
         self.assertFalse(any(r.get('proven') for r in rows))
         self.assertTrue(all(np.count_nonzero(r['policy']) > 20 for r in rows))
 

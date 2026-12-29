@@ -3614,8 +3614,8 @@ class Session:
                 raise
 
     def timed_config(self, seat):
-        """The `timed_engine` configuration of `seat`, its simulations as a ceiling and a nonzero solver_nodes turning
-        on the turn's time-sliced proofs; ValueError for an engine that cannot keep a clock (`keeps_clock`)."""
+        """The `timed_engine` configuration of `seat`, its simulations as a ceiling; ValueError for an engine that
+        cannot keep a clock (`keeps_clock`)."""
         entry, budget = self.entries[seat['engine']], seat['budget']
         kind = entry['kind']
         if not keeps_clock(entry):
