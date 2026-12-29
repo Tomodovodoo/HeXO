@@ -96,6 +96,7 @@ class Settings:
     soft: float = 8.              # KataGo's; its gradients are far smaller than those of the policy
     optimistic: float = 1.
     value: float = 1.
+    bootstrap: float = .7         # share of the long average in the value's target; the rest is the result (see objective)
     averages: float = .4          # each of the three temporal value averages
     doubt: float = 2.
     occupancy: float = .5         # per position the cell losses of four maps, summed over empty cells and divided by 100
@@ -328,11 +329,15 @@ def objective(out, b, s):
             cross = normaliser[:, column]-total(spatial[:, column]*target)-torch.where(rest > 0, far[:, column].clamp_min(-1e9), 0)*rest
             lessons[name] = cross-torch.special.entr(rest)-total(torch.special.entr(target)), b.taught, s.soft if column else s.policy
 
-    # Values. The error to expect of the shortest average, and from it KataGo's optimistic policy: that of the positions
-    # whose next search values beat the prediction by more than about 1.5 expected errors.
+    # Values. Results are few and noisy: a value head trained on 1,800 games judged others equally well with either target at
+    # its best, but overtraining on results alone cost it twice as much (0.063 against 0.026-0.038 nats).
     values, doubt = out['value'].float().split((4, 1), 1)
-    value = F.binary_cross_entropy_with_logits(values, b.value, reduction='none')
+    result, long = b.value[:, 0], b.value[:, VALUES.index('long')]
+    result = torch.where(b.value_weight[:, VALUES.index('long')] > .3, torch.lerp(result, long, s.bootstrap), result)
+    value = F.binary_cross_entropy_with_logits(values, torch.cat((result[:, None], b.value[:, 1:]), 1), reduction='none')
     value_weight = b.value_weight*b.value_scale[:, None]
+    # The error to expect of the shortest average, and from it KataGo's optimistic policy: that of the positions whose
+    # next search values beat the prediction by more than about 1.5 expected errors.
     excess, doubt = b.value[:, 1]-values[:, 1].detach().sigmoid(), F.softplus(doubt[:, 0])
     error = F.huber_loss(doubt, excess**2, reduction='none', delta=.4)
     hope = ((excess/(doubt.detach()+1e-3).sqrt()-1.5)*3).sigmoid()*b.value_weight[:, 1]

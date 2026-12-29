@@ -372,7 +372,10 @@ class Data(unittest.TestCase):
                         if b.weight[j, head]:
                             whole = torch.cat((logits[legal, column], out['far'][j, column:column+1]))
                             want[key] += float(weight*F.cross_entropy(whole[None], target[None]/target.sum()))
-                bce = F.binary_cross_entropy_with_logits(out['value'][j, :4], b.value[j], reduction='none')*b.value_weight[j]*value[j]
+                goal = b.value[j].clone()
+                if b.value_weight[j, 3] > .3:
+                    goal[0] = .3*goal[0]+.7*goal[3]
+                bce = F.binary_cross_entropy_with_logits(out['value'][j, :4], goal, reduction='none')*b.value_weight[j]*value[j]
                 want['value'] += float(bce[0])
                 want['averages'] += float(bce[1:].sum())
                 mine = torch.tensor([player_at(int(b.remaining[j] == 2)+int(w)-1) == player_at(int(b.remaining[j] == 2)) for w in when])
