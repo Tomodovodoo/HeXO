@@ -60,12 +60,17 @@ CPU_PRESETS = dict(lightning=dict(simulations=4, solver_nodes=512), quick=dict(s
                    standard=dict(simulations=16, solver_nodes=2048), strong=dict(simulations=32, solver_nodes=4096),
                    deep=dict(simulations=64, solver_nodes=8192), dangerous=dict(simulations=1024, solver_nodes=131072))
 PRESET_NAMES = list(PRESETS['bubble'])
-# Milliseconds per two-stone Bubble turn at each level of the GPU and the CPU ladder, measured on 2026-10-08 with
-# network 205000 (RTX 3070 Ti, Ryzen 9 5900X, the training run sharing both): the strength slider's estimate until
-# this server has timed moves of its own (`Session.note_pace`).
-TURN_MS = dict(GPU=dict(lightning=250, quick=650, standard=1400, strong=2000, deep=4100),
+# Milliseconds per two-stone Bubble turn at each level of the GPU ladder (network 587500 on an RTX 3070 Ti, 2026-12-29)
+# and of the CPU ladder (network 205000 on a Ryzen 9 5900X beside a training run, 2026-10-08): the strength slider's
+# estimate until this server has timed moves of its own (`Session.note_pace`).
+TURN_MS = dict(GPU=dict(lightning=120, quick=150, standard=300, strong=480, deep=500),
                CPU=dict(lightning=750, quick=850, standard=1700, strong=3100, deep=6600))
-HYBRID = dict(quantum=32, views=8, depth=8)  # the graph owner of every Bubble search (see `search`, docs/play.md)
+# How a Bubble search spends its simulations (see `search`, docs/play.md), in slices of `quantum`. Up to `most` a stone they
+# all compare the position's best moves, and a visit knows nearly all before it. A larger search keeps the network busy:
+# `views` positions at once, root candidates drawn anew for each slice, a whole halving round in flight.
+PUCT = dict(puct=1.8, urgency=.7)
+FOCUSED = dict(most=1024, quantum=128, views=1, samples=8, tree=dict(PUCT, round_barrier=False, gumbel_scale=0.))
+WIDE = dict(quantum=32, views=8, samples=16, tree=dict(PUCT, round_barrier=True, gumbel_scale=1.))
 PROOF_BUDGET = .1  # share of the owner's time its proof frontier may take (ProofLoop owner_budget)
 SEEDS = itertools.count(1740)  # owner seeds: repeated searches of a position draw new root samples
 REFRESH_SHARE = .25  # share of a saved analysis's simulations, the analysis budget's at most, a refresh searches again
@@ -488,7 +493,7 @@ def search_key(weights, entry, budget=None):
     cannot mix."""
     key = weights + (f"~q{entry['q_range_floor']!r}" if entry.get('q_range_floor') else '')
     if entry.get('kind') == 'bubble':
-        key += '~hybrid-frontier-v1'
+        key += '~hybrid-frontier-v2'
     if budget and budget.get('solver_ms'):
         key += f"~solver{budget['solver_ms']}"
     if budget and entry.get('kind') == 'bubble':
@@ -1236,13 +1241,13 @@ def frontier_facts(records):
 def search(bubble, roots, proofs=None, watch=lambda n: None, live=None, stamps=False, ms=None):
     """Hybrid scheduler work on the game graphs of `roots` ([(graph, simulations)], each graph at its root), in one
     SearchPool whose games share `bubble`'s packed network batches. Each graph's native owner completes
-    `simulations` simulations over up to HYBRID['views'] views: its root and the positions below it, at most
-    HYBRID['depth'] placements down, in quanta of at most HYBRID['quantum'], with 16 root samples and the round
-    barrier. With `proofs` (shared hybrid_scheduler.ProofWorkers) each owner also runs a proof frontier on those
-    workers, at most PROOF_BUDGET of the owner's time. `watch(n)` receives the network rows launched since its last
-    call and may raise Cancelled, which ends every search; while it returns True the network work waits and the
-    proofs go on. `live(frame)` receives the first root's progress frames
-    (InferenceService.progress) at most every 0.3 s. Returns per root its owner's final root record in
+    `simulations` simulations, all at its root when no root asks for more than FOCUSED['most'], else as WIDE says: its
+    views are the root and positions at most 8 placements below it. With `proofs` (shared
+    hybrid_scheduler.ProofWorkers) each owner also runs a proof frontier on those workers, at most PROOF_BUDGET of
+    the owner's time. `watch(n)` receives the network rows launched since its last call and may raise Cancelled, which
+    ends every search; while it returns True the network work waits and the proofs go on. `live(frame)` receives the
+    first root's progress frames (InferenceService.progress), one for a slice at most and every 0.3 s at most. Returns
+    per root its owner's final root record in
     GameGraph.result's shape (`actions`, improved `policy`, `completed_q`, `values`, `visits`, `node_value`,
     `exact_winner`, `proven`, `proof_plies`), its `action` the highest improved-policy stone, or the owner's choice at an exact or policy-free root;
     `completed`, the simulations the owner completed; `proofs`, the
@@ -1253,11 +1258,15 @@ def search(bubble, roots, proofs=None, watch=lambda n: None, live=None, stamps=F
     from hybrid_scheduler import InferenceService, SearchPool
     evaluator = bubble.scheduler()
     histories = [[list(p) for p in graph.history] for graph, _ in roots]
-    # Match the browser's slices: leave work after the first root comparison.
-    # A pool shares its quantum, so its smallest budget must also fit two slices.
-    quantum = max(4, min(HYBRID['quantum'], min(simulations for _, simulations in roots) // 2))
-    pool = SearchPool([graph for graph, _ in roots], quantum=quantum, views=HYBRID['views'], depth=HYBRID['depth'],
-                      work=1, seed=next(SEEDS))
+    budgets = [simulations for _, simulations in roots]
+    shape = FOCUSED if max(budgets) <= FOCUSED['most'] else WIDE
+    quantum = shape['quantum']
+    if shape is WIDE:   # a pool shares its quantum: leave the smallest budget work after its first root comparison
+        quantum = max(4, min(quantum, min(budgets) // 2))
+    for graph, _ in roots:
+        graph.configure(**shape['tree'])
+    pool = SearchPool([graph for graph, _ in roots], quantum=quantum, views=shape['views'], depth=8, work=1,
+                      seed=next(SEEDS))
     service, events, records, effort = None, {}, [], {}
     try:
         if proofs is not None:
@@ -1268,7 +1277,7 @@ def search(bubble, roots, proofs=None, watch=lambda n: None, live=None, stamps=F
         service.launch()
         for game, (history, (_, simulations)) in enumerate(zip(histories, roots)):
             service.retarget(0, game, history, expected=0, work=max(1, simulations), ms=max(1, int(ms)) if ms else 0,
-                             samples=16, views=HYBRID['views'])
+                             samples=shape['samples'], views=shape['views'])
         launched, sequence, shown, held = 0, 0, 0., False
         while len(events) < len(roots):
             rows = service.stats()['launched_rows']
@@ -1359,7 +1368,7 @@ class TurnSearch:
         from neural_search import GameGraph
         if self.tree is None:
             self.tree = GameGraph(network, self.bubble.sha256, history, seed=1740, cache=self.bubble.cache,
-                                  tactics=True, q_range_floor=self.q_range_floor, round_barrier=True)
+                                  tactics=True, q_range_floor=self.q_range_floor)
         else:
             self.tree.at(history)
         return self.tree, simulations
@@ -1756,7 +1765,7 @@ class Engines:
                 graph, ident = kept[1:]
             else:
                 graph = GameGraph(network, bubble.sha256, cells, seed=1740, cache=bubble.cache, tactics=True,
-                                  q_range_floor=q_range_floor, round_barrier=True)
+                                  q_range_floor=q_range_floor)
                 ident = next(self.graph_ids)
             self.graphs[game] = key, graph, ident
             if used is not None:
@@ -2244,7 +2253,7 @@ def custom_form(kind, standard, custom):
     shown as Nodes; Six's `nodes`, shown as Positions) and Time `ms`, with `active` naming the one that applies.
     Missing values come from the `standard` preset and 1000 ms. Without `active`, Time applies when only it is given
     and the work otherwise, so a custom budget saved before the form keeps its work; a Bubble's old `solver_nodes`
-    and `views` are dropped (every Bubble search has HYBRID['views'] views)."""
+    and `views` are dropped (`search` settles the views by itself)."""
     work, _ = EXCLUSIVE[kind]
     if custom is not None and not isinstance(custom, dict):
         raise ValueError('A custom budget is an object of numbers')
