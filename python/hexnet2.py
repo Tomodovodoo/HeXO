@@ -12,10 +12,10 @@ What changes against hexnet.HexNet:
     search values, the squared error to expect of the shortest, where stones will stand after 6 and 20 placements, and
     the winning line.
 
-`convert` turns a HexNet into the HexNet2 with margin 8 that computes the same function, `revert` turns one trained as
-`plain` back, `keep` takes blocks away, and `grow` widens and deepens a HexNet2 without changing its outputs: new channels
-and blocks start with zero outgoing weights. The module follows HexNet's evaluator interface (forward, set_kernels, config), so hexnet.DenseEvaluator, ActorGraph and hexnet.load_model
-accept it.
+`convert` turns a HexNet into the HexNet2 with margin 8 that computes the same function, `keep` takes blocks and cells away,
+and `grow` widens and deepens a HexNet2 without changing its outputs: new channels and blocks start with zero outgoing
+weights. The module follows HexNet's evaluator interface (forward, set_kernels, config), so hexnet.DenseEvaluator,
+ActorGraph and hexnet.load_model accept it.
 """
 from dataclasses import asdict, dataclass, replace
 import math
@@ -40,24 +40,19 @@ class Config:
     channels: int = 96
     blocks: int = 6
     pools: str = '2,5'            # blocks whose first convolution gets a bias from the pooled board
-    attention: str = ''           # blocks followed by a layer in which every cell attends to the stones
     policy_hidden: int = 32
     value_hidden: int = 128
     margin: int = 4               # cells drawn around the stones; hexnet's boards have 8
 
     def __post_init__(self):
-        if self.channels % 32 or not self.pooled | self.attended <= set(range(self.blocks)):
-            raise ValueError(f'Channels must be a multiple of 32, pools and attention must name blocks: {self}')
+        if self.channels % 32 or not self.pooled <= set(range(self.blocks)):
+            raise ValueError(f'Channels must be a multiple of 32 and pools must name blocks: {self}')
         if not 2 <= self.margin <= HALO:
             raise ValueError(f'The margin must lie between 2 and {HALO}: {self}')
 
     @property
     def pooled(self):
         return {int(i) for i in self.pools.split(',') if i}
-
-    @property
-    def attended(self):
-        return {int(i) for i in self.attention.split(',') if i}
 
     @property
     def line_length(self):
@@ -101,22 +96,6 @@ class Block(nn.Module):
         return hexstrip.block(strip, x, *self.parameters_in_order())
 
 
-class Attention(nn.Module):
-    """hexstrip.attention and its parameters; the identity until it is trained."""
-
-    def __init__(self, channels):
-        super().__init__()
-        self.norm = Affine(channels)
-        self.query, self.key, self.value = (nn.Parameter(torch.randn(channels, channels)/math.sqrt(channels)) for _ in range(3))
-        self.out = nn.Parameter(torch.zeros(channels, channels))
-
-    def parameters_in_order(self):
-        return (*self.norm(), self.query, self.key, self.value, self.out)
-
-    def forward(self, strip, x):
-        return hexstrip.attention(strip, x, *self.parameters_in_order())
-
-
 class HexNet2(nn.Module):
     """heads(strip) for training, forward(planes) for evaluators."""
     future_target = 'legacy'    # hexnet.model_digest reads it
@@ -126,7 +105,6 @@ class HexNet2(nn.Module):
         self.config = c = config or Config()
         self.stem = nn.Parameter(torch.randn(c.channels, len(TAPS), INPUTS)*math.sqrt(1/len(TAPS)))
         self.blocks = nn.ModuleList(Block(c.channels, i in c.pooled) for i in range(c.blocks))
-        self.attention = nn.ModuleDict({str(i): Attention(c.channels) for i in sorted(c.attended)})
         self.norm = Affine(c.channels)
         self.policy_hidden = nn.Linear(c.channels, c.policy_hidden)
         self.policy_context = nn.Linear(2*c.channels, c.policy_hidden, bias=False)
@@ -179,16 +157,12 @@ class HexNet2(nn.Module):
         if frozen:
             packed = self._pack()
             x = hexstrip.conv(strip, x, packed[0], self.config.channels)
-            for i, parameters in enumerate(packed[1:]):
+            for parameters in packed[1:]:
                 x = hexstrip.frozen_block(strip, x, *parameters)
-                if str(i) in self.attention:
-                    x = hexstrip.frozen_attention(strip, x, *self.attention[str(i)].parameters_in_order())
             return x
         x = hexstrip.stem(strip, x, self.stem)
-        for i, block in enumerate(self.blocks):
+        for block in self.blocks:
             x = block(strip, x)
-            if str(i) in self.attention:
-                x = self.attention[str(i)](strip, x)
         return x
 
     def _pack(self):
@@ -247,7 +221,7 @@ class HexNet2(nn.Module):
         if layout is None:
             with torch.inference_mode(False):
                 layout = Layout([rows]*b, columns, device)
-                layout.sample, layout.squares    # cached properties
+                layout.sample    # a cached property
         self._layouts[shape] = layout
         if device.type == 'cuda' and torch.cuda.is_current_stream_capturing():
             self._captured.add(shape)
@@ -257,20 +231,14 @@ class HexNet2(nn.Module):
         return layout
 
 
-def convertible(model):
-    """Whether `convert` takes a model: a pre-activation HexNet with a line convolution of length 11 in every block."""
-    c = model.config
-    return not isinstance(model, HexNet2) and c.block == 'pre' and not c.line_blocks and c.line_length == 2*REACH+1
-
-
 @torch.no_grad()
 def convert(source):
-    """The HexNet2 with margin 8 that computes the policy, far and value logits of a HexNet. The other heads start from its
-    nearest ones."""
+    """The HexNet2 with margin 8 that computes the policy, far and value logits of a HexNet with pre-activation blocks and a
+    line convolution of length 11 in each. The other heads start from its nearest ones."""
     from hexnet import FEATURES
-    if not convertible(source):
-        raise ValueError(f'No conversion for {source.config}')
     c, state = source.config, {k: v.detach().cpu().float() for k, v in source.state_dict().items()}
+    if c.block != 'pre' or c.line_blocks or c.line_length != 2*REACH+1:
+        raise ValueError(f'No conversion for {c}')
     taps = tuple(torch.tensor(TAPS).T+1)
     model = HexNet2(Config(c.channels, c.blocks, ','.join(str(i) for i in range(c.blocks) if (i+1) % c.pool_every == 0),
                            policy_hidden=c.head_channels, value_hidden=c.value_hidden, margin=HALO))
@@ -316,64 +284,11 @@ def convert(source):
     return model
 
 
-def plain(model):
-    """Train only what a HexNet has, so that `revert` keeps working: no policy context and no inputs besides its own."""
-    from hexnet import FEATURES
-    model.policy_context.weight.requires_grad_(False)
-    own = torch.arange(INPUTS, device=model.stem.device) < FEATURES
-    model.stem.register_hook(lambda grad: grad*own)
-    return model
-
-
-@torch.no_grad()
-def revert(model):
-    """The other way of `convert`: the HexNet that computes the policy, far and value logits of a HexNet2 with margin 8, for
-    evaluators that know no other network. Its training heads take the nearest ones of `model`."""
-    from hexnet import FEATURES, HexNet, HexNetConfig
-    c = model.config
-    every = min(c.pooled, default=c.blocks)+1
-    if (c.margin != HALO or c.attended or c.pooled != {i for i in range(c.blocks) if (i+1) % every == 0}
-            or model.stem[..., FEATURES:].any() or model.policy_context.weight.any()):
-        raise ValueError(f'No HexNet computes this network: {c}')
-    net = HexNet(HexNetConfig(c.blocks, c.channels, every, 2*REACH+1, c.value_hidden, c.policy_hidden), 'masked')
-    taps = tuple(torch.tensor(TAPS).T+1)
-
-    def norm(target, source):
-        target.weight.copy_(source.gain), target.bias.copy_(source.shift), target.running_mean.copy_(source.mean)
-        target.running_var.copy_(source.inverse**-2-target.eps)
-
-    def conv(target, weight):
-        target.weight.zero_()
-        target.weight[:, :, taps[0], taps[1]] = weight.transpose(1, 2).to(target.weight)
-    conv(net.stem, model.stem[..., :FEATURES])
-    for target, source in zip(net.blocks, model.blocks):
-        norm(target.norm1, source.norm1), norm(target.norm2, source.norm2)
-        conv(target.conv1, source.conv1), conv(target.conv2, source.conv2)
-        target.line.weight.copy_(source.taps)
-        if source.pool is not None:
-            target.pool.weight.copy_(source.pool.weight), target.pool.bias.copy_(source.pool.bias)
-    norm(net.norm, model.norm)
-    for target, source in ((net.policy_hidden, model.policy_hidden), (net.value_hidden, model.value_hidden)):
-        target.weight.copy_(source.weight.view_as(target.weight)), target.bias.copy_(source.bias)
-
-    def head(target, source, rows, first=0):
-        for i, row in enumerate(rows, first):
-            target.weight[i], target.bias[i] = source.weight[row].view_as(target.weight[i]), source.bias[row]
-    head(net.policy, model.spatial, [0]), head(net.far, model.far, [0]), head(net.value, model.value, [0])
-    head(net.aux_spatial, model.spatial, [SPATIAL.index(k) for k in ('reply', 'own_6', 'own_20')])
-    head(net.short_value, model.value, [VALUES.index('short')])
-    net.future_masked.weight.zero_(), net.future_masked.bias.zero_()
-    head(net.future_masked, model.spatial, [SPATIAL.index(k) for k in ('own_20', 'opponent_20')], 1)
-    return net
-
-
 @torch.no_grad()
 def keep(source, blocks, margin):
     """`source` with only these of its blocks, on boards with `margin` cells around the stones. Training has to repair what is
     lost; of a network of ten blocks the last four did little."""
     c, blocks, old = source.config, list(blocks), source.state_dict()
-    if c.attended:
-        raise ValueError('Cannot take blocks from a network with attention')
     model = HexNet2(replace(c, blocks=len(blocks), pools=','.join(str(i) for i, b in enumerate(blocks) if b in c.pooled), margin=margin))
 
     def origin(name):
@@ -384,20 +299,19 @@ def keep(source, blocks, margin):
 
 
 @torch.no_grad()
-def grow(source, strip, channels, blocks, pools=(), attention=(), policy_hidden=64, value_hidden=256, margin=5, seed=0):
+def grow(source, strip, channels, blocks, pools=(), policy_hidden=64, value_hidden=256, margin=5, seed=0):
     """A larger HexNet2 with the outputs of `source` on the same boards; evaluators and learners will draw `margin` cells
-    around the stones. Its blocks spread evenly among the new ones; `pools` and `attention`
-    name blocks to pool and to follow with attention besides source's. New channels, blocks and layers read random features
-    and write nothing yet; their norms take the statistics of `strip`, a batch of ordinary positions."""
+    around the stones. Its blocks spread evenly among the new ones; `pools` names blocks to pool besides source's. New
+    channels and blocks read random features and write nothing yet; their norms take the statistics of `strip`, a batch of
+    ordinary positions."""
     old, c0, c = source.config, source.config.channels, channels
     if c < c0 or blocks < old.blocks or policy_hidden < old.policy_hidden or value_hidden < old.value_hidden:
         raise ValueError('A network can only grow')
     at = [round(i*blocks/old.blocks) for i in range(old.blocks)]
-    pooled, attended = ({at[i] for i in kept} | set(new) for kept, new in ((old.pooled, pools), (old.attended, attention)))
-    names = [','.join(map(str, sorted(v))) for v in (pooled, attended)]
+    pooled = ','.join(map(str, sorted({at[i] for i in old.pooled} | set(pools))))
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
-        model = HexNet2(Config(c, blocks, *names, policy_hidden, value_hidden, margin))
+        model = HexNet2(Config(c, blocks, pooled, policy_hidden, value_hidden, margin))
     both = torch.cat((torch.arange(c0), torch.arange(c0)+c))    # source's channels in pooled [mean, max] vectors
 
     def norm(target, origin):
@@ -418,53 +332,31 @@ def grow(source, strip, channels, blocks, pools=(), attention=(), policy_hidden=
         block.conv1[:c0, :, :c0], block.conv2[:c0, :, :c0], block.taps[:c0] = origin.conv1, origin.conv2, origin.taps
         if origin.pool is not None:
             block.pool.weight[:c0, both], block.pool.bias[:c0] = origin.pool.weight, origin.pool.bias
-    for i, origin in source.attention.items():
-        target = model.attention[str(at[int(i)])]
-        norm(target.norm, origin.norm)
-        for name in ('query', 'key', 'value', 'out'):
-            getattr(target, name)[:c0] = 0
-            getattr(target, name)[:c0, :c0] = getattr(origin, name)
     norm(model.norm, source.norm)
     layer(model.policy_hidden, source.policy_hidden), layer(model.value_hidden, source.value_hidden, both)
     model.policy_context.weight[:old.policy_hidden, both] = source.policy_context.weight
     model.spatial.weight[:, :old.policy_hidden], model.spatial.bias[:] = source.spatial.weight, source.spatial.bias
     model.far.weight[:, both], model.far.bias[:] = source.far.weight, source.far.bias
     model.value.weight[:, :old.value_hidden], model.value.bias[:] = source.value.weight, source.value.bias
-    old_attention = {at[int(i)] for i in source.attention}
-    calibrate(model.to(strip.codes.device), strip, [c0 if i in at else 0 for i in range(blocks)],
-              {i: c0 if i in old_attention else 0 for i in attended}, c0)
+    calibrate(model.to(strip.codes.device), strip, [c0 if i in at else 0 for i in range(blocks)], c0)
     return model
 
 
 @torch.no_grad()
-def calibrate(model, strip, kept, attended, final):
-    """Normalise the inputs of every activation over the boards of `strip`, except the first kept[i] channels of block i,
-    attended[i] of the attention after it and `final` of the last norm."""
+def calibrate(model, strip, kept, final):
+    """Normalise the inputs of every activation over the boards of `strip`, except the first kept[i] channels of block i and
+    `final` of the last norm."""
     inside = strip.mask.bool()
 
     def measure(affine, x, first):
         variance, mean = torch.var_mean(x[inside][:, first:].float(), 0)
         affine.mean[first:], affine.inverse[first:] = mean, (variance+1e-5).rsqrt()
     x = hexstrip.conv_reference(strip, hexstrip.features_reference(strip), model.stem)
-    for i, (block, first) in enumerate(zip(model.blocks, kept)):
+    for block, first in zip(model.blocks, kept):
         measure(block.norm1, x, first)
         measure(block.norm2, hexstrip.block_reference(strip, x, *block.parameters_in_order(), middle=True), first)
         x = hexstrip.block_reference(strip, x, *block.parameters_in_order())
-        if i in attended:
-            layer = model.attention[str(i)]
-            measure(layer.norm, x, attended[i])
-            x = hexstrip.attention_reference(strip, x, *layer.parameters_in_order())
     measure(model.norm, x, final)
-
-
-@torch.no_grad()
-def hopeful(model, share):
-    """`model` with `share` of the optimistic policy's logits in its first, the one that searches use; in place."""
-    i = POLICIES.index('optimistic')
-    for layer in (model.spatial, model.far):
-        for p in (layer.weight, layer.bias):
-            p[0] += share*(p[i]-p[0])
-    return model.eval()
 
 
 def checkpoint(model):

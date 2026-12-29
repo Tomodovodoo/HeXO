@@ -25,8 +25,6 @@ TAPS = ((-1, 0), (-1, 1), (0, -1), (0, 0), (0, 1), (1, -1), (1, 0))    # (dy, dx
 AXES = ((1, 0), (0, 1), (1, -1))    # (dx, dy)
 REACH = 5    # a line covers the cells at -REACH..REACH along each axis: every six-window through its centre
 OWN, OPPONENT, LEGAL, CROP, TURN, PREVIOUS, TWO = 1, 2, 4, 8, 16, 32, 64    # bits of a cell code
-HEAD = 32                         # channels of an attention head
-WAVES = (4., 8., 16., 32., 64.)    # wavelengths of its position code in cells
 INPUTS = 32    # channels of features()
 SLABS = 16     # independent partial sums of a weight gradient; more would only cost memory
 SHARED = 48*1024    # bytes of shared memory a CUDA block may use
@@ -62,11 +60,6 @@ class Layout:
         self.tiles = torch.from_numpy(tiles.astype(np.int32)).to(device, non_blocking=True)
 
     @functools.cached_property
-    def squares(self):
-        """int32 [T, 4] runs of at most 64 cells of one sample: the first cell, their number, the sample, 0."""
-        return _runs(np.diff(self.first.cpu().numpy()), self.first.cpu().numpy(), self.first.device)
-
-    @functools.cached_property
     def sample(self):
         """The sample of every cell, int64 [N]."""
         return self.rows[:, 0].long().repeat_interleave(self.width, output_size=self.cells)
@@ -96,15 +89,6 @@ class Layout:
         return out
 
 
-def _runs(sizes, starts, device, step=64):
-    """Tiles[t] = (start + k*step, at most step, owner, 0) covering `sizes[owner]` places from `starts[owner]` on."""
-    counts = -(-sizes//step)
-    owner = np.repeat(np.arange(len(sizes)), counts)
-    offset = (np.arange(len(owner))-np.repeat(counts.cumsum()-counts, counts))*step
-    tiles = np.stack((starts[owner]+offset, np.minimum(step, sizes[owner]-offset), owner, np.zeros_like(owner)), 1)
-    return torch.from_numpy(tiles.astype(np.int32)).to(device)
-
-
 class Strip:
     """Boards on a Layout: codes uint8 [N] (the bits above). count [samples] divides pooled sums; by default it is the
     number of cells inside each crop, at least 1."""
@@ -118,14 +102,6 @@ class Strip:
 
     def __len__(self):
         return self.layout.cells
-
-    @functools.cached_property
-    def stones(self):
-        """(tokens int32 [N], count int32 [samples]): the cells with stones, sample s's from layout.first[s] on. CUDA only."""
-        layout = self.layout
-        cells, count = (torch.empty(n, dtype=torch.int32, device=self.codes.device) for n in (layout.cells, layout.samples))
-        kernel('tokens')((layout.samples,), (256,), self.codes, layout.first, cells, count, OWN | OPPONENT)
-        return cells, count
 
 
 # Reference operations: differentiable, any device and dtype.
@@ -164,31 +140,6 @@ def block_reference(strip, x, scale1, bias1, weight1, taps, pool_weight, pool_bi
         y = store(y+F.linear(pool_reference(strip, y), pool_weight, pool_bias)[strip.layout.sample])
     z = store(line_reference(strip, y*mask, taps))
     return z if middle else store(x+conv_reference(strip, store(F.relu(z*scale2+bias2)*mask), weight2))
-
-
-def rotary(strip, x, sign=1.):
-    """The position code of attention: channel pair j < 15 of every head turns by the cell's column, row or their sum (its
-    place along the three hex axes) for j % 3 = 0, 1, 2, at wavelength WAVES[j // 3]."""
-    p = torch.arange(len(strip), device=x.device)
-    column, row = p % strip.layout.width, strip.layout.rows[p//strip.layout.width, 3]
-    place = torch.stack((column, row, column+row), 1).to(x.dtype)
-    angle = sign*2*np.pi*place[:, None]/torch.tensor(WAVES, device=x.device, dtype=x.dtype)[:, None]
-    angle = F.pad(angle.flatten(1), (0, 1))[:, None]
-    a, b = x.view(len(x), -1, HEAD//2, 2).unbind(-1)
-    return torch.stack((a*angle.cos()-b*angle.sin(), a*angle.sin()+b*angle.cos()), -1).flatten(1)
-
-
-def attention_reference(strip, x, scale, bias, query, key, value, out):
-    """x + the attention of every cell to the stones of its board: heads of HEAD channels over (x*scale + bias)*mask,
-    matrices [C, C]."""
-    h = (x*scale+bias)*strip.mask[:, None]
-    q, k, v = (y.view(len(x), -1, HEAD) for y in (rotary(strip, h @ query.T), rotary(strip, h @ key.T), h @ value.T))
-    stone, first, parts = (strip.codes & (OWN | OPPONENT)).ne(0), strip.layout.first.tolist(), []
-    for a, b in zip(first, first[1:]):
-        at = a+stone[a:b].nonzero()[:, 0]
-        weight = torch.einsum('ihc,jhc->hij', q[a:b], k[at])/HEAD**.5
-        parts.append(torch.einsum('hij,jhc->ihc', weight.softmax(2), v[at]).flatten(1))
-    return x+torch.cat(parts) @ out.T
 
 
 def features_reference(strip):
@@ -496,23 +447,11 @@ class _Spread(torch.autograd.Function):
         return None, sample_sum(ctx.strip, grad)    # in fp32; indexing alone would add up thousands of cells in bf16
 
 
-def _activate(strip, x, scale, bias, linear=0):
-    """relu(x*scale + bias)*mask, without the relu when `linear`."""
+def _activate(strip, x, scale, bias):
     n, c = x.shape
     out = torch.empty_like(x)
-    kernel('activate', C=c, BACK=0, LINEAR=linear, HALF=int(halved(x)))((_ceil(n*(c//8), 256),), (256,), x, strip.mask, scale, bias, None, None, None,
-                                                   out, n)
+    kernel('activate', C=c, BACK=0, HALF=int(halved(x)))((_ceil(n*(c//8), 256),), (256,), x, strip.mask, scale, bias, None, None, out, n)
     return out
-
-
-def _activate_grad(strip, x, scale, bias, grad, add=None, linear=0):
-    """(input gradient plus `add`, scale gradient, bias gradient) of _activate."""
-    n, c = x.shape
-    blocks = _ceil(n, 2048)
-    out, partial = torch.empty_like(x), torch.empty((blocks*8, 2, c), device=x.device)
-    kernel('activate', C=c, BACK=1, LINEAR=linear)((c//8, blocks), (256,), x, strip.mask, scale, bias, grad, add, partial, out, n)
-    d_bias, d_scale = partial.sum(0)
-    return out, d_scale, d_bias
 
 
 class _Activate(torch.autograd.Function):
@@ -525,66 +464,13 @@ class _Activate(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
-        return None, *_activate_grad(ctx.strip, *ctx.saved_tensors, grad)
-
-
-@functools.lru_cache(None)
-def _frequencies(device):
-    with torch.inference_mode(False):
-        return 2*np.pi/torch.tensor(WAVES, device=device)
-
-
-def _rotate(strip, x, sign=1.):
-    """rotary(strip, x, sign), in place."""
-    n, c = x.shape
-    kernel('rotate', C=c)((_ceil(n*(c//8), 256),), (256,), x, strip.layout.rows, _frequencies(x.device), n, strip.layout.width, sign)
-    return x
-
-
-def _attend(strip, x, scale, bias, query, key, value):
-    """The attention's intermediate values: h, q, k, v, its output o and each head's log normalisers."""
-    n, c = x.shape
-    h = _activate(strip, x, scale, bias, 1)
-    q, k, v = (F.linear(h, w.to(h.dtype)) for w in (query, key, value))
-    _rotate(strip, q), _rotate(strip, k)
-    o, total = torch.empty_like(x), torch.empty((n, c//HEAD), device=x.device)
-    cells, count = strip.stones
-    kernel('attend', C=c)((c//HEAD, len(strip.layout.squares)), (128,), q, k, v, cells, strip.layout.first, count, strip.layout.squares,
-                          o, total)
-    return h, q, k, v, o, total
-
-
-class _Attention(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, strip, x, scale, bias, query, key, value, out):
-        h, q, k, v, o, total = _attend(strip, x, scale, bias, query, key, value)
-        ctx.strip = strip
-        ctx.save_for_backward(x, h, q, k, v, o, total, scale, bias, query, key, value, out)
-        return torch.addmm(x, o, out.to(x.dtype).T)
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, grad):
-        strip, layout = ctx.strip, ctx.strip.layout
-        x, h, q, k, v, o, total, scale, bias, query, key, value, out = ctx.saved_tensors
+        x, scale, bias = ctx.saved_tensors
         n, c = x.shape
-        cells, count = strip.stones
-        d_out, d_o = grad.T @ o, grad @ out.to(grad.dtype)
-        d_q, d_k, d_v = torch.empty_like(q), torch.zeros_like(k), torch.zeros_like(v)
-        dots, heads = torch.empty_like(total), c//HEAD
-        kernel('attend_q', C=c)((heads, len(layout.squares)), (128,), q, k, v, o, total, d_o, cells, layout.first, count,
-                                layout.squares, d_q, dots)
-        tiles = _runs(count.cpu().numpy(), np.zeros(layout.samples, np.int64), x.device)
-        kernel('attend_kv', C=c)((heads, len(tiles)), (128,), q, k, v, total, d_o, dots, cells, layout.first, tiles, d_k, d_v)
-        _rotate(strip, d_q, -1.), _rotate(strip, d_k, -1.)
-        d_h = sum(d @ w.to(d.dtype) for d, w in ((d_q, query), (d_k, key), (d_v, value)))
-        d_x, d_scale, d_bias = _activate_grad(strip, x, scale, bias, d_h, grad, 1)
-        return (None, d_x, d_scale, d_bias, *((d.T @ h).float() for d in (d_q, d_k, d_v)), d_out.float())
-
-
-def frozen_attention(strip, x, scale, bias, query, key, value, out):
-    """The attention layer for inference on fp16 activations; its own kernels compute in bf16."""
-    return torch.addmm(x, _attend(strip, x.to(torch.bfloat16), scale, bias, query, key, value)[4].to(x.dtype), out.to(x.dtype).T)
+        blocks = _ceil(n, 2048)
+        out, partial = torch.empty_like(x), torch.empty((blocks*8, 2, c), device=x.device)
+        kernel('activate', C=c, BACK=1)((c//8, blocks), (256,), x, ctx.strip.mask, scale, bias, grad, partial, out, n)
+        d_bias, d_scale = partial.sum(0)
+        return None, out, d_scale, d_bias
 
 
 # Dispatching operations used by hexnet2.
@@ -606,11 +492,6 @@ def stem(strip, x, weight):
 def block(strip, x, *parameters):
     """The residual block; parameters as in block_reference."""
     return _Block.apply(strip, x, *parameters) if fused(x) else block_reference(strip, x, *parameters)
-
-
-def attention(strip, x, *parameters):
-    """The attention layer; parameters as in attention_reference."""
-    return _Attention.apply(strip, x, *parameters) if fused(x) else attention_reference(strip, x, *parameters)
 
 
 def activate(strip, x, scale, bias):

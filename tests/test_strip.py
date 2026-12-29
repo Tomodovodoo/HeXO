@@ -103,20 +103,7 @@ class Network(unittest.TestCase):
         torch.testing.assert_close(logits[crop], want['policy'].view_as(crop)[crop], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(got['value'][:, 0], want['value_logit'], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(got['far'][:, 0], want['far'], atol=1e-4, rtol=1e-4)
-        back = hexnet2.revert(converted)
-        self.assertEqual(back.state_dict().keys(), net.state_dict().keys())
-        for name, value in back.state_dict().items():
-            if name.split('.')[0] not in ('aux_spatial', 'future_masked') and not name.endswith('tracked'):
-                hexagon = net.stem.hex if name.endswith(('stem.weight', 'conv1.weight', 'conv2.weight')) else 1
-                torch.testing.assert_close(value, net.state_dict()[name]*hexagon, atol=1e-5, rtol=1e-4, msg=name)
-        mixed = hexnet2.convert(net)
-        with torch.no_grad():
-            mixed.spatial.bias[4], mixed.far.bias[4] = 3., 5.
-            out = hexnet2.hopeful(mixed, .5).heads(strip)
-            a, b = (mixed.spatial.bias[i]-converted.spatial.bias[0] for i in (0, 4))
-        torch.testing.assert_close(out['spatial'][:, 0]-got['spatial'][:, 0], torch.full((len(strip),), float(a)), atol=1e-4, rtol=1e-4)
-        torch.testing.assert_close(a, b/2)
-        grown = hexnet2.grow(converted, strip, 64, 5, pools=(4,), attention=(2,), policy_hidden=16, value_hidden=32)
+        grown = hexnet2.grow(converted, strip, 64, 5, pools=(4,), policy_hidden=16, value_hidden=32)
         with torch.no_grad():
             larger, inside = grown.heads(strip), strip.mask.bool()
         torch.testing.assert_close(larger['spatial'][inside], got['spatial'][inside], atol=1e-4, rtol=1e-4)
@@ -185,8 +172,8 @@ class Network(unittest.TestCase):
             for start, h in zip(np.cumsum([0]+heights), heights):
                 codes[start:start+h-1, :width-2] = 8+(torch.rand(h-1, width-2) < .1)
             strip = hexstrip.Strip(hexstrip.Layout(heights, width, 'cuda'), codes.flatten().cuda())
-            block, layer = hexnet2.Block(channels, pooled).cuda(), hexnet2.Attention(channels).cuda()
-            for p in (*block.parameters(), *layer.parameters()):
+            block = hexnet2.Block(channels, pooled).cuda()
+            for p in block.parameters():
                 p.data += torch.randn_like(p)*.05
             x = torch.randn(len(strip), channels, device='cuda').to(torch.bfloat16).requires_grad_()
             grad = (torch.randn(len(strip), channels, device='cuda')*strip.mask[:, None]).to(torch.bfloat16)
@@ -200,15 +187,14 @@ class Network(unittest.TestCase):
             def store(v):
                 kept = next(stored)
                 return v if kept is None else v+(kept.to(v.dtype)-v).detach()
-            for module, reference in ((block, lambda *a: hexstrip.block_reference(*a, store=store)), (layer, hexstrip.attention_reference)):
-                parameters = list(module.parameters())
-                out = module(strip, x)
-                got = [out*strip.mask[:, None], *torch.autograd.grad(out, [x, *parameters], grad)]
-                exact = x.detach().float().requires_grad_()
-                out = reference(strip, exact, *module.parameters_in_order())
-                want = [out*strip.mask[:, None], *torch.autograd.grad(out, [exact, *parameters], grad.float())]
-                for a, b in zip(got, want):
-                    self.assertLess(float((a.float()-b.float()).norm()/b.float().norm()), .01)
+            parameters = list(block.parameters())
+            out = block(strip, x)
+            got = [out*strip.mask[:, None], *torch.autograd.grad(out, [x, *parameters], grad)]
+            exact = x.detach().float().requires_grad_()
+            out = hexstrip.block_reference(strip, exact, *block.parameters_in_order(), store=store)
+            want = [out*strip.mask[:, None], *torch.autograd.grad(out, [exact, *parameters], grad.float())]
+            for a, b in zip(got, want):
+                self.assertLess(float((a.float()-b.float()).norm()/b.float().norm()), .01)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
     def test_training_kernels_use_the_weights_of_the_last_update(self):
@@ -337,13 +323,6 @@ class Data(unittest.TestCase):
             self.assertEqual(set(choices), {k for k in range(12) if side[k] == min(side)})
             self.assertIn(hexcrop.encode(moves.tolist(), rectangular=True).symmetry, choices)
         self.assertTrue(all(k in choices for k, choices in zip(strip_learn.symmetries(self.store, rows, np.random.default_rng(1)), drawn)))
-        boards = strip_learn.symmetries(self.store, rows, np.random.default_rng(1), turned=.9)
-        self.assertTrue(any(k not in choices for k, choices in zip(boards, drawn)))
-        for row, k, tight, sides in zip(rows, boards, drawn[:, 0], self.store.sides(rows, boards)):
-            stones = self.store.moves[self.store.start[self.store.games(np.array([row]))[0]]:row].astype(int)
-            box = [(np.ptp(stones @ hexcrop.SYMMETRIES[j], axis=0)+1)[::-1] for j in (k, tight)]
-            self.assertEqual(sides.tolist(), box[0].tolist())
-            self.assertLessEqual(max(box[0]), 1.5*max(box[1]))
 
     def test_policies_keep_the_largest_entries_of_the_legal_list(self):
         for i in range(0, len(self.legal), 7):
@@ -406,10 +385,10 @@ class Data(unittest.TestCase):
             self.assertAlmostEqual(float(stats['teacher'][0]), loss, delta=1e-3*max(1, loss))
 
     def test_epochs_visit_every_row_and_resume(self):
-        part = strip_learn.Part('first', 1., surprise=.5)
+        part = strip_learn.Part('first', 1.)
         rows = strip_learn.Epochs(self.store, part, .0, (3, 0))
         n = len(rows.rows)
-        self.assertLessEqual(len(np.unique(rows.take(0, n))), n)
+        np.testing.assert_array_equal(np.sort(rows.take(n, n)), rows.rows)
         np.testing.assert_array_equal(rows.take(0, 3*n)[n-4:n+9], strip_learn.Epochs(self.store, part, .0, (3, 0)).take(n-4, 13))
 
     def test_newest_positions_of_a_part(self):
@@ -423,11 +402,10 @@ class Data(unittest.TestCase):
 
     def test_objective_matches_a_loop_over_positions(self):
         rows = self.store.rows()[::9]
-        weights = np.random.default_rng(4).random((len(rows), 4)).astype(np.float32)
-        settings, undrawn = strip_learn.Settings(''), 0
+        weights, settings = np.random.default_rng(4).random((len(rows), 3)).astype(np.float32), strip_learn.Settings('')
         torch.manual_seed(0)
         for boards in self.store.render(rows, np.zeros(len(rows), int), margin=0, min_cells=0):    # some stones land outside
-            b, (policy, value, _, placed) = strip_learn.Batch(boards, weights, 'cpu'), weights[boards.index].T
+            b, (policy, value, _) = strip_learn.Batch(boards, weights, 'cpu'), weights[boards.index].T
             out = random_heads(b)
             _, stats = strip_learn.objective(out, b, settings)
             want, first = dict.fromkeys(stats, 0.), 0
@@ -447,12 +425,6 @@ class Data(unittest.TestCase):
                         if b.weight[j, head]:
                             whole = torch.cat((logits[legal, column], out['far'][j, column:column+1]))
                             want[key] += float(weight*F.cross_entropy(whole[None], target[None]/target.sum()))
-                stone = torch.cat((when[legal] == 1, torch.tensor([False])))
-                undrawn += (away := not stone.any())
-                stone[-1] = away
-                for column, weight, key in ((0, 1, 'placed'), (4, hope, 'placed_optimistic')):
-                    whole = torch.cat((logits[legal, column], out['far'][j, column:column+1]))
-                    want[key] -= float(placed[j]*weight*whole.log_softmax(0)[stone].sum())
                 goal, known = b.value[j].clone(), b.value_weight[j].clone()
                 if known[3] > .3:
                     goal[0] = .3*goal[0]+.7*goal[3]
@@ -472,7 +444,6 @@ class Data(unittest.TestCase):
                     want['line'] += float(abs(b.known[j, 2])*F.binary_cross_entropy_with_logits(logits[crop, 9+k], target[crop], reduction='sum'))/100
             for name, (total, _) in stats.items():
                 self.assertAlmostEqual(float(total), want[name], delta=1e-3*max(1, abs(want[name])), msg=name)
-        self.assertGreater(undrawn, 0)
 
 
 class Live(unittest.TestCase):

@@ -36,13 +36,12 @@ bind('hxf_stats', None, ptr, ptr)
 
 
 def supports(model):
-    """Whether the kernels compute this network: a HexNet2 without attention, or the pre-activation HexNet with a line
-    convolution in every block, of 96 channels and with heads of a size that fits the kernels."""
+    """Whether the kernels compute this network: a HexNet2, or the pre-activation HexNet with a line convolution in every
+    block, of 96 channels and with heads of a size that fits the kernels."""
     c, (policy, value) = model.config, heads(model)
     fits = c.channels == CHANNELS and policy in (32, 64, 128) and value % 32 == 0 and policy+value < 384
-    if isinstance(model, HexNet2):
-        return fits and not c.attended
-    return fits and c.block == 'pre' and c.line_length == 2*REACH+1 and all(c.lined(i) for i in range(c.blocks))
+    return fits and (isinstance(model, HexNet2) or
+                     c.block == 'pre' and c.line_length == 2*REACH+1 and all(c.lined(i) for i in range(c.blocks)))
 
 
 def heads(model):

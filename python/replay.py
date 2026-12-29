@@ -321,12 +321,6 @@ class Store:
         native().hxr_tighten(C.addressof(self.pointers), requests.ctypes.data, len(ply), self.symmetries.ctypes.data)
         return requests['symmetry']
 
-    def sides(self, ply, symmetry):
-        """[plies, 2]: rows and columns of the box of the stones before every ply in the given symmetries."""
-        requests, sizes = self._requests(ply, symmetry), np.empty(len(ply), SIZE)
-        native().hxr_measure(C.addressof(self.pointers), requests.ctypes.data, len(ply), self.symmetries.ctypes.data, 0, sizes.ctypes.data)
-        return np.stack((sizes['height'], sizes['width']), 1)
-
     def render(self, ply, symmetry, *, margin=5, max_cells=120000, min_cells=12000, step=4, horizons=HORIZONS):
         """The positions before placements `ply` as Boards of equal width each: the padding column included, a multiple of
         `step`. A width with fewer than `min_cells` cells joins the next one, and more than `max_cells` split."""

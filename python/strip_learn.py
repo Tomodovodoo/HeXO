@@ -4,7 +4,7 @@ One process, one GPU. A background thread samples and renders each step's positi
 of equal width, accumulates their gradients and updates once. Every batch is a function of the seed and the step, so a
 resumed run continues with the batches it would have seen.
 
-    python strip_learn.py init RUN --source CHECKPOINT --store STORE [--channels 96 --blocks 6 --margin 4]
+    python strip_learn.py init RUN --source CHECKPOINT --store STORE
     python strip_lessons.py RUN
     python strip_learn.py train RUN [--cycles N]
 
@@ -23,7 +23,6 @@ from dataclasses import asdict, dataclass, field
 import fnmatch
 import json
 import math
-import os
 from pathlib import Path
 import queue
 import threading
@@ -34,7 +33,7 @@ import torch
 from torch.nn import functional as F
 
 import hexnet2
-from hexnet2 import MAPS, POLICIES, VALUES
+from hexnet2 import POLICIES, VALUES
 from hexstrip import CROP, LEGAL, OPPONENT, OWN, Layout, Strip
 import replay
 from strip_lessons import Lessons
@@ -45,27 +44,21 @@ LINE = 128    # replay's code bit of the six that ended the game
 @dataclass
 class Part:
     """A share of every batch: trainable positions of the sources matching `source`, those with the policy of a full search
-    (True), with that of a quick one ('quick'), without any (False) or all (None). `policy`, `placed`, `teacher` and `value`
-    scale the losses against the search policy, the stone that was played, the teacher and the values for its rows;
-    `surprise` is the part of the sampling weight that follows the search's surprise instead of being uniform. `newest`
-    limits the part to the positions stored last; 0 takes all.
-
-    A Gumbel search plays a sample of its policy, so the stones of a stronger player teach like one-hot searches: noisy,
-    but there are as many positions with nothing else to learn a policy from."""
+    (True), with that of a quick one ('quick'), without any (False) or all (None). `policy`, `value` and `teacher` scale the
+    losses against the search policy, the values and the teacher for its rows. `newest` limits the part to the positions
+    stored last; 0 takes all."""
     source: str
     share: float
     searched: bool | str | None = True
     policy: float = 1.
-    placed: float = 0.
     value: float = 1.
     teacher: float = 0.
-    surprise: float = 0.
     newest: int = 0
 
     @property
     def weights(self):
         """Of its rows in an Item."""
-        return self.policy, self.value, self.teacher, self.placed
+        return self.policy, self.value, self.teacher
 
     def rows(self, store, held_out, validation=False, lessons=None):
         """Its training positions, ascending, or the held-out ones of the same period; with a teacher weight only those that
@@ -100,14 +93,12 @@ class Settings:
     weight_decay: float = .02
     clip: float = 4.              # of the global gradient norm
     ema: float = .999
-    turned: float = 0.            # share of the boards drawn in any symmetry: three times as many views as the evaluators'
     max_cells: int = 200000       # of one strip: bounds the memory of its activations
     min_cells: int = 80000        # boards of one width with fewer share a wider strip: a step launches fewer kernels
     held_out: float = .02         # share of games kept for validation
     validation: int = 4096        # held-out positions per part
     check: int = 2000             # steps between validations within a cycle; the averages of each stay in RUN/averages
     seed: int = 1
-    plain: bool = False           # train only what a HexNet has: hexnet2.revert then gives one with the same outputs
     # Loss weights per position.
     policy: float = 1.
     partner: float = .15
@@ -127,23 +118,14 @@ class Settings:
 # Data
 
 class Epochs:
-    """Endless rows of one part: every epoch visits each row floor(w) or ceil(w) times, w its weight over the mean."""
+    """Endless rows of one part, every epoch in another order."""
 
     def __init__(self, store, part, held_out, seed, lessons=None):
-        self.rows = part.rows(store, held_out, lessons=lessons)
-        weight = np.ones(len(self.rows))
-        surprise = np.asarray(store.surprise[self.rows], np.float64)
-        known = np.isfinite(surprise)
-        if part.surprise and surprise[known].sum() > 0:    # rows without one count as average
-            weight[known] += part.surprise*((surprise[known]/surprise[known].mean()).clip(max=8)-1)
-        self.edges = weight.cumsum()*(len(weight)/weight.sum())
-        self.seed, self.current = seed, None
+        self.rows, self.seed, self.current = part.rows(store, held_out, lessons=lessons), seed, None
 
     def epoch(self, k):
         if self.current is None or self.current[0] != k:
-            rng = np.random.default_rng((*self.seed, k))
-            picks = np.searchsorted(self.edges, np.arange(len(self.rows))+rng.random()*.999999).clip(max=len(self.rows)-1)
-            self.current = k, self.rows[rng.permutation(picks)]
+            self.current = k, np.random.default_rng((*self.seed, k)).permutation(self.rows)
         return self.current[1]
 
     def take(self, start, n):
@@ -157,20 +139,15 @@ class Epochs:
 
 @dataclass
 class Item:
-    """The positions of one step, or some to validate on, as strips. weights [positions, 4]: of the search policy, the
-    values, the teacher and the placement."""
+    """The positions of one step, or some to validate on, as strips. weights [positions, 3]: of the search policy, the values
+    and the teacher."""
     boards: list
     weights: np.ndarray
 
 
-def symmetries(store, rows, rng, turned=0.):
-    """A tight symmetry, as evaluators use, for the board of every position. A share `turned` of them takes any of the twelve
-    instead, unless that makes the longer side half as long again."""
-    out = store.tighten(rows, rng.integers(0, 12, len(rows)))
-    if turned:
-        other, longer = rng.integers(0, 12, len(rows)), lambda k: store.sides(rows, k).max(1)
-        out = np.where((rng.random(len(rows)) < turned) & (longer(other) <= 1.5*longer(out)), other, out)
-    return out
+def symmetries(store, rows, rng):
+    """One of the tight symmetries that evaluators use, for the board of every position."""
+    return store.tighten(rows, rng.integers(0, 12, len(rows)))
 
 
 def render(store, rows, symmetry, weights, margin, max_cells, min_cells=12000, lessons=None):
@@ -196,7 +173,7 @@ class Feed:
 
     def batch(self, step):
         rows = np.concatenate([e.take(step*n, n) for e, n in zip(self.epochs, self.counts.tolist())])
-        symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)), self.s.turned)
+        symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)))
         weights = self.weights.copy()
         weights[:, 0] *= self.store.trust[rows]
         return render(self.store, rows, symmetry, weights, self.margin, self.s.max_cells, self.s.min_cells, self.lessons)
@@ -249,7 +226,7 @@ class Batch:
         self.far, self.weight, self.known = move(t['far']), move(t['weight']), move(t['known'])
         self.value, self.value_weight = move(t['value']), move(t['value_weight'])
         self.far_cells, self.remaining = move(t['far_cells']), move(t['remaining'])
-        self.policy_scale, self.value_scale, self.taught, self.placed = (move(weights[boards.index, k]) for k in range(4))
+        self.policy_scale, self.value_scale, self.taught = (move(weights[boards.index, k]) for k in range(3))
         self.lesson = None
         if hasattr(boards, 'lesson'):
             cell, prob, rest, value = map(move, boards.lesson)
@@ -295,12 +272,6 @@ def objective(out, b, s):
     soft = against_search(POLICIES.index('soft'), searched**.25/mass[owner], beyond**.25/mass)
     optimistic = against_search(POLICIES.index('optimistic'), searched, beyond)
     own = b.weight[:, 0]*b.policy_scale
-
-    def against_placement(column):
-        """Cross entropies of a policy with the stone that was played, one of the cells outside if it is not drawn."""
-        played = b.when == 1
-        logit = total(torch.where(played, spatial[:, column], 0))
-        return normaliser[:, column]-torch.where(total(played.float()) > 0, logit, far[:, column].clamp_min(-1e9))
 
     # The divergences of the policy, the soft one and the value from the teacher's, softened as the stored searches are.
     lessons = {}
@@ -352,8 +323,6 @@ def objective(out, b, s):
     parts = dict(policy=(entropy[:, 0], own, s.policy), partner=(entropy[:, 1], b.weight[:, 1], s.partner),
                  reply=(entropy[:, 2], b.weight[:, 2], s.reply), soft=(soft, own, s.soft),
                  optimistic=(optimistic, own*hope, s.optimistic),
-                 placed=(against_placement(0), b.placed, s.policy),
-                 placed_optimistic=(against_placement(POLICIES.index('optimistic')), b.placed*hope, s.optimistic),
                  value=(value[:, 0], value_weight[:, 0], s.value), averages=(value[:, 1:], value_weight[:, 1:], s.averages),
                  doubt=(error, value_weight[:, 1], s.doubt),
                  occupancy=(occupancy, horizon, s.occupancy), line=(lines, winner.abs()[:, None].expand(-1, 2), s.line))
@@ -381,15 +350,14 @@ def orthogonalise(x, steps=5):
 
 
 class Muon:
-    """Muon with Nesterov momentum on the convolution, attention, pooling and hidden matrices, AdamW on the rest. An
-    orthogonal update is scaled to a root mean square of 0.2*lr per element, so both rates have the same meaning."""
+    """Muon with Nesterov momentum on the convolution, pooling and hidden matrices, AdamW on the rest. An orthogonal update
+    is scaled to a root mean square of 0.2*lr per element, so both rates have the same meaning."""
 
     def __init__(self, model, momentum=.95):
         named = {name: p for name, p in model.named_parameters() if p.requires_grad}
         self.matrices = {}
         for name, p in named.items():
-            if (name.split('.')[-1] in ('conv1', 'conv2', 'query', 'key', 'value', 'out')
-                    or name.endswith(('pool.weight', 'hidden.weight'))):
+            if name.endswith(('conv1', 'conv2', 'pool.weight', 'hidden.weight')):
                 self.matrices.setdefault(tuple(p.flatten(1).shape), []).append((name, p))
         chosen = {name for group in self.matrices.values() for name, _ in group}
         rest = [p for name, p in named.items() if name not in chosen]
@@ -438,8 +406,6 @@ class Learner:
         state = torch.load(self.run/'state.pt', map_location='cpu', weights_only=True)
         kernels = 'fused' if self.device.type == 'cuda' else 'reference'
         self.model = hexnet2.from_checkpoint(state['model'], self.device, kernels)
-        if self.s.plain:
-            hexnet2.plain(self.model)
         self.average = hexnet2.from_checkpoint(state['average'], self.device, kernels).requires_grad_(False)
         self.taught = any(p.get('teacher') for p in self.s.parts)
         self.optimiser, self.at = Muon(self.model), state['step']
@@ -560,7 +526,7 @@ class Learner:
             sums = {}
             for k in range(0, len(rows), s.batch):
                 part_rows = rows[k:k+s.batch]
-                weights = np.repeat(np.array([[1, 1, part.teacher > 0, part.placed > 0]], np.float32), len(part_rows), 0)
+                weights = np.repeat(np.array([[1, 1, part.teacher > 0]], np.float32), len(part_rows), 0)
                 for boards in render(store, part_rows, symmetries(store, part_rows, rng), weights, model.config.margin, s.max_cells,
                                      s.min_cells, lessons).boards:
                     b = Batch(boards, weights, self.device)
@@ -599,7 +565,7 @@ def quality(out, b):
                 middle_error=(((p[:, 2]-b.value[:, 2])**2*b.value_weight[:, 2]).sum(), b.value_weight[:, 2].sum()))
 
 
-def initialise(run, source, settings, channels, blocks, pools=(), attention=(), margin=4, seed=0):
+def initialise(run, source, settings, channels, blocks, pools=(), margin=4, seed=0):
     """Create a run whose network is `source` (a HexNet or HexNet2 checkpoint), grown or cut to the given size and margin."""
     from hexnet import load_model
     run = Path(run)
@@ -607,14 +573,14 @@ def initialise(run, source, settings, channels, blocks, pools=(), attention=(), 
     model = teacher = model if isinstance(model, hexnet2.HexNet2) else hexnet2.convert(model)
     if blocks < model.config.blocks or margin != model.config.margin:
         model = hexnet2.keep(model, range(min(blocks, model.config.blocks)), margin)
-    if (channels, blocks) != (model.config.channels, model.config.blocks) or pools or attention:
+    if (channels, blocks) != (model.config.channels, model.config.blocks) or pools:
         store, rng = replay.Store(settings.store), np.random.default_rng(seed)
         rows = np.unique(np.concatenate([Part(**p).rows(store, settings.held_out) for p in settings.parts]))
         rows = rng.choice(rows, 64, replace=False)
         boards = max(store.render(rows, store.tighten(rows, rng.integers(0, 12, 64)), margin=margin, max_cells=16000),
                      key=lambda b: len(b.codes))
         strip = Strip(Layout(boards.heights, boards.width), torch.from_numpy(boards.codes))
-        model = hexnet2.grow(model, strip, channels, blocks, pools, attention, margin=margin, seed=seed)
+        model = hexnet2.grow(model, strip, channels, blocks, pools, margin=margin, seed=seed)
     create(run, model, settings)
     hexnet2.save_model(run/'teacher.pt', teacher)
     return model
@@ -638,7 +604,6 @@ def main():
     q.add_argument('run'), q.add_argument('--source', required=True), q.add_argument('--store', required=True)
     q.add_argument('--channels', type=int, default=96), q.add_argument('--blocks', type=int, default=6)
     q.add_argument('--pools', default='', help='blocks to pool besides those of the source, comma-separated')
-    q.add_argument('--attention', default='', help='blocks to follow with attention to the stones')
     q.add_argument('--margin', type=int, default=4, help='cells drawn around the stones')
     q.add_argument('--set', action='append', default=[], metavar='NAME=JSON', help='override a setting')
     q = sub.add_parser('train')
@@ -647,9 +612,8 @@ def main():
     args = p.parse_args()
     if args.command == 'init':
         overrides = {k: json.loads(v) for k, v in (x.split('=', 1) for x in args.set)}
-        pools, attention = ([int(i) for i in names.split(',') if i] for names in (args.pools, args.attention))
-        model = initialise(args.run, args.source, Settings(args.store, **overrides), args.channels, args.blocks, pools, attention,
-                           args.margin)
+        pools = [int(i) for i in args.pools.split(',') if i]
+        model = initialise(args.run, args.source, Settings(args.store, **overrides), args.channels, args.blocks, pools, args.margin)
         print(json.dumps(dict(asdict(model.config), parameters=sum(p.numel() for p in model.parameters()))))
         return
     for _ in range(args.cycles):

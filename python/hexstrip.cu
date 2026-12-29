@@ -114,11 +114,6 @@ __device__ __forceinline__ void mma(u32 *d, const u32 *a, u32 b0, u32 b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                  : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ void mma(float *d, const u32 *a, u32 b0, u32 b1) {    // bf16 factors
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 // Four 8x8 matrices, eight lanes giving the row addresses of each: r[i] holds matrix i at (row g, columns 2t, 2t+1),
 // or its transpose (stored rows 2t, 2t+1, column g).
 __device__ __forceinline__ void ldmatrix(u32 *r, u32 address) {
@@ -517,21 +512,20 @@ line_grad(const uint4 *__restrict__ Y, const u8 *__restrict__ M, const int4 *__r
 #endif
 
 #ifdef ACTIVATE
-// BACK 0: Y = relu(X*Scale + Bias)*mask, without the relu when LINEAR; grid ceil(N*C/8/256), one thread per cell and
-//         octet of channels.
-// BACK 1: its input gradient Y = g*Scale, g = G*[X*Scale + Bias > 0]*mask (G*mask when LINEAR), plus R if given, and
-//         Partial[part][2][C] = sums over cells of g and of g*X; grid (C/8, ceil(N/2048)), eight parts per block, one per warp.
+// BACK 0: Y = relu(X*Scale + Bias)*mask; grid ceil(N*C/8/256), one thread per cell and octet of channels.
+// BACK 1: its input gradient Y = g*Scale, g = G*[X*Scale + Bias > 0]*mask, and Partial[part][2][C] = sums over cells of g and
+//         of g*X; grid (C/8, ceil(N/2048)), eight parts per block, one per warp.
 extern "C" __global__ void __launch_bounds__(256)
 activate(const uint4 *__restrict__ X, const u8 *__restrict__ M, const float *__restrict__ Scale, const float *__restrict__ Bias,
-         const uint4 *__restrict__ G, const uint4 *__restrict__ R, float *__restrict__ Partial, uint4 *__restrict__ Y, const int N) {
+         const uint4 *__restrict__ G, float *__restrict__ Partial, uint4 *__restrict__ Y, const int N) {
 #if BACK
     const int c0 = blockIdx.x*8, first = blockIdx.y*2048, last = min(first+2048, N), lane = threadIdx.x & 31;
     float scale[8], bias[8], sums[2][8];
     UNROLL for (int i = 0; i < 8; ++i) scale[i] = Scale[c0+i], bias[i] = Bias[c0+i], sums[0][i] = sums[1][i] = 0.f;
     for (int p = first+threadIdx.x; p < last; p += 256) {
         const int at = p*(C/8)+blockIdx.x;
-        const uint4 x4 = X[at], g4 = G[at], r4 = R ? R[at] : make_uint4(0, 0, 0, 0);
-        const u32 x2[4] = {x4.x, x4.y, x4.z, x4.w}, g2[4] = {g4.x, g4.y, g4.z, g4.w}, r2[4] = {r4.x, r4.y, r4.z, r4.w};
+        const uint4 x4 = X[at], g4 = G[at];
+        const u32 x2[4] = {x4.x, x4.y, x4.z, x4.w}, g2[4] = {g4.x, g4.y, g4.z, g4.w};
         const bool in = M[p];
         u32 y[4];
         UNROLL for (int i = 0; i < 4; ++i) {
@@ -539,10 +533,10 @@ activate(const uint4 *__restrict__ X, const u8 *__restrict__ M, const float *__r
             float g[2] = {low(g2[i]), high(g2[i])};
             UNROLL for (int e = 0; e < 2; ++e) {
                 const int c = i*2+e;
-                g[e] = in && (LINEAR || fmaf(x[e], scale[c], bias[c]) > 0.f) ? g[e] : 0.f;
+                g[e] = in && fmaf(x[e], scale[c], bias[c]) > 0.f ? g[e] : 0.f;
                 sums[0][c] += g[e], sums[1][c] += g[e]*x[e];
             }
-            y[i] = bf16x2(g[0]*scale[i*2]+low(r2[i]), g[1]*scale[i*2+1]+high(r2[i]));
+            y[i] = bf16x2(g[0]*scale[i*2], g[1]*scale[i*2+1]);
         }
         Y[at] = make_uint4(y[0], y[1], y[2], y[3]);
     }
@@ -553,8 +547,8 @@ activate(const uint4 *__restrict__ X, const u8 *__restrict__ M, const float *__r
         }
 #else
     const int at = blockIdx.x*256+threadIdx.x, p = at/(C/8), c = at%(C/8)*8;
-    if (p < N) Y[at] = M[p] ? affine<HALF ? relu_fp16x2 : LINEAR ? bf16x2 : relu_bf16x2>(X[at], (const float4 *)(Scale+c),
-                                                                                         (const float4 *)(Bias+c)) : make_uint4(0, 0, 0, 0);
+    if (p < N) Y[at] = M[p] ? affine<HALF ? relu_fp16x2 : relu_bf16x2>(X[at], (const float4 *)(Scale+c), (const float4 *)(Bias+c))
+                            : make_uint4(0, 0, 0, 0);
 #endif
 }
 #endif
@@ -713,285 +707,6 @@ policy(const uint4 *__restrict__ X, const uint4 *__restrict__ Scale, const uint4
         }
         sum = quad_sum(sum);
         if (!(lane & 3) && p < N) Out[p] = sum+*Shift;
-    }
-}
-#endif
-
-#ifdef TOKENS
-// The cells of every sample whose code has one of `bits`, ascending: Tokens[First[s] .. First[s]+Count[s]). Grid (samples).
-extern "C" __global__ void __launch_bounds__(256)
-tokens(const u8 *__restrict__ Code, const int *__restrict__ First, int *__restrict__ Tokens, int *__restrict__ Count, const int bits) {
-    __shared__ int counts[256];
-    const int s = blockIdx.x, tid = threadIdx.x, first = First[s], n = First[s+1]-first, step = (n+255)/256;
-    const int begin = first+min(n, tid*step), end = first+min(n, (tid+1)*step);
-    int at = 0;
-    for (int p = begin; p < end; ++p) at += (Code[p] & bits) != 0;
-    counts[tid] = at;
-    __syncthreads();
-    at = 0;
-    for (int t = 0; t < tid; ++t) at += counts[t];
-    for (int p = begin; p < end; ++p) if (Code[p] & bits) Tokens[first+at++] = p;
-    if (tid == 255) Count[s] = at;
-}
-#endif
-
-#ifdef ROTATE
-// Rotary position code, in place: pair j < 15 of the 16 channel pairs of a head turns by sign*Frequency[j/3]*u with u the
-// cell's column, row or column + row (its three hex axes) for j%3 = 0, 1, 2; pair 15 stays. Grid ceil(N*C/8/256).
-extern "C" __global__ void __launch_bounds__(256)
-rotate(uint4 *__restrict__ X, const int4 *__restrict__ Rows, const float *__restrict__ Frequency, const int N, const int width,
-       const float sign) {
-    const int at = blockIdx.x*256+threadIdx.x, p = at/(C/8), first = at%4*4;
-    if (p >= N) return;
-    const int x = p%width, y = Rows[p/width].w;
-    const uint4 v = X[at];
-    u32 pair[4] = {v.x, v.y, v.z, v.w};
-    UNROLL for (int i = 0; i < 4; ++i) {
-        const int j = first+i;
-        if (j == 15) break;
-        float sine, cosine;
-        sincosf(sign*Frequency[j/3]*float(j%3 == 0 ? x : j%3 == 1 ? y : x+y), &sine, &cosine);
-        const float l = low(pair[i]), h = high(pair[i]);
-        pair[i] = bf16x2(l*cosine-h*sine, l*sine+h*cosine);
-    }
-    X[at] = make_uint4(pair[0], pair[1], pair[2], pair[3]);
-}
-#endif
-
-#if defined ATTEND || defined ATTENDQ || defined ATTENDKV
-// Attention of every cell of a sample to its tokens, heads of 32 channels: O[i] = sum_j p[i][j]*V[j], p = softmax over
-// the tokens j of SCALE*Q[i].K[j]. Tiles of 64 by 64, one warp per 16 rows (M), 64 columns (N); a tile side is an array of
-// 32-channel rows in shared memory. The accumulators of a score tile lie in registers as the fragments of the
-// left factor of the next product, so p and its gradient never pass through memory.
-//   Tiles[t] = (first, number, sample, 0): cells for `attend` and `attend_q`, positions in the token list for `attend_kv`.
-typedef uint4 Side[64*PITCH(32)];
-#define PLACE(j) ((j)/4*PITCH(32)+(j)%4)    // of octet j%4 of row j/4 in a Side
-#define ROW (PITCH(32)*16)                  // bytes from row to row
-#define SCALE 0.17677669529663687f    // 1/sqrt(32)
-#define NEVER -1e30f
-__device__ __forceinline__ int plain_row() { const int l = threadIdx.x & 31; return ((l & 7)+((l >> 3) & 1)*8)*ROW+(l >> 4)*16; }
-__device__ __forceinline__ int turned_row() { const int l = threadIdx.x & 31; return ((l & 7)+(l >> 4)*8)*ROW+((l >> 3) & 1)*16; }
-// Left factor: the 16 rows of this warp by 32 channels.
-__device__ __forceinline__ void load_left(u32 a[2][4], const uint4 *side) {
-    const u32 at = shared_address(side)+(threadIdx.x >> 5)*16*ROW+plain_row();
-    ldmatrix(a[0], at), ldmatrix(a[1], at+32);
-}
-// s[n] = a*b^T for the 64 rows of `side`; s[n] holds columns 8n..8n+7 as mma leaves them.
-__device__ __forceinline__ void times_rows(float s[8][4], const u32 a[2][4], const uint4 *side) {
-    const u32 at = shared_address(side)+plain_row();
-    UNROLL for (int n = 0; n < 8; ++n) UNROLL for (int i = 0; i < 4; ++i) s[n][i] = 0.f;
-    UNROLL for (int e = 0; e < 2; ++e)
-        UNROLL for (int n = 0; n < 8; n += 2) {
-            u32 b[4];
-            ldmatrix(b, at+n*8*ROW+e*32);
-            mma(s[n], a[e], b[0], b[2]), mma(s[n+1], a[e], b[1], b[3]);
-        }
-}
-// o[f] += p*b for the 64 rows of `side`, o[f] holding channels 8f..8f+7.
-__device__ __forceinline__ void add_product(float o[4][4], const float p[8][4], const uint4 *side) {
-    const u32 at = shared_address(side)+turned_row();
-    UNROLL for (int n = 0; n < 8; n += 2) {
-        const u32 a[4] = {bf16x2(p[n][0], p[n][1]), bf16x2(p[n][2], p[n][3]), bf16x2(p[n+1][0], p[n+1][1]), bf16x2(p[n+1][2], p[n+1][3])};
-        UNROLL for (int f = 0; f < 4; f += 2) {
-            u32 b[4];
-            ldmatrix_t(b, at+n*8*ROW+f*16);
-            mma(o[f], a, b[0], b[2]), mma(o[f+1], a, b[1], b[3]);
-        }
-    }
-}
-__device__ __forceinline__ void clear(float o[4][4]) { UNROLL for (int i = 0; i < 16; ++i) o[i/4][i%4] = 0.f; }
-__device__ __forceinline__ float quad_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-}
-#define NONE make_uint4(0, 0, 0, 0)
-#endif
-
-#ifdef ATTEND
-// L[i][head] = log sum_j exp(SCALE*Q[i].K[j]). Grid (C/32, tiles).
-extern "C" __global__ void __launch_bounds__(128)
-attend(const uint4 *__restrict__ Q, const uint4 *__restrict__ K, const uint4 *__restrict__ V, const int *__restrict__ Tokens,
-       const int *__restrict__ First, const int *__restrict__ Count, const int4 *__restrict__ Tiles, u32 *__restrict__ O,
-       float *__restrict__ L) {
-    __shared__ __align__(16) Side q, k, v;
-    const int tid = threadIdx.x, g = (tid & 31) >> 2, t = tid & 3, head = blockIdx.x;
-    const int4 tile = Tiles[blockIdx.y];
-    const int count = Count[tile.z], *list = Tokens+First[tile.z];
-    uint4 hq[2], hk[2], hv[2];
-    const auto fetch = [&](int base) {
-        UNROLL for (int i = 0; i < 2; ++i) {
-            const int j = tid+i*128;
-            if (base+j/4 < count) {
-                const int at = list[base+j/4]*(C/8)+head*4+j%4;
-                hk[i] = K[at], hv[i] = V[at];
-            } else hk[i] = hv[i] = NONE;
-        }
-    };
-    UNROLL for (int i = 0; i < 2; ++i) {
-        const int j = tid+i*128;
-        hq[i] = j/4 < tile.y ? Q[(tile.x+j/4)*(C/8)+head*4+j%4] : NONE;
-    }
-    fetch(0);
-    q[PLACE(tid)] = hq[0], q[PLACE(tid+128)] = hq[1];
-    __syncthreads();
-    u32 left[2][4];
-    load_left(left, q);
-    float o[4][4], m[2] = {NEVER, NEVER}, l[2] = {0.f, 0.f};
-    clear(o);
-    for (int base = 0; base < count; base += 64) {
-        k[PLACE(tid)] = hk[0], k[PLACE(tid+128)] = hk[1], v[PLACE(tid)] = hv[0], v[PLACE(tid+128)] = hv[1];
-        __syncthreads();
-        if (base+64 < count) fetch(base+64);
-        float s[8][4], top[2] = {NEVER, NEVER}, ratio[2];
-        times_rows(s, left, k);
-        UNROLL for (int n = 0; n < 8; ++n)
-            UNROLL for (int i = 0; i < 4; ++i) {
-                s[n][i] = base+n*8+t*2+(i & 1) < count ? s[n][i]*SCALE : NEVER;
-                top[i/2] = fmaxf(top[i/2], s[n][i]);
-            }
-        UNROLL for (int r = 0; r < 2; ++r) {
-            const float highest = fmaxf(m[r], quad_max(top[r]));
-            ratio[r] = expf(m[r]-highest), m[r] = highest, l[r] *= ratio[r];
-        }
-        UNROLL for (int n = 0; n < 8; ++n)
-            UNROLL for (int i = 0; i < 4; ++i) s[n][i] = expf(s[n][i]-m[i/2]), l[i/2] += s[n][i];
-        UNROLL for (int f = 0; f < 4; ++f) UNROLL for (int i = 0; i < 4; ++i) o[f][i] *= ratio[i/2];
-        add_product(o, s, v);
-        __syncthreads();
-    }
-    UNROLL for (int r = 0; r < 2; ++r) {
-        const float sum = quad_sum(l[r]), share = sum > 0.f ? 1.f/sum : 0.f;
-        const int row = (tid >> 5)*16+g+r*8, p = tile.x+row;
-        if (row >= tile.y) continue;
-        if (!t) L[p*(C/32)+head] = sum > 0.f ? m[r]+logf(sum) : 0.f;
-        UNROLL for (int f = 0; f < 4; ++f)
-            O[(p*C+head*32+f*8)/2+t] = bf16x2(o[f][r*2]*share, o[f][r*2+1]*share);
-    }
-}
-#endif
-
-#ifdef ATTENDQ
-// dQ from the output gradient G, and D[i][head] = G[i].O[i], which attend_kv needs. Grid (C/32, tiles).
-extern "C" __global__ void __launch_bounds__(128)
-attend_q(const uint4 *__restrict__ Q, const uint4 *__restrict__ K, const uint4 *__restrict__ V, const uint4 *__restrict__ O,
-         const float *__restrict__ L, const uint4 *__restrict__ G, const int *__restrict__ Tokens, const int *__restrict__ First,
-         const int *__restrict__ Count, const int4 *__restrict__ Tiles, u32 *__restrict__ DQ, float *__restrict__ D) {
-    __shared__ __align__(16) Side q, k, v, grad;
-    __shared__ float dots[64*4], lse[64];
-    const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = tid & 3, head = blockIdx.x;
-    const int4 tile = Tiles[blockIdx.y];
-    const int count = Count[tile.z], *list = Tokens+First[tile.z];
-    uint4 hk[2], hv[2];
-    const auto fetch = [&](int base) {
-        UNROLL for (int i = 0; i < 2; ++i) {
-            const int j = tid+i*128;
-            if (base+j/4 < count) {
-                const int at = list[base+j/4]*(C/8)+head*4+j%4;
-                hk[i] = K[at], hv[i] = V[at];
-            } else hk[i] = hv[i] = NONE;
-        }
-    };
-    if (tid < 64) lse[tid] = tid < tile.y ? L[(tile.x+tid)*(C/32)+head] : 0.f;
-    UNROLL for (int i = 0; i < 2; ++i) {
-        const int j = tid+i*128, at = (tile.x+j/4)*(C/8)+head*4+j%4;
-        uint4 a = NONE, b = NONE, c = NONE;
-        if (j/4 < tile.y) a = Q[at], b = G[at], c = O[at];
-        q[PLACE(j)] = a, grad[PLACE(j)] = b;
-        dots[j] = low(b.x)*low(c.x)+high(b.x)*high(c.x)+low(b.y)*low(c.y)+high(b.y)*high(c.y)
-                 +low(b.z)*low(c.z)+high(b.z)*high(c.z)+low(b.w)*low(c.w)+high(b.w)*high(c.w);
-    }
-    fetch(0);
-    __syncthreads();
-    const int row = (tid >> 5)*16+g;
-    float dot[2], most[2];
-    UNROLL for (int r = 0; r < 2; ++r) {
-        const float *d = dots+(row+r*8)*4;
-        dot[r] = d[0]+d[1]+d[2]+d[3], most[r] = lse[row+r*8];
-        if (!t && row+r*8 < tile.y) D[(tile.x+row+r*8)*(C/32)+head] = dot[r];
-    }
-    u32 left[2][4], right[2][4];
-    load_left(left, q), load_left(right, grad);
-    float o[4][4];
-    clear(o);
-    for (int base = 0; base < count; base += 64) {
-        k[PLACE(tid)] = hk[0], k[PLACE(tid+128)] = hk[1], v[PLACE(tid)] = hv[0], v[PLACE(tid+128)] = hv[1];
-        __syncthreads();
-        if (base+64 < count) fetch(base+64);
-        float s[8][4], d[8][4];
-        times_rows(s, left, k), times_rows(d, right, v);
-        UNROLL for (int n = 0; n < 8; ++n)
-            UNROLL for (int i = 0; i < 4; ++i)
-                s[n][i] = base+n*8+t*2+(i & 1) < count ? expf(s[n][i]*SCALE-most[i/2])*(d[n][i]-dot[i/2]) : 0.f;
-        add_product(o, s, k);
-        __syncthreads();
-    }
-    UNROLL for (int r = 0; r < 2; ++r)
-        if (row+r*8 < tile.y)
-            UNROLL for (int f = 0; f < 4; ++f)
-                DQ[((tile.x+row+r*8)*C+head*32+f*8)/2+t] = bf16x2(o[f][r*2]*SCALE, o[f][r*2+1]*SCALE);
-}
-#endif
-
-#ifdef ATTENDKV
-// dK and dV at the tokens' cells (other cells keep what they hold). Grid (C/32, tiles), tiles over the token lists.
-extern "C" __global__ void __launch_bounds__(128)
-attend_kv(const uint4 *__restrict__ Q, const uint4 *__restrict__ K, const uint4 *__restrict__ V, const float *__restrict__ L,
-          const uint4 *__restrict__ G, const float *__restrict__ D, const int *__restrict__ Tokens, const int *__restrict__ First,
-          const int4 *__restrict__ Tiles, u32 *__restrict__ DK, u32 *__restrict__ DV) {
-    __shared__ __align__(16) Side q, k, v, grad;
-    __shared__ float lse[64], dot[64];
-    const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = tid & 3, head = blockIdx.x;
-    const int4 tile = Tiles[blockIdx.y];
-    const int first = First[tile.z], last = First[tile.z+1], *list = Tokens+first+tile.x;
-    uint4 hq[2], hg[2];
-    float hl = 0.f, hd = 0.f;
-    const auto fetch = [&](int from) {
-        UNROLL for (int i = 0; i < 2; ++i) {
-            const int j = tid+i*128, at = (from+j/4)*(C/8)+head*4+j%4;
-            if (from+j/4 < last) hq[i] = Q[at], hg[i] = G[at];
-            else hq[i] = hg[i] = NONE;
-        }
-        if (tid < 64 && from+tid < last) hl = L[(from+tid)*(C/32)+head], hd = D[(from+tid)*(C/32)+head];
-    };
-    fetch(first);
-    UNROLL for (int i = 0; i < 2; ++i) {
-        const int j = tid+i*128;
-        uint4 a = NONE, b = NONE;
-        if (j/4 < tile.y) {
-            const int at = list[j/4]*(C/8)+head*4+j%4;
-            a = K[at], b = V[at];
-        }
-        k[PLACE(j)] = a, v[PLACE(j)] = b;
-    }
-    __syncthreads();
-    u32 left[2][4], right[2][4];
-    load_left(left, k), load_left(right, v);
-    float dk[4][4], dv[4][4];
-    clear(dk), clear(dv);
-    for (int from = first; from < last; from += 64) {
-        q[PLACE(tid)] = hq[0], q[PLACE(tid+128)] = hq[1], grad[PLACE(tid)] = hg[0], grad[PLACE(tid+128)] = hg[1];
-        if (tid < 64) lse[tid] = hl, dot[tid] = hd;
-        __syncthreads();
-        if (from+64 < last) fetch(from+64);
-        float s[8][4], d[8][4];
-        times_rows(s, left, q), times_rows(d, right, grad);
-        UNROLL for (int n = 0; n < 8; ++n)
-            UNROLL for (int i = 0; i < 4; ++i) {
-                const int column = n*8+t*2+(i & 1);
-                s[n][i] = from+column < last ? expf(s[n][i]*SCALE-lse[column]) : 0.f;
-                d[n][i] = s[n][i]*(d[n][i]-dot[column]);
-            }
-        add_product(dv, s, grad), add_product(dk, d, q);
-        __syncthreads();
-    }
-    UNROLL for (int r = 0; r < 2; ++r) {
-        const int row = (tid >> 5)*16+g+r*8;
-        if (row >= tile.y) continue;
-        const int p = list[row];
-        UNROLL for (int f = 0; f < 4; ++f) {
-            DK[(p*C+head*32+f*8)/2+t] = bf16x2(dk[f][r*2]*SCALE, dk[f][r*2+1]*SCALE);
-            DV[(p*C+head*32+f*8)/2+t] = bf16x2(dv[f][r*2], dv[f][r*2+1]);
-        }
     }
 }
 #endif

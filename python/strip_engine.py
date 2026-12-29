@@ -43,7 +43,7 @@ class StripEngine:
     def __init__(self, model):
         config = model.config
         self.inset, self.device = HALO-config.margin, model.stem.device
-        self.fused = self.device.type == 'cuda' and model.net_kernels == 'fused' and not config.attended
+        self.fused = self.device.type == 'cuda' and model.net_kernels == 'fused'
         self.lock, self.stream, self.programs = threading.Lock(), None, {}
         self.input, self.output = (torch.empty(0, dtype=t, device=self.device) for t in (torch.uint8, torch.float32))
         if self.fused:

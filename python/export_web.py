@@ -144,8 +144,6 @@ class StripWebNet(WebNet):
     def __init__(self, model):
         nn.Module.__init__(self)
         c, model = model.config, model.cpu().float().eval()
-        if c.attended:
-            raise ValueError('The browser export has no attention layers')
         self.inset, self.eps, self.inputs = hexnet2.HALO-c.margin, 1e-5, 28    # 26 features and two zero channels
         hexagon = lambda weight: _hexagon(weight.detach())
         tensors = dict(stem=hexagon(model.stem[..., :self.inputs]), context=model.policy_context.weight,
