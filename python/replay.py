@@ -33,7 +33,7 @@ FENCES = ('start', 'offset')    # one element more than their owners
 ROW, FULL, WON, LOST, QUICK = 1, 2, 4, 8, 16    # ply flags: trainable, full search, proven result for the side to move, a
                                                 # policy of a quick search
 HEADS = ('policy', 'partner', 'reply')
-HORIZONS = (4., 12., 36.)    # mean look-ahead of the temporal value averages in placements
+HORIZONS = (1., 12., 36.)    # mean look-ahead of the temporal value averages in placements; 1 is the position's own search
 REQUEST = np.dtype([('ply', '<i8'), ('game', '<i4'), ('symmetry', '<i4')])
 SIZE = np.dtype([('height', '<i4'), ('width', '<i4'), ('entries', '<i4', 3)])
 TARGET = np.dtype([('far', '<f4', 3), ('weight', '<f4', 3), ('value', '<f4', 4), ('value_weight', '<f4', 4), ('known', '<f4', 3),
@@ -229,7 +229,8 @@ def import_run(writer, source, run, names=None, policies=None, report=lambda tex
 def import_six(writer, source, files):
     """Append games of Six's own self-play tool: JSON lines of moves, winner ('X' placed first, 'O' or null) and rows
     {at, value, policy [[q, r, p], ...], kl} for the fully searched placements, values for the side to move. A changed tool
-    also writes `quick`, the rows of the other searches, and `proven`, [at, 1 or -1] where its solver knew the result."""
+    also writes `quick`, the rows of the other searches, and `proven`, [at, 1 or -1] where its solver knew the result.
+    Positions that branch off a game carry the `key` of that game, so that both are held out or neither is."""
     from dense_data import holdout_key
     for file in files:
         games = [g for line in Path(file).read_text(encoding='utf-8').splitlines() if line.endswith('}') and (g := json.loads(line))['radius'] == 8]
@@ -253,7 +254,7 @@ def import_six(writer, source, files):
         size = np.array([len(row) for row in entries])
         total = np.add.reduceat(flat[:, 2], (size.cumsum()-size)[size > 0]) if len(flat) else np.zeros(0)
         writer.add(source, start=start, winner=[{'X': 0, 'O': 1}.get(g['winner'], -1) for g in games],
-                   key=np.array([holdout_key(dict(moves=g['moves'])) for g in games], np.uint64), moves=[m for g in games for m in g['moves']],
+                   key=np.array([g['key'] if 'key' in g else holdout_key(dict(moves=g['moves'])) for g in games], np.uint64), moves=[m for g in games for m in g['moves']],
                    root=root, flags=flags, sims=np.select([flags & FULL > 0, flags & QUICK > 0], [200, 32]), surprise=surprise, trust=np.ones(plies, np.float32),
                    offset=np.concatenate(([0], size.cumsum())), cell=flat[:, :2], prob=flat[:, 2]/np.repeat(total, size[size > 0]))
         writer.log['shards'] += 1

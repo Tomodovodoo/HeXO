@@ -109,7 +109,8 @@ class Settings:
     soft: float = 8.              # KataGo's; its gradients are far smaller than those of the policy
     optimistic: float = 1.
     value: float = 1.
-    bootstrap: float = .7         # share of the long average in the value's target; the rest is the result (see objective)
+    own: float = .75              # share of the position's own search value in the value's target, where it was searched
+    bootstrap: float = .7         # share of the long average in the rest of it; what remains is the result (see objective)
     averages: float = .4          # each of the three temporal value averages
     doubt: float = 2.
     occupancy: float = .5         # per position the cell losses of four maps, summed over empty cells and divided by 100
@@ -354,12 +355,16 @@ def objective(out, b, s):
             lessons[name] = cross-torch.special.entr(rest)-total(torch.special.entr(target)), b.taught, s.soft if column else s.policy
 
     # Values. Results are few and noisy: a value head trained on 1,800 games judged others equally well with either target at
-    # its best, but overtraining on results alone cost it twice as much (0.063 against 0.026-0.038 nats).
+    # its best, but overtraining on results alone cost it twice as much (0.063 against 0.026-0.038 nats). The search value of
+    # the position itself says most: it predicts results better than the network by 0.02 nats in our games and 0.05 in Six's.
+    # Trained on the long average and the result alone, the value went a third further from it, and 40 Elo were lost.
     values, doubt = out['value'].float().split((4, 1), 1)
     result, long = b.value[:, 0], b.value[:, VALUES.index('long')]
     result = torch.where(b.value_weight[:, VALUES.index('long')] > .3, torch.lerp(result, long, s.bootstrap), result)
+    searched, finished = b.value_weight[:, 1] > .99, b.value_weight[:, 0]    # positions beside the games have no result
+    result = torch.where(searched, torch.lerp(b.value[:, 1], result, (1-s.own)*finished), result)
     value = F.binary_cross_entropy_with_logits(values, torch.cat((result[:, None], b.value[:, 1:]), 1), reduction='none')
-    value_weight = b.value_weight*b.value_scale[:, None]
+    value_weight = torch.cat((torch.maximum(finished, searched.float())[:, None], b.value_weight[:, 1:]), 1)*b.value_scale[:, None]
     # The error to expect of the shortest average, and from it KataGo's optimistic policy: that of the positions whose
     # next search values beat the prediction by more than about 1.5 expected errors.
     excess, doubt = b.value[:, 1]-values[:, 1].detach().sigmoid(), F.softplus(doubt[:, 0])
@@ -631,6 +636,7 @@ def quality(out, b):
         lesson = dict(teacher_policy=((cross*has).sum(), has.sum()))
     return lesson | dict(target_entropy=((entropy*has).sum(), has.sum()), best_move=((agree*has).sum(), has.sum()),
                 value_error=(((p[:, 0]-b.value[:, 0])**2*b.value_weight[:, 0]).sum(), b.value_weight[:, 0].sum()),
+                search_error=(((p[:, 0]-b.value[:, 1])**2*b.value_weight[:, 1]).sum(), b.value_weight[:, 1].sum()),
                 middle_error=(((p[:, 2]-b.value[:, 2])**2*b.value_weight[:, 2]).sum(), b.value_weight[:, 2].sum()))
 
 

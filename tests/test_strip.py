@@ -296,10 +296,11 @@ class Data(unittest.TestCase):
                     quick=[dict(at=4, value=-.1, kl=.1, policy=[[0, 2, 1.]])], proven=[[5, 1], [7, -1]])
         with tempfile.TemporaryDirectory() as folder:
             file = Path(folder)/'games-0.jsonl'
-            file.write_text(json.dumps(game)+'\n'+json.dumps(dict(game, winner=None, quick=[], proven=[]))+'\n'+'{"radius":8,"mo')
+            file.write_text(json.dumps(game)+'\n'+json.dumps(dict(game, winner=None, quick=[], proven=[], key=2**63+5))+'\n'+'{"radius":8,"mo')
             writer = replay.Writer(Path(folder)/'store')
             replay.import_six(writer, 'six', [file])
             writer.close()
+            self.assertEqual([int(k) for k in replay.Store(Path(folder)/'store').key], [holdout_key(dict(moves=moves)), 2**63+5])
             store = replay.Store(Path(folder)/'store')
             self.assertEqual(store.winner.tolist(), [1, -1])
             for policy, rows in ((True, [3, 11]), ('quick', [4]), (False, [5, 6, 7, 12, 13, 14, 15]), (None, [3, 4, 5, 6, 7, 11, 12, 13, 14, 15])):
@@ -436,10 +437,12 @@ class Data(unittest.TestCase):
                 for column, weight, key in ((0, 1, 'placed'), (4, hope, 'placed_optimistic')):
                     whole = torch.cat((logits[legal, column], out['far'][j, column:column+1]))
                     want[key] -= float(placed[j]*weight*whole.log_softmax(0)[stone].sum())
-                goal = b.value[j].clone()
-                if b.value_weight[j, 3] > .3:
+                goal, known = b.value[j].clone(), b.value_weight[j].clone()
+                if known[3] > .3:
                     goal[0] = .3*goal[0]+.7*goal[3]
-                bce = F.binary_cross_entropy_with_logits(out['value'][j, :4], goal, reduction='none')*b.value_weight[j]*value[j]
+                if known[1] > .99:    # searched: that value counts most, and alone without a result
+                    goal[0], known[0] = goal[1]+.25*known[0]*(goal[0]-goal[1]), 1
+                bce = F.binary_cross_entropy_with_logits(out['value'][j, :4], goal, reduction='none')*known*value[j]
                 want['value'] += float(bce[0])
                 want['averages'] += float(bce[1:].sum())
                 mine = torch.tensor([player_at(int(b.remaining[j] == 2)+int(w)-1) == player_at(int(b.remaining[j] == 2)) for w in when])
