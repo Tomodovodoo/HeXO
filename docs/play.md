@@ -578,10 +578,12 @@ preset's simulations are the owner's work per stone, with its concurrent proof f
 `solver_nodes` is above 0; ordinary play makes no preliminary root queries. A refresh searches with a quarter
 of the saved evaluation's simulations, of the analysis budget's at most, and no proof work. [web-engine.md](web-engine.md) has the settings.
 
-On an isolated page ONNX Runtime runs on the cores but one WebAssembly threads, at most 8. On hosts where the
-runtime's thread workers never come up (the Claude desktop browser pane is one), the engine notices the stalled
-start 20 s after the downloads finish and replaces its worker with one running on a single thread.
-`new BubbleEngine({threads})` fixes the count instead.
+CPU play defaults to the six-block, 96-channel margin-four strip. A new seat uses Standard (16 simulations
+per stone) when at least four inference threads are available, otherwise Lightning (4). The browser keeps
+saved choices. On isolated pages Bubble uses up to eight inference threads under the device memory cap.
+The SIMD path runs one leaf in the search worker and sends independent leaves to helpers. Without isolation
+it runs in the search worker alone. Both CPU and WebGPU use focused search through 1,024 simulations per
+stone. See [the browser measurements](web-engine.md#speed) for current CPU timings.
 
 Feasibility of a static page that runs Bubble with no install: HexNet on WebGPU through ONNX Runtime Web, the search
 and the solver in WebAssembly. Measured on CPU on 2026-10-01 with `main/122500`; GPU speeds are estimates.

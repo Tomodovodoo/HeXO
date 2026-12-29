@@ -38,7 +38,7 @@ import {BrowserSession, review} from '../../web/engine/play-session.mjs';
 import {PlayStorage} from '../../web/engine/storage.mjs';
 import {OpeningBook} from '../../web/engine/openings.mjs';
 import {exportGame, readGame} from '../../web/engine/notation.mjs';
-import {loadTactical, proofAnswer} from '../../web/engine/tactical.mjs';
+import {compile, loadTactical, proofAnswer} from '../../web/engine/tactical.mjs';
 
 const job = JSON.parse(readFileSync(0, 'utf8'));
 const native = new Native(await createModule());
@@ -145,6 +145,13 @@ if (job.kind === 'encode') {
     s.planes.forEach((v, i) => { if (v) ones.push(i); });
     return {size: s.size, cells: Array.from(s.cells), far: s.far, ones, features: Buffer.from(features(s).buffer).toString('base64')};
   });
+} else if (job.kind === 'simd') {
+  const {SimdNetwork} = await import('../../web/engine/simd.mjs');
+  const network = await SimdNetwork.create(native, Uint8Array.from(readFileSync(job.file)).buffer, 1, 'test');
+  try {
+    const leaves = job.histories.map(history => ({history, actions: native.legal(history)}));
+    answer = (await network.evaluate(leaves)).map(({logits, q}) => ({logits: Array.from(logits), q: q[0]}));
+  } finally { network.close(); }
 } else if (job.kind === 'native-features') {
   answer = [];
   for (const history of job.histories) {
@@ -544,7 +551,7 @@ if (job.kind === 'encode') {
   const glimpsing = job.kind === 'glimpse', mover = native.game(job.history).player;
   let prepares = 0, constructed = 0;
   let graph = null;
-  const context = {Native, EvaluationCache, GameGraph, NativeOwner, createModule, principalVariation, topRows,
+  const context = {Native, EvaluationCache, GameGraph, NativeOwner, createModule, compile, principalVariation, topRows,
     GameGraphs: class extends GameGraphs { graph(...args) { return graph = super.graph(...args); } },
     Proofs, answered, settled, proofTurns, proofKey, proofEvidence, winningLine, proven,
     URL, performance, setTimeout, clearTimeout, onmessage: null,
@@ -609,13 +616,13 @@ if (job.kind === 'encode') {
       presets: job.preset ? PRESETS : {...PRESETS, standard: {simulations: job.simulations, solver_nodes: job.nodes}}};
     // Use the page's adapter and Bubble result recorder, so a worker result must also survive publication.
     const seat = readFileSync(new URL('../../web/engine/seat.mjs', import.meta.url), 'utf8');
-    const bubbleContext = {BubbleEngine: class {}, NETWORKS: [], PRESETS: entry.presets, turnTimes: () => ({}), NEURAL_PRESET: 'standard'};
+    const bubbleContext = {BubbleEngine: class {}, NETWORKS: [], PRESETS: entry.presets, turnTimes: () => ({}), NEURAL_PRESET: 'standard', FAST_CPU: false};
     runInNewContext(seat.slice(seat.indexOf('const BUBBLE ='), seat.indexOf('const ENGINES =')) + '\nglobalThis.item = bubble;', bubbleContext);
     const page = {entry, engine: adapter, record: bubbleContext.item.record};
     adapter.load = async () => ({provider: 'wasm'}); adapter.prepare = async () => {};
     const mount = readFileSync(new URL('../../web/engine/browser-play.mjs', import.meta.url), 'utf8');
     runInNewContext(mount.slice(mount.indexOf('const adapt ='), mount.indexOf('    session.registerEngine')) + '\nglobalThis.adapter = adapt(engine);',
-      Object.assign(page, {tag: () => {}, notePace: () => {}, deviceLabel: () => 'CPU', performance}));
+      Object.assign(page, {session, tag: () => {}, notePace: () => {}, deviceLabel: () => 'CPU', performance}));
     session.registerEngine(entry, page.adapter);
     const imported = await session.request('/import', {text: JSON.stringify({history: job.history, records: job.restore ? [] : job.records || []})}, 'POST');
     if (imported[0] !== 200) throw Error(JSON.stringify(imported));

@@ -1,4 +1,4 @@
-"""Export a HexNet or HexNet2 checkpoint to ONNX for the browser engine (web/engine).
+"""Export a HexNet or HexNet2 checkpoint for the browser engine (web/engine).
 
 The graph input is `features` [B, 20, S, S] (S any hexcrop bucket): the 8 hexcrop planes, HexNet's 10 line
 features and 2 zero channels, all multiplied by the crop mask (plane 3); web/engine/encode.mjs builds it in the
@@ -11,6 +11,7 @@ to move's win logit), float32. The fp16 graph keeps pooling sums in float32.
 
 `python python/export_web.py CHECKPOINT OUT` writes OUT/bubble-fp32.onnx, OUT/bubble-fp16.onnx and
 OUT/manifest.json, which records the source digest and the parity of both graphs against PyTorch.
+Compatible networks also get OUT/bubble-simd.bin for CPU inference in gumbel.wasm.
 """
 import argparse
 import hashlib
@@ -27,6 +28,8 @@ from hexstrip import AXES, TAPS
 
 OPSET = 17
 CHANNELS = 20
+SIMD_FILE = 'bubble-simd.bin'
+EXPORT_VERSION = 2
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -237,6 +240,58 @@ def load(path):
     return hexnet.load_model(path, 'cpu', future_target='legacy').float().eval()
 
 
+@torch.no_grad()
+def export_simd(model, path):
+    """Write the browser's packed 96-channel inference weights (src/gumbel_simd.cpp).
+
+    Other widths, post-activation blocks and nonstandard line convolutions keep
+    the ONNX path. An ordinary pre-activation HexNet uses exactly the same trunk
+    at its original margin of eight.
+    """
+    c = model.config
+    if c.channels != 96 or not 1 <= c.blocks <= 32:
+        return False
+    if not isinstance(model, hexnet2.HexNet2):
+        if c.block != 'pre' or c.line_blocks or c.line_length != 11:
+            return False
+        model = hexnet2.convert(model)
+        c = model.config
+    if not (0 < c.policy_hidden <= 256 and 0 < c.value_hidden <= 512) or c.policy_hidden % 4 or c.value_hidden % 4:
+        return False
+    header = [0x31535848, hexnet2.HALO-c.margin, c.blocks, sum(1 << i for i in c.pooled), c.policy_hidden, c.value_hidden]
+    parts = [np.asarray(header, dtype='<u4').tobytes()]
+
+    def floats(*tensors):
+        for tensor in tensors:
+            parts.append(tensor.cpu().numpy().astype('<f4', copy=False).tobytes())
+
+    def conv(weight):
+        w = weight.cpu().numpy().astype(np.float64).reshape(96, -1)
+        # A filter sees at most 672 inputs in [0,4095]. Reserve half a unit
+        # of rounding per coefficient so even the absolute sum fits int32.
+        step = np.maximum(np.abs(w).max(1)/32767, np.abs(w).sum(1)/520000).clip(min=1e-20)
+        q = np.rint(w/step[:, None]).astype('<i2')
+        # Twelve output channels per tile, interleaved pairs for i32x4.dot_i16x8.
+        parts.append(q.reshape(8, 12, -1, 2).transpose(0, 2, 1, 3).tobytes())
+        parts.append(step.astype('<f4').tobytes())
+
+    conv(model.stem)
+    for block in model.blocks:
+        floats(*block.norm1())
+        conv(block.conv1)
+        floats(block.taps.permute(1, 2, 0))
+        if block.pool is not None:
+            floats(block.pool.weight, block.pool.bias)
+        floats(*block.norm2())
+        conv(block.conv2)
+    floats(*model.norm(), model.policy_context.weight, torch.zeros(c.policy_hidden),
+           model.policy_hidden.weight, model.policy_hidden.bias, model.spatial.weight[0], model.spatial.bias[0],
+           model.far.weight[0], model.far.bias[0], model.value_hidden.weight, model.value_hidden.bias,
+           model.value.weight[0], model.value.bias[0])
+    Path(path).write_bytes(b''.join(parts))
+    return True
+
+
 def export_onnx(model, path, half):
     net = (StripWebNet if isinstance(model, hexnet2.HexNet2) else WebNet)(model)
     with torch.inference_mode():
@@ -270,7 +325,7 @@ def parity(model, path, positions, half=False, rectangular=False):
 
 
 def export(checkpoint, out):
-    """Write both graphs and the manifest for `checkpoint` into `out`; returns the manifest."""
+    """Write both graphs, compatible SIMD weights and the manifest for `checkpoint` into `out`."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     model = load(checkpoint)
@@ -278,11 +333,15 @@ def export(checkpoint, out):
     for name, half in (('bubble-fp32.onnx', False), ('bubble-fp16.onnx', True)):
         export_onnx(model, out/name, half)
         files[name] = dict(sha256=hashlib.sha256((out/name).read_bytes()).hexdigest(), bytes=(out/name).stat().st_size)
+    if export_simd(model, out/SIMD_FILE):
+        files[SIMD_FILE] = dict(sha256=hashlib.sha256((out/SIMD_FILE).read_bytes()).hexdigest(), bytes=(out/SIMD_FILE).stat().st_size)
     positions = histories()
-    manifest = dict(schema='bubble-web-v1', source_sha256=hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest(),
+    manifest = dict(schema='bubble-web-v1', export_version=EXPORT_VERSION, source_sha256=hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest(),
                     model_version=hexnet.model_digest(model), opset=OPSET, channels=CHANNELS, spatial_axes=['height', 'width'], files=files,
                     parity=dict(positions=len(positions), fp32=parity(model, out/'bubble-fp32.onnx', positions),
                                 fp16=parity(model, out/'bubble-fp16.onnx', positions, half=True)))
+    if isinstance(model, hexnet2.HexNet2) and SIMD_FILE in files:
+        manifest['strip'] = dict(blocks=model.config.blocks, channels=model.config.channels, margin=model.config.margin)
     (out/'manifest.json').write_text(json.dumps(manifest, indent=1)+'\n', encoding='utf-8')
     return manifest
 

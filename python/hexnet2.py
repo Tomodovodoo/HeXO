@@ -369,6 +369,9 @@ def save_model(path, model):
 
 
 def from_checkpoint(data, device='cpu', net_kernels='reference'):
-    model = HexNet2(Config(**data['config']), net_kernels)
+    config = dict(data['config'])
+    if config.get('attention') == '':  # early strip checkpoints recorded an unused, empty block list
+        del config['attention']
+    model = HexNet2(Config(**config), net_kernels)
     model.load_state_dict(data['state'])
     return model.to(device)

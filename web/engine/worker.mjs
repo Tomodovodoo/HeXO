@@ -8,16 +8,17 @@
 import createModule from './gumbel.mjs';
 import {Native, EvaluationCache, GameGraph, GameGraphs, NativeOwner} from './search.mjs';
 import {Network, probe, runtime} from './network.mjs';
+import {compile} from './tactical.mjs';
 import {Stages, errorReport, stall} from './stages.mjs';
 import {principalVariation, topRows, Proofs, answered, settled, proofTurns, proofKey, proofEvidence, winningLine, proven} from './proof.mjs';
 
 const VERDICTS = new Set(['no verified strategy', 'quiet defender unsupported', 'defender counterwin',
   'candidate has unproved defender continuation', 'candidate defense expansion budget', 'candidate certificate size limit',
   'free-second coverage work limit', 'no fallback strategy', 'zone proof budget', 'zone certificate byte limit', 'proof zone size limit']);
-let native, ort, network, cache, games, device, solver = null, solverCalls = 0;
+let native, ort, threads, network, cache, games, device, solver = null, solverCalls = 0;
 /** The proof workers, and the error that kept them from starting: a browser that cannot start them once is not asked
  * again, so no later turn waits on their startup. */
-let frontierWorkers = null, frontierFailure = null;
+let frontierWorkers = null, frontierFailure = null, tacticalModule;
 /** The latest game-tree turn: they run one at a time, so a cancelled turn still awaiting the network settles before
  * another turn advances, searches or evicts a game tree. */
 let gameTurn = Promise.resolve();
@@ -31,9 +32,8 @@ class Cancelled extends Error {}
  * WebAssembly time grows with the rows, so a cancel there still lands within a short batch. */
 const BATCH = {webgpu: 64, wasm: 16};
 
-/** How a stone's simulations are spent, in slices of `quantum` (python/play.py FOCUSED and WIDE). On WebAssembly they
- * all compare the position's best moves, and a visit knows nearly all before it. WebGPU needs full batches: `views`
- * positions at once, root candidates drawn anew for each slice, a whole halving round in flight. */
+/** Match python/play.py's focused search through Deep. Only larger WebGPU
+ * budgets spread work across views to keep wide batches full. */
 const PUCT = {puct: 1.8, urgency: .7};
 const FOCUSED = {quantum: 128, views: 1, samples: 8, tree: {...PUCT, roundBarrier: false, gumbelScale: 0}};
 const WIDE = {quantum: 32, views: 8, samples: 16, tree: {...PUCT, roundBarrier: true, gumbelScale: 1}};
@@ -54,7 +54,10 @@ const unknown = reason => ({status: 'UNKNOWN', native_verified: false, moves: []
 /** One outstanding slice per worker. Ordinary cancellation drains its short
  * query and retains the resident table; only a broken worker is replaced. */
 class SolverWorkers {
-  constructor(count) { this.count = count; this.entries = Array(count).fill(null); this.next = 0; }
+  constructor(count, compiled) {
+    this.count = count; this.entries = Array(count).fill(null); this.next = 0;
+    this.compiled = compiled;
+  }
   retire(index, error) {
     const entry = this.entries[index]; if (!entry) return;
     entry.worker.terminate(); this.entries[index] = null;
@@ -80,7 +83,7 @@ class SolverWorkers {
         clearTimeout(wait.timer); entry.wait = null; wait.resolve(data);
       };
       worker.onerror = event => this.retire(index, new Error(`${FAILED}: ${event.message || 'error'}`));
-      entry.ready = this.ask(index, {prepare: true}, 10000).then(data => {
+      entry.ready = this.ask(index, {prepare: true, compiled: this.compiled}, 10000).then(data => {
         if (!data.ready) { const error = new Error(`${FAILED}: ${data.result?.reason || 'preparing'}`); this.retire(index, error); throw error; }
       });
     }
@@ -108,12 +111,14 @@ class SolverWorkers {
 async function proofWorkers(count) {
   if (!Number.isInteger(count) || count < 1 || count > 16) throw new Error('Invalid solver worker count');
   if (frontierFailure) throw frontierFailure;
-  if (frontierWorkers && frontierWorkers.count !== count) { frontierWorkers.close(); frontierWorkers = null; }
-  const pool = frontierWorkers ??= new SolverWorkers(count);
+  let pool;
   try {
+    const compiled = await (tacticalModule ??= compile(new URL('tactical.wasm', import.meta.url).href));
+    if (frontierWorkers && frontierWorkers.count !== count) { frontierWorkers.close(); frontierWorkers = null; }
+    pool = frontierWorkers ??= new SolverWorkers(count, compiled);
     await Promise.all(Array.from({length: count}, (_, i) => pool.prepare(i)));
   } catch (error) {
-    frontierFailure = error; pool.close();
+    frontierFailure = error; pool?.close();
     if (frontierWorkers === pool) frontierWorkers = null;
     throw error;
   }
@@ -355,7 +360,7 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
   let moves = [], top = [], value = null, proof = null, pv = [], threat = [], solved = true, completed = 0, solverUsed = 0, tree = null, touched = null;
   let solverStats = null;
   const scheduler = [], graphOptions = {seed: 1740, tactics: true, qRangeFloor, model: network.version};
-  const shape = device.provider === 'wasm' ? FOCUSED : WIDE;
+  const shape = device.provider === 'webgpu' && simulations > 1024 ? WIDE : FOCUSED;
   if (line != null) tree = games.graph(line, history, graphOptions);
   const merged = new Map((tree?.facts() || []).map(f => [proofKey(f.history), f]));
   for (const fact of table?.facts(history) || []) {
@@ -550,12 +555,13 @@ async function use(model, stages) {
       await released.close();
       held.delete(old);
     }
-    network = await stages.run(() => Network.create({model, device, ort, stages}));
+    network = await stages.run(() => Network.create({model, device, native, threads, stages,
+      getRuntime: async () => ort ??= await runtime(device.provider, threads, stages)}));
     held.set(model, network);
   } finally { release(); }
 }
 
-/** Probes the device, starts ONNX Runtime and the search, loads `options.model` and warms both up, reporting each
+/** Probes the device, starts the search, loads `options.model` and warms both up, reporting each
  * stage. */
 async function load(options = {}) {
   const stages = new Stages(postMessage);
@@ -563,9 +569,9 @@ async function load(options = {}) {
     stages.enter('probe');
     device = await probe(options.prefer);
     stages.probed(device);
-    stages.enter('download');   // gumbel.mjs fetches gumbel.wasm
-    native = new Native(await createModule());
-    ort = await runtime(device.provider, options.threads, stages);
+    stages.enter('download');
+    native = await Native.load(createModule, options.compiled);
+    threads = options.threads;
     await use(options.model, stages);
     cache = new EvaluationCache(4096);
     games = new GameGraphs(native);
@@ -574,7 +580,7 @@ async function load(options = {}) {
     for (const history of [[[0, 0]], [[0, 0], [1, 0], [0, 1], [5, 0], [6, 0]]]) {
       const leaf = {history, actions: native.legal(history)};
       await stall('warmup', () => network.evaluate([leaf]));
-      await network.evaluate(new Array(16).fill(leaf));
+      if (network.precision !== 'int16') await network.evaluate(new Array(16).fill(leaf));
     }
     return {provider: device.provider, precision: network.precision, timings: network.timings, adapter: device.adapter,
       threads: network.threads, isolated: Boolean(globalThis.crossOriginIsolated), warmup_ms: Math.round(performance.now() - t),

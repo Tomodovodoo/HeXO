@@ -1,7 +1,8 @@
 # Browser engine
 
-Bubble runs entirely in the browser: the network under ONNX Runtime Web (WebGPU, else WebAssembly), the native
-Gumbel search (`src/gumbel.cpp`) and the tactical solver (`tools/tactical`) compiled to WebAssembly, in Web Workers.
+Bubble runs entirely in the browser. Web Workers run the network, native Gumbel search and tactical solver.
+On CPU the default network is a six-block, 96-channel HexNet2 with a four-cell margin. Its packed weights
+and SIMD inference code ship with the page. WebGPU runs ONNX Runtime Web, as do CPU models without packed weights.
 On the play page pick **Bubble (browser)** for a seat or for analysis. On WebGPU the presets are lightning 16/1024,
 quick 64/2048, standard 256/4096, strong 512/8192, deep 1024/16384 and dangerous 65536/4000000 (nodes of work per
 stone / root query nodes), the served page's GPU ladder; on WebAssembly they are 4/512, 8/1024, 16/2048, 32/4096,
@@ -18,14 +19,16 @@ Every Bubble search on the page runs the hybrid scheduler, for analysis, review,
 is the native graph owner (`NativeOwner` in `search.mjs`, `src/gumbel_owner.cpp`) on the game's `GameGraph`. The
 preset's simulations are the owner's work per stone, counted as completed simulations over all its views, and it
 spends them in one of the served page's two ways (`FOCUSED` and `WIDE` in `worker.mjs`,
-[play.md](play.md#how-bubble-searches)): focused on WebAssembly, where a batch takes as long as its rows, and wide on
-WebGPU, where 64 rows take hardly longer than 16. Playing chooses the highest improved-policy move, as in league
+[play.md](play.md#how-bubble-searches)). WebAssembly and WebGPU through 1,024 simulations per stone use the
+release3 focused search with one view, quantum 128, eight root samples, PUCT 1.8 and urgency 0.7. Larger
+WebGPU searches use the wide schedule. Playing chooses the highest improved-policy move, as in league
 evaluation; actors use Gumbel for training. With solver nodes above 0 the owner's proof frontier runs concurrently at
 0.1 owner-time share; no preliminary win, threat or defence checks delay ordinary search. Zero solver nodes
 means no proof work. Deep Solve explicitly requests a separate proof clock.
 There are `PROOF_WORKERS` proof workers
 (`bubble.mjs`), each a Web Worker: half of `navigator.hardwareConcurrency` less one, from 1 to 8, so the main
-thread and inference keep the other half; ONNX Runtime's WebAssembly build alone asks for up to 8 threads. An
+thread and inference keep the other half. Each engine compiles the solver once and shares the module and its
+build hash with the pool. An
 8-thread laptop gets 3 proof workers, a 16-thread desktop 7, and 18 threads or more get 8. The solver preset uses the
 same count. The workers start with the network (`BubbleEngine.prepare`), before a move's clock runs. Bubble's engine
 version starts with `hybrid`, so the page does not reuse evaluations an older page saved with its per-leaf search.
@@ -91,12 +94,26 @@ preserved all 153 records exactly. This is a large analysis study, not a typical
 ## Bubble networks
 
 `build_web.py model` downloads every GitHub release named `bubble-<step>` that carries an `ema.pt` and exports each
-into `model/<step>/` (both graphs and a manifest); `--release TAG` takes one release and `--checkpoint path/ema.pt`
+into `model/<step>/` (both graphs, a manifest and packed weights when supported). `--release TAG` takes one release and `--checkpoint path/ema.pt`
 a local file, named by its step folder (`checkpoints/<variant>/<step>/ema.pt`) or else by the first 12 hex digits of
-its SHA-256. A network already exported from the same file is kept. `model/networks.json` lists the exported networks
+its SHA-256. Exports are reused when complete and current. `model/networks.json` lists the exported networks
 newest step first, and the seat and analysis pickers offer them in the network select, as for Six. A new release
 reaches the site with the next push to `main`, whose Pages build fetches all releases. A bundle with only the older
 single `model/manifest.json` still loads it, with no select.
+
+On CPU the picker puts the latest six-block 96-channel margin-four export first, falling back to
+`web/engine/strip/manifest.json`. Saved selections still take priority. The bundled weights are the packed
+output of `python python/export_web.py p6.pt OUT` for the source SHA-256 in that manifest. Only the CPU file
+is bundled. The same exporter packs ten-block strips and compatible 96-channel pre-activation HexNets,
+preserving each network's own margin. Other architectures keep their ONNX graphs.
+
+The SIMD kernel reads the graph's byte crop directly. It removes the outer four cells on each side for a
+margin-four network and divides the far policy mass among all legal moves outside that board. It computes
+open six-cell lines once, then applies the seven-tap convolutions in tiles of four cells and twelve output
+channels. Per-filter int16 weights and per-board activations bounded by 4095 keep dot products within int32.
+Line filters, residuals, pooling and heads use float32. One board runs in the search worker. Up to seven helpers
+receive byte crops and return only the inner policy and two logits. The page, both search lanes and their helpers
+share a compiled WASM module with separate heaps. The graph takes immutable predictions directly.
 
 ## Devices and clocks
 
@@ -111,14 +128,14 @@ Once an engine's probe has finished, the seat and the analysis head tag it with 
 | Seal (browser) | no | CPU, one thread | ms capped to the turn time |
 | Strix (browser) | no | CPU, one thread | none, fixed simulations |
 
-Without WebGPU (the probe finds no adapter) the neural engines start at Lightning for seats and analysis, and the
-strength row shows the expected seconds per stone at the chosen stop, from the engine's own turns at that or another stop. Seconds
-per stone on WebAssembly, taken from the measurements in the sections below (Bubble with 8 threads and no solver, the
-others on one thread; Six from its 0.4 s per position):
+Without WebGPU, a new Bubble seat starts at Standard when the default strip gets at least four inference
+threads. Its automatic analysis starts at Quick. Smaller devices and other neural engines start at Lightning. The
+strength row uses the engine's own turns to update its starting estimate. Approximate WebAssembly seconds
+per stone follow. Bubble uses eight inference threads with proofs. The other engines use one thread.
 
 | Engine | Lightning | Quick | Standard |
 |---|---|---|---|
-| Bubble | 0.07 | 0.25 | 1 |
+| Bubble 6×96 | 0.02 | 0.02 | 0.06 |
 | Six | 48 | 190 | 770 |
 | Shrimp | 2.5 | 5.7 | not measured |
 | Strix | 0.5 | 1.5 | 11.5 |
@@ -176,8 +193,8 @@ emulation shows the layout and the stage words at phone width.
 
 ## Running a local copy
 
-A copy of `web/` (a static server, or the page `python/play.py` serves) usually lacks the build outputs: ONNX
-Runtime, the Bubble model, Six's networks, Shrimp's model, Seal and the Strix network. Every browser engine stays in
+A copy of `web/` (a static server, or the page `python/play.py` serves) includes the packed Bubble CPU network.
+It usually lacks ONNX Runtime, the released Bubble graphs, Six's networks, Shrimp's model, Seal and the Strix network. Every browser engine stays in
 the picker anyway. One whose files are neither on this origin nor already downloaded shows a download button with
 its size; click it to fetch the files from the public site, after which the engine plays as usual. Picking such an
 engine for a seat without clicking downloads the same files on its first move. When the site answers 404 for one of
@@ -204,7 +221,8 @@ the choice on their script URL.
 
 | File | Role |
 |---|---|
-| `python/export_web.py` | HexNet or HexNet2 ([strip networks](strip-networks.md)) to ONNX (opset 17, dynamic batch and crop size, fp32 and fp16) with a parity report |
+| `python/export_web.py` | HexNet or HexNet2 ([strip networks](strip-networks.md)) to packed SIMD weights and ONNX (opset 17, dynamic batch and crop size, fp32 and fp16) with a parity report |
+| `src/gumbel_simd.cpp`, `web/engine/simd.mjs`, `simd-worker.mjs` | CPU inference, packing of independent leaves onto workers and graph prediction handoff |
 | `web/engine/engine-worker.mjs` | `EngineWorker`: a browser engine's worker from the page, with loading, cancellable calls, the stage watchdogs and the fallback chain |
 | `web/engine/stages.mjs` | Loading stages: the worker's reports, the words the page shows, the limits and the `?stall=` test hook |
 | `web/engine/bubble.mjs` | Page API: `BubbleEngine.load/turn/evaluate/bench`, `PRESETS`, `PROOF_WORKERS`, `isolate()` |
@@ -241,11 +259,19 @@ build with SIMD, and threads when the page is cross-origin isolated (`play.py` s
 costs little more at 64 rows than at 16 (63 ms against 26 ms), while WebAssembly time grows linearly with the batch,
 so a cancel there still lands within a short batch. `BubbleEngine.turn` takes `batch_size` in its budget to change it.
 
-The ONNX Runtime binary (27 MB WebGPU, 14 MB WebAssembly) and the model (4.6 MB fp32, 2.3 MB fp16) are fetched
+For ONNX models the runtime binary (27 MB WebGPU, 14 MB WebAssembly) and the model are fetched
 once and kept in the Cache API under their version and SHA-256. GitHub release downloads send no CORS headers, so
 the model is served from the same origin: `build_web.py model` downloads the release and exports it.
 
 ## Parity
+
+The packed six-block network agreed with PyTorch on the top legal move in 50/50 positions. The largest
+absolute legal logit difference was 0.0142 and the largest value difference after tanh was 0.00186.
+The ten-block margin-four network also agreed on 50/50, with differences of 0.0294 and 0.00092.
+The set comprised the empty board, two opening positions and `export_web.histories(every=7)`, including
+the long chain with legal moves beyond the crop. These checks used the actual WASM in Node.
+
+Earlier ONNX and search checks follow.
 
 | Check | Result |
 |---|---|
@@ -257,6 +283,54 @@ the model is served from the same origin: `build_web.py model` downloads the rel
 | Full turn, standard preset, two positions (WebGPU fp32, WebAssembly vs server CPU) | identical moves, value and top moves |
 
 ## Speed
+
+### CPU play on 2026-12-29
+
+Playwright ran headless Chromium 156 on Windows, Ryzen 9 5900X, with GPU acceleration, WebGL and
+software GPU adapters disabled. The local HTTP server sent COOP and COEP. Both builds reported WASM,
+eight inference threads and eight proof workers. The machine was shared and busy. These timings include
+worker messaging and proof search. They exclude WAN transfer and the static host's first isolation reload.
+
+| Metric | Before, `e5814504` with 565000 | After, bundled 6×96 |
+|---|---:|---:|
+| Unique engine assets requested, uncompressed MB | 24.14 | 4.27 |
+| Cold import and load, ms | 3,105 | 254 |
+| Cold through ready, including proof workers, ms | 3,296 | 311 |
+| Renderer RSS at ready, MiB | 358 | 177 |
+| Lightning, 4 simulations per stone, ms per turn | 533 | 44 |
+| Standard, 16 simulations per stone, ms to first stone | 703 | 77 |
+| Standard, ms per two-stone turn | 1,295 | 128 |
+| Standard, evaluated rows per second | 23.0 | 238.9 |
+
+Three fresh browser processes per build ran in alternating order. Cold figures are medians, with ready
+times spanning 2.40–5.39 s before and 0.25–0.52 s after. RSS sums the renderer processes via CDP and
+includes the tab. Asset sizes count each requested file once. The packed model is 1,967,908 bytes.
+Each process searched the 3-, 9- and 13-stone positions in `web/engine/bench.html` at each level, with
+a fresh graph per turn. Turn times are medians of nine. Throughput divides total scheduler inference
+rows by total wall time. To repeat the current preset sweep, open that page on an isolated local server
+and read `window.report`. It also times synthetic forwards on a 24×24 crop.
+
+Holding the checkpoint fixed isolates the runtime gain. At Standard the six-block net went from 523 ms
+on ONNX to 128 ms on SIMD, the ten-block margin-four net from 657 to 197 ms and 565000 from 1,295 to
+431 ms. The additional configurations each used six turns across the same three positions.
+
+On the full play page, a human clicked through four turns against a fresh default seat with automatic
+analysis enabled. The old seat played Lightning, the new one Standard. Time from displaying the human's
+last stone to displaying both reply stones fell from 5,542 to 517 ms on the first turn and from 1,075
+to 200 ms on warm turns (medians over two old and three new sessions). Renderer RSS with both lanes
+loaded went from 643 to 505 MiB. The UI reads worker progress once per animation frame and skips
+rebuilding the game state for those messages. In the three new sessions the board rotated during search in 15–24 ms,
+the longest frame gap during play was 67 ms, and there were no main-thread long tasks during play or
+console errors. Chromium warned that it could not create a WebGPU context under the CPU-only launch.
+
+For strength, the new Standard seat played the old Lightning seat from 24 distinct wide-book openings
+(`OpeningBook.select('wide', 24, 20261229)`) with colors swapped and a graph per seat per game.
+It won 33, lost 13 and reached the 128-stone cap twice (checked after a full turn), scoring 34/48
+with half credit for each cap. Across all games it used 183 s for 733 turns against 520 s for 723.
+This compares defaults at different simulation counts, with no clock. It does not establish an equal-work
+Elo gain. No hardware WebGPU timings were taken for this build.
+
+### Historical per-leaf measurements
 
 RTX 3070 Ti and Ryzen 9 5900X, Chrome 154 on Windows, while the training run kept the GPU about 93% busy. The server
 numbers are `play.Bubble` with the same search on the same machine in the same session. One search from a 9-stone

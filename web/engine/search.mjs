@@ -5,6 +5,21 @@ import {nextTask} from './tasks.mjs';
 export const GRAPH_LIMIT = 4096;  // expanded nodes a GameGraph keeps between searches (neural_search.GRAPH_LIMIT)
 
 export class Native {
+  /** The static page, search and inference workers can all instantiate one
+   * compiled module. Each instance still owns its heap. */
+  static async load(createModule, compiled) {
+    if (!compiled) {
+      const url = new URL('./gumbel.wasm', import.meta.url);
+      if (url.protocol === 'file:') return new Native(await createModule());
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`gumbel.wasm: ${response.status}`);
+      compiled = response.headers.get('Content-Type') === 'application/wasm'
+        ? await WebAssembly.compileStreaming(response) : await WebAssembly.compile(await response.arrayBuffer());
+    }
+    const native = new Native(await createModule({instantiateWasm: (imports, ready) => ready(new WebAssembly.Instance(compiled, imports))}));
+    native.compiled = compiled;
+    return native;
+  }
   /** Wraps an instantiated gumbel.mjs module. */
   constructor(module) {
     this.m = module;
@@ -335,6 +350,26 @@ export class NativeBatch {
       throw error;
     } finally { this.m._free(trees); this.m._free(requests); }
   }
+  /** Borrow the byte crops until this batch is closed. Keep offsets, since
+   * the graph or network can grow the heap between evaluations. */
+  crops() {
+    if (!this.ptr) throw new Error('Native batch is closed');
+    const info = this.n.alloc(12), rows = [];
+    try {
+      for (let row = 0; row < this.count; row++) {
+        const pointer = this.m._hxgp_crop(this.ptr, row, info);
+        if (!pointer) continue;  // already completed, outside the encoder's span
+        const [height, width, remaining] = this.n.view(Int32Array, info, 3);
+        rows.push({row, pointer, height, width, remaining});
+      }
+    } finally { this.m._free(info); }
+    return rows;
+  }
+  decodeBoard(row, inset, result) {
+    if (!this.ptr) throw new Error('Native batch is closed');
+    const [far, value] = this.n.view(Float32Array, result, 2);
+    this.n.checked(this.m._hxgp_board_decode(this.ptr, row, inset, result + 8, far, value));
+  }
   features(group, start, count) {
     if (!this.ptr) throw new Error('Native batch is closed');
     const {height, width} = this.groups[group];
@@ -359,12 +394,9 @@ export class NativeBatch {
   }
   install() {
     if (!this.ptr) throw new Error('Native batch is closed');
-    const pointers = this.n.alloc(16);
-    try {
-      this.n.checked(this.m._hxgp_outputs(this.ptr, pointers));
-      const [offsets, actions, logits, values] = this.n.view(Uint32Array, pointers, 4);
-      this.n.checked(this.m._hxgm_install(this.owner.pool, this.ids, this.count, offsets, actions, logits, values));
-    } finally { this.m._free(pointers); }
+    // The feed can take the batch's immutable predictions directly. Expanding
+    // them into a second legal list and broadcasting every Q is unnecessary.
+    this.n.checked(this.m._hxgm_install_rows(this.owner.pool, this.ids, this.count, this.ptr));
     this.installed = true; this.close();
   }
   close() {
