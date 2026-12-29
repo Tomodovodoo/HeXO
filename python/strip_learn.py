@@ -95,6 +95,7 @@ class Settings:
     ema: float = .999
     max_cells: int = 200000       # of one strip: bounds the memory of its activations
     min_cells: int = 80000        # boards of one width with fewer share a wider strip: a step launches fewer kernels
+    surprise: float = .5          # share of a game's weight that follows how far its searches moved the policy (emphasis)
     held_out: float = .02         # share of games kept for validation
     validation: int = 4096        # held-out positions per part
     check: int = 2000             # steps between validations within a cycle; the averages of each stay in RUN/averages
@@ -117,15 +118,31 @@ class Settings:
 
 # Data
 
-class Epochs:
-    """Endless rows of one part, every epoch in another order."""
+def emphasis(store, rows, share):
+    """How often each of `rows` should come up in an epoch, 1 on average. As in KataGo, `share` of the weight of a game's
+    positions with a search policy goes to them in proportion to the divergence of that policy from the network's."""
+    weight, surprise = np.ones(len(rows)), np.asarray(store.surprise[rows], np.float64).clip(0)
+    known = np.flatnonzero(np.isfinite(surprise))
+    _, game, size = np.unique(store.games(rows[known]), return_inverse=True, return_counts=True)
+    mean = (np.bincount(game, surprise[known], len(size))/size)[game]
+    weight[known] = np.where(mean > 0, 1-share+share*surprise[known]/np.where(mean > 0, mean, 1), 1)
+    return weight
 
-    def __init__(self, store, part, held_out, seed, lessons=None):
+
+class Epochs:
+    """Endless rows of one part, every epoch in another order. With `surprise` some come up more often in an epoch than others
+    (emphasis), their number rounded up or down at random."""
+
+    def __init__(self, store, part, held_out, seed, lessons=None, surprise=0.):
         self.rows, self.seed, self.current = part.rows(store, held_out, lessons=lessons), seed, None
+        self.ends = emphasis(store, self.rows, surprise).cumsum() if surprise and part.policy else None
 
     def epoch(self, k):
         if self.current is None or self.current[0] != k:
-            self.current = k, np.random.default_rng((*self.seed, k)).permutation(self.rows)
+            rng, rows, n = np.random.default_rng((*self.seed, k)), self.rows, len(self.rows)
+            if self.ends is not None:
+                rows = rows[np.searchsorted(self.ends, (np.arange(n)+rng.random())*(self.ends[-1]/n), side='right').clip(max=n-1)]
+            self.current = k, rng.permutation(rows)
         return self.current[1]
 
     def take(self, start, n):
@@ -163,7 +180,7 @@ class Feed:
 
     def __init__(self, store, s, margin, first=0, depth=4, lessons=None):
         self.store, self.s, self.margin, self.lessons, parts = store, s, margin, lessons, [Part(**p) for p in s.parts]
-        self.epochs = [Epochs(store, p, s.held_out, (s.seed, i), lessons) for i, p in enumerate(parts)]
+        self.epochs = [Epochs(store, p, s.held_out, (s.seed, i), lessons, s.surprise) for i, p in enumerate(parts)]
         share = np.cumsum([0]+[p.share for p in parts])/sum(p.share for p in parts)
         self.counts = np.diff(np.round(share*s.batch).astype(int))
         self.weights = np.repeat([p.weights for p in parts], self.counts, 0).astype(np.float32)

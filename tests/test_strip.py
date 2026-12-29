@@ -395,6 +395,17 @@ class Data(unittest.TestCase):
         np.testing.assert_array_equal(np.sort(rows.take(n, n)), rows.rows)
         np.testing.assert_array_equal(rows.take(0, 3*n)[n-4:n+9], strip_learn.Epochs(self.store, part, .0, (3, 0)).take(n-4, 13))
 
+    def test_epochs_repeat_surprising_positions(self):
+        part, store = strip_learn.Part('first', 1.), self.store
+        rows, epochs = part.rows(store, .0), strip_learn.Epochs(store, part, .0, (3, 0), surprise=.5)
+        want = strip_learn.emphasis(store, rows, .5)
+        game, surprise = store.games(rows), store.surprise[rows]
+        for g in np.unique(game):    # half of a game's weight is even, half follows the surprise
+            np.testing.assert_allclose(want[game == g], .5+.5*surprise[game == g]/surprise[game == g].mean(), rtol=1e-5)
+        got = np.array([np.bincount(np.searchsorted(rows, epochs.take(k*len(rows), len(rows))), minlength=len(rows)) for k in range(200)])
+        self.assertLess(np.abs(got-want).max(), 1+1e-6)
+        np.testing.assert_allclose(got.mean(0), want, atol=.2)
+
     def test_newest_positions_of_a_part(self):
         everything, newest = strip_learn.Part('*', 1., None), strip_learn.Part('*', 1., None, newest=50)
         for validation in (False, True):
