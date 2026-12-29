@@ -13,6 +13,7 @@ import torch
 import export_web
 import hexcrop
 import hexnet
+import hexnet2
 import play
 import tactical_proof
 from neural_search import EvaluationCache, GameGraph, NeuralSearch
@@ -114,14 +115,19 @@ class Export(unittest.TestCase):
 
     def test_graphs_match_the_reference_path(self):
         model = random_model()
-        with tempfile.TemporaryDirectory() as folder:
-            for name, half, tolerance in (('fp32.onnx', False, 1e-4), ('fp16.onnx', True, .1)):
-                export_web.export_onnx(model, Path(folder)/name, half)
-                worst = export_web.parity(model, Path(folder)/name, export_web.histories(every=13), half)
-                self.assertLess(max(worst.values()), tolerance, (name, worst))
-                rectangle = export_web.parity(model, Path(folder)/name, [[[4*i,0] for i in range(15)]],
-                                             half, rectangular=True)
-                self.assertLess(max(rectangle.values()), tolerance, (name, rectangle))
+        strips = hexnet2.keep(hexnet2.convert(model), (0, 2), 4).eval()
+        with torch.no_grad():
+            for parameter in strips.parameters():    # the inputs and the policy context that a HexNet lacks
+                parameter += .01*torch.randn_like(parameter)
+        for net in (model, strips):
+            with tempfile.TemporaryDirectory() as folder:
+                for name, half, tolerance in (('fp32.onnx', False, 1e-4), ('fp16.onnx', True, .1)):
+                    export_web.export_onnx(net, Path(folder)/name, half)
+                    worst = export_web.parity(net, Path(folder)/name, [[], *export_web.histories(every=13)], half)
+                    self.assertLess(max(worst.values()), tolerance, (name, worst))
+                    rectangle = export_web.parity(net, Path(folder)/name, [[[4*i,0] for i in range(15)]],
+                                                 half, rectangular=True)
+                    self.assertLess(max(rectangle.values()), tolerance, (name, rectangle))
 
 
 def page(job):
