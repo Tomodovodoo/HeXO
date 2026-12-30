@@ -2,7 +2,7 @@
 
 [![Bubble against Six 1.3.3 over its training](../web/elo.svg)](../web/elo.svg)
 
-In October 2026 Bubble lost to Six 1.3.3 at equal time, 13 games to 77. At the end of December it won 56 to 23, with steps 600,000 and 616,000. The curve puts 25 networks of the run on that scale, where Six is 0. The released step 628,000 stands at about +236.
+In October 2026 Bubble lost to Six 1.3.3 at equal time, 13 games to 77. At the end of December it won 56 to 23, with steps 600,000 and 616,000. The curve puts 26 networks of the run on that scale, where Six is 0. The released step 663,000 stands at about +280. That is an estimate, because it has not played a match against Six.
 
 ## The old curve was wrong
 
@@ -12,7 +12,7 @@ From step 210,000 on, a new network met only the champion of its time, in 64 gam
 
 ## How this one is measured
 
-**The networks.** On 30 December 2026, 25 checkpoints from the whole run played 1,664 games against each other. All of them used today's search with 128 simulations a stone. Both games of a pair share an opening and swap the colours, and the openings come from all kinds of games. The [match of 628,000 against 600,000](strip-networks.md#all-games-of-all-kinds) with 264 simulations, 200 pairs, counts too.
+**The networks.** On 30 December 2026, 25 checkpoints from the whole run played 1,664 games against each other. All of them used today's search with 128 simulations a stone. Both games of a pair share an opening and swap the colours, and the openings come from all kinds of games. Two matches with 264 simulations on openings of all kinds count too, [628,000 against 600,000](strip-networks.md#all-games-of-all-kinds) in 200 pairs and [663,000 against 628,000](strip-networks.md#the-last-network) in 400.
 
 **The scale.** It comes from games against Six 1.3.3, with the same time and the same GPU for both sides:
 
@@ -24,7 +24,7 @@ From step 210,000 on, a new network met only the champion of its time, in 64 gam
 
 All of these games ended with six in a row. In October the PC trained at the same time, and Six lost 86 more games by its clock. Those count for nobody. In December Six searched twice as many positions a turn as in October, so the difference between the two months is not Six getting weaker.
 
-**The curve.** One Bradley-Terry fit takes both kinds of games. Networks before December get October's search, and 600,000 and 616,000 get December's. Step 628,000 has not played Six yet. Its point adds what it gained on the other two and the [41 ± 17 Elo](threat-solver.md#strength) of its new threat solver. The fit expects networks 10,000 steps apart to differ by about 60 Elo, and by more in the first steps. Under that value the 25,380 games of the old ladder are most likely. It keeps one lucky score from moving the curve.
+**The curve.** One Bradley-Terry fit takes both kinds of games. Networks before December get October's search, and 600,000 and 616,000 get December's. Steps 628,000 and 663,000 have not played a match against Six. Their points add what they gained on the networks before them and the [41 ± 17 Elo](threat-solver.md#strength) of the new threat solver. The fit expects networks 10,000 steps apart to differ by about 60 Elo, and by more in the first steps. Under that value the 25,380 games of the old ladder are most likely. It keeps one lucky score from moving the curve.
 
 <!-- strengths -->
 | Step | Search | Network alone, over step 125,000 | Bubble against Six 1.3.3 |
@@ -54,6 +54,7 @@ All of these games ended with six in a row. In October the PC trained at the sam
 | 600,000 | December 2026 | +523 ± 90 | +156 ± 91 |
 | 616,000 | December 2026 | +520 ± 94 | +154 ± 87 |
 | 628,000 | December 2026, new threat solver | +562 ± 91 | +236 ± 95 |
+| 663,000 | December 2026, new threat solver | +606 ± 94 | +280 ± 98 |
 <!-- /strengths -->
 
 ## What it leaves out

@@ -363,26 +363,27 @@ def geometry_summary(episodes):
     """Played-stone geometry only. Reconstructed frames never restrict legal actions or training targets."""
     groups, extremes = {}, {}
     for game, episode in enumerate(episodes):
-        moves = np.asarray(episode['moves'], np.int64).reshape(-1, 2)
-        forced = forced_plies(episode)
-        line = (episode.get('adjudicated') or {}).get('ply', len(moves))
-        for ply, action in enumerate(moves):
-            source = 'forced-prefix' if ply < forced else 'proof-line' if ply >= line else 'played'
-            phase = 'opening' if ply < 16 else 'middle' if ply < 64 else 'late'
+        measured, plies = hexcrop.game_geometry(episode['moves']), np.arange(len(episode['moves']))
+        line = (episode.get('adjudicated') or {}).get('ply', len(plies))
+        sources = np.where(plies < forced_plies(episode), 0, 1+(plies >= line))
+        phases = np.searchsorted((16, 64), plies, side='right')
+        for kind in np.unique(3*sources+phases).tolist():
+            source, phase = ('forced-prefix', 'played', 'proof-line')[kind//3], ('opening', 'middle', 'late')[kind % 3]
+            chosen = np.flatnonzero(3*sources+phases == kind)
             group = groups.setdefault(f'{source}/{phase}', dict(placements=0, nearest=Counter(), extension=Counter(),
                                                                tensor_edge=Counter(), crop_edge=Counter(), tensor_shape=Counter()))
-            measured = hexcrop.move_geometry(moves[:ply], action)
-            group['placements'] += 1
-            for key in ('nearest', 'extension', 'tensor_edge', 'crop_edge'):
-                if measured[key] is not None:
-                    group[key][str(measured[key])] += 1
-            if measured['tensor_shape']:
-                group['tensor_shape']['x'.join(map(str, measured['tensor_shape']))] += 1
-            if measured['nearest'] is not None:
-                examples = extremes.setdefault(source, [])
-                examples.append(dict(game=game, ply=ply, action=action.tolist(), source=source, **measured))
-                examples.sort(key=lambda x: (x['nearest'], x['extension']), reverse=True)
-                del examples[8:]
+            group['placements'] += len(chosen)
+            near, framed = chosen[measured['nearest'][chosen] >= 0], chosen[measured['side'][chosen] > 0]
+            for key, those in (('nearest', near), ('extension', chosen), ('tensor_edge', framed), ('crop_edge', framed)):
+                group[key].update(map(str, measured[key][those].tolist()))
+            group['tensor_shape'].update(f'{side}x{side}' for side in measured['side'][framed].tolist())
+            # The placements farthest from all stones, of equals the earliest.
+            farthest = near[np.lexsort((-measured['extension'][near], -measured['nearest'][near]))[:8]].tolist()
+            examples = extremes.setdefault(source, []) if farthest else []
+            examples += [dict(game=game, ply=ply, action=list(episode['moves'][ply]), source=source,
+                              **hexcrop.placement(measured, ply)) for ply in farthest]
+            examples.sort(key=lambda x: (x['nearest'], x['extension']), reverse=True)
+            del examples[8:]
     return dict(games=len(episodes), groups=groups, extremes=extremes,
                 tensor_frame='reconstructed deterministic square crop, not a GPU submission receipt',
                 effect='measurement only; legal radius, model inputs and targets unchanged')
@@ -402,7 +403,7 @@ def write_shard(path, identity, episodes, rows, origin='actor'):
     for r, p in zip(rows, policies):
         if not 0 <= r['game'] < len(episodes) or (r.get('target') is not None and not 0 <= r['target'] <= 1):
             raise ValueError('Malformed shard row')
-        if len(p) and (not np.isfinite(p).all() or np.any(p < 0) or not np.isclose(p.sum(), 1, atol=1e-4)):
+        if len(p) and (not abs(p.sum()-1) <= 1e-4 or np.any(p < 0)):
             raise ValueError('Invalid policy target')
     keys = ('game', 'ply', 'player', 'remaining', 'target', 'weight', 'legal_sha256', 'proven', 'proof_turns', 'proof_plies',
             'solver_nodes', 'solver_budget', 'line', 'proof_action', 'search', 'surprise')

@@ -2,9 +2,8 @@
 // run between joined selection/installation phases.
 #include "gumbel.cpp"
 #include <chrono>
+#include "sync.hpp"
 #include <deque>
-#include <condition_variable>
-#include <mutex>
 #include <functional>
 extern "C" int hxgf_begin(void*,void*,const int64_t*,int);
 extern "C" void* hxgf_new(int);
@@ -355,11 +354,12 @@ extern "C" HX_API int hxgo_policy_audit(void* p,double* out){auto& o=*static_cas
 
 // One writer per game and one neural queue across independent games of one model.
 namespace owner {
-// A worker can retain this signal after its broker detaches. It never owns or
-// dereferences a graph, producer, or broker through the notification.
+// What the thread of one pool sleeps on, with the mutex of its broker. A helper or a solver's worker can keep the signal after
+// the pool has left the broker: it leads to no graph, producer or broker.
 struct Signal {
- std::mutex mutex;std::condition_variable wake;
- void notify(){std::lock_guard lock(mutex);wake.notify_all();}
+ const std::shared_ptr<locks::Mutex> mutex;locks::Condition wake;
+ explicit Signal(std::shared_ptr<locks::Mutex> shared):mutex(std::move(shared)){}
+ void notify(){std::lock_guard lock(*mutex);wake.notify_one();}
 };
 struct Pool {
  std::unique_ptr<void,FeedDeleter> owned_feed;void* feed;
@@ -383,7 +383,7 @@ struct Pool {
  }
  // A single game has a thread to itself, and the other processors would do nothing for it.
  void lend(Owner& game)const {if(games.size()==1)game.game->scouts=gumbel::Scouts::common();else {game.helpers=helpers;game.told=told;}}
- // The broker's signal, or null once the pool leaves it.
+ // Its thread's signal, or null once the pool leaves the broker.
  void listen(const std::shared_ptr<Signal>& signal){
   helpers=signal?gumbel::Scouts::common():nullptr;told={};
   if(helpers)told=[signal,flag=answered]{flag->store(true);signal->notify();};

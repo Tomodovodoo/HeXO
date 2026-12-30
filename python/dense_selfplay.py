@@ -56,12 +56,13 @@ CLOSE_SECONDS = 10.   # longest a finished game waits for proofs that may label 
 CARRIED = ('solver_nodes', 'solver_budget')
 
 
-def checkpoints(run):
-    """Complete checkpoints as [(id, directory, manifest)] ordered by manifest created_at, then id.
-    A checkpoint is complete when both ema.pt and manifest.json exist (learners write the manifest last)."""
+def checkpoints(run, variant='*'):
+    """Complete checkpoints of `variant`, by default of all, as [(id, directory, manifest)] ordered by manifest
+    created_at, then id. A checkpoint is complete when both ema.pt and manifest.json exist (learners write the manifest
+    last)."""
     root = Path(run)/'checkpoints'
     found = []
-    for path in sorted(root.glob('*/*')) if root.exists() else []:
+    for path in sorted(root.glob(f'{variant}/*')) if root.exists() else []:
         if (path/'manifest.json').exists() and (path/'ema.pt').exists():
             found.append((f'{path.parent.name}/{path.name}', path, json.loads((path/'manifest.json').read_text())))
     return sorted(found, key=lambda c: (c[2]['created_at'], c[0]))
@@ -76,7 +77,7 @@ def resolve(run, initial=None, source='champion', variant='main'):
     if source == 'newest_veto' and (run/'actor.json').exists():
         checkpoint = json.loads((run/'actor.json').read_text())['checkpoint']
         return checkpoint, run/'checkpoints'/checkpoint/'ema.pt'
-    own = [c for c in checkpoints(run) if c[0].split('/')[0] == variant] if source == 'newest' else []
+    own = checkpoints(run, variant) if source == 'newest' else []
     if own:
         return own[-1][0], own[-1][1]/'ema.pt'
     if (run/'champion.json').exists():
@@ -839,7 +840,7 @@ class SelfPlayGame:
             row['search'] = result['search']
         policy = result['policy']
         if self.is_full and trained and policy_target(result, player):
-            if not np.isclose(policy.sum(), 1, atol=1e-6) or np.any(policy < 0):
+            if not abs(policy.sum()-1) <= 1e-5 or np.any(policy < 0):
                 raise ValueError('Search policy is not a distribution')
             row['policy'] = policy.astype(np.float32)
             if result.get('prior_logits') is not None:
@@ -1028,13 +1029,15 @@ class SelfPlayGame:
 
 class BranchSearch:
     """A slot of the actor that searches positions beside the games, one after another in one graph, for as long as `branches`
-    has any and the actor plays the model that the slot began with. It is to hybrid_selfplay what a game is."""
+    has any and the actor plays the model that the slot began with. It is to hybrid_selfplay what a game is. After TURNS
+    positions another takes its place, because a graph remembers what it has proven until it closes."""
+    TURNS = 16
     hybrid, is_full, solver_free, deep_side, opponent, temperature, rows = True, True, False, None, None, 1., ()
 
     def __init__(self, branches, position, seed):
         s = branches.settings
         self.branches, self.settings, self.model, self.seed, self.reason = branches, s, branches.model, seed, None
-        self.rng, self.values = np.random.default_rng(seed), {}
+        self.rng, self.values, self.left = np.random.default_rng(seed), {}, self.TURNS
         self.aim(position)
         tree = self.model.tree([tuple(m) for m in self.moves], seed, s.tactics, s.search_graph, s.graph_nodes,
                                **dense_config.search_options(s))
@@ -1070,7 +1073,8 @@ class BranchSearch:
         game.beside.append((ply, way, self.budget, value, result['proven'], cells, policy))
         self.branches.searches += 1
         self.branches.settle(game)
-        self.position = self.branches.take() if self.branches.model is self.model else None
+        self.left -= 1
+        self.position = self.branches.take() if self.left and self.branches.model is self.model else None
         if self.position is not None:
             self.aim(self.position)
         return self.position is not None
@@ -1240,12 +1244,13 @@ class BookStarts:
 
     def __init__(self, run, max_plies, pool=None):
         self.run, self.max_plies, self.pool = run, max_plies, Path(pool) if pool else None
-        self.pool_nodes, self.pool_digest = [], None
+        self.pool_nodes, self.pool_digest, self.sources = [], None, None
         self.load()
 
     def load_pool(self):
-        """Validate changed position data once, without model evaluation or importing outcome targets."""
-        from dense_openings import canonical
+        """Validate changed position data once, without model evaluation or importing outcome targets. A pool may hold tens
+        of thousands of positions, so their moves are kept as arrays."""
+        from dense_openings import least_image
         raw = self.pool.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
         if digest == self.pool_digest:
@@ -1268,19 +1273,25 @@ class BookStarts:
                     raise ValueError('Training starts must be nonterminal')
             finally:
                 game.close()
-            if canonical(moves)[0] != start['key']:
+            if least_image(moves)[0] != start['key']:
                 raise ValueError('Training start key does not match its canonical position')
-            nodes.setdefault(start['key'], dict(key=start['key'], moves=moves, depth=len(moves), status='training',
+            nodes.setdefault(start['key'], dict(key=start['key'], moves=np.array(moves, np.int16), depth=len(moves), status='training',
                                                 training_start=dict(source=start['source'], pool_sha256=digest)))
         self.pool_nodes, self.pool_digest = list(nodes.values()), digest
 
     def load(self):
-        from dense_openings import Book, LIVE
-        book = Book(self.run, suite=LIVE)
-        self.nodes = [n for n in book.training_openings() if n['depth'] < self.max_plies]
-        state = [(n['key'], n.get('tactical')) for n in self.nodes]
+        """Read the files again. What follows from them is worked out anew only when one of them has changed."""
+        from dense_openings import Book, LIVE, book_path
+        path = book_path(self.run, LIVE)
         if self.pool:
             self.load_pool()
+        sources = hashlib.sha256(path.read_bytes() if path.exists() else b'').hexdigest(), self.pool_digest
+        if sources == self.sources:
+            return
+        self.sources = sources
+        self.nodes = [n for n in Book(self.run, suite=LIVE).training_openings() if n['depth'] < self.max_plies]
+        state = [(n['key'], n.get('tactical')) for n in self.nodes]
+        if self.pool:
             keys = {n['key'] for n in self.nodes}
             self.nodes += [n for n in self.pool_nodes if n['depth'] < self.max_plies and n['key'] not in keys]
             state = dict(book=state, training_start_pool=self.pool_digest)
@@ -1537,7 +1548,7 @@ def worker(args):
     began, solver_failures = time.perf_counter(), 0
     state = dict(published(run, args.worker), error=None)
     target = None if args.games is None else args.games+state['games_completed']
-    episodes, rows, started = [], [], 0
+    episodes, rows, played, started = [], [], [], 0    # of the next shard: its games' records, rows and slots
     branches = Branches(settings) if settings.hybrid_scheduler and round(settings.branch_fraction*settings.games_in_flight) else None
     beside = None if branches is None else []    # (its game's place in `episodes`, a position beside it)
     window = deque([(time.perf_counter(), state['positions'], 0)])
@@ -1621,6 +1632,9 @@ def worker(args):
             book_starts.load()
 
     def publish():
+        # All games of a shard together: each of these batches waits for those of the search.
+        for size in record_network_values(played):
+            engine.evals += size; engine.calls += 1; engine.full_calls += size == engine.leaf_batch
         now = time.perf_counter()
         name = state['last_shard'] = shard_name(state.get('last_shard', ''))
         actors = sorted({e['actor'] for e in episodes})
@@ -1650,7 +1664,7 @@ def worker(args):
         writes.append((writer.submit(write_shard, run, name, None if beside is None else list(beside), identity, list(episodes), list(rows), 'actor'),
                        f'shard {name}: {games} games, {len(rows)} rows', fields))
         since.update(time=now, positions=state['positions'], evals=engine.evals)
-        episodes.clear(); rows.clear()
+        episodes.clear(); rows.clear(); played.clear()
         if beside:
             beside.clear()
         refresh_sources()
@@ -1671,7 +1685,7 @@ def worker(args):
             if episode['reason'] == 'span':
                 log_event(run, 'actor', 'error', f'worker {args.worker}: game ended at ply {len(episode["moves"])}, '
                           f'a searched position spans more than the largest crop', process=args.worker)
-            episodes.append(episode)
+            episodes.append(episode); played.append(slot)
             rows.extend(dict(r, game=len(episodes)-1) for r in items)
             if beside is not None:
                 beside.extend((len(episodes)-1, *position) for position in slot.beside)
@@ -1765,8 +1779,6 @@ def worker(args):
             for slot in [slot for slot in finished if isinstance(slot, BranchSearch)]:
                 finished.remove(slot)
                 branches.landed(slot)
-            for size in record_network_values(finished):
-                engine.evals += size; engine.calls += 1; engine.full_calls += size == engine.leaf_batch
             ended = [(slot, slot.episode()) for slot in finished]
             if branches:
                 for slot, record in ended:

@@ -6,11 +6,11 @@
   "margin": 4,
   "near": true
  },
- "model_version": "45c086c0292fdf355f4aaa76807726369e3a2487679409b0871488abfaf105e7",
- "source_sha256": "fb1b6e29725c802e67ff794d62dd7276623a6a7b71cb2f00fc5664b6dd9a4fb3",
+ "model_version": "e3bdf9df16048b7df30da2d12e6d3cb349a0a0c0f053aba9761b1fb56dfaa325",
+ "source_sha256": "18e20be724d0b61836a7b498b30af1095d3cf42c095b17bdee47a5510cfd84ff",
  "files": {
   "bubble-simd.bin": {
-   "sha256": "80e3f2ad99237b5fbe5d2252d75bf7a8e7b69710cc322f10c9f61dbda9517383",
+   "sha256": "d614a52e48c6f4873ff8ecc3b6a89575993ce074eb0913872ba8ad8b6e282ce8",
    "bytes": 1967912
   }
  }

@@ -1,7 +1,6 @@
 #pragma once
-#include <condition_variable>
+#include "sync.hpp"
 #include <atomic>
-#include <mutex>
 #include <thread>
 #include <sstream>
 #include <iomanip>
@@ -89,7 +88,8 @@ struct Producer:std::enable_shared_from_this<Producer> {
  std::deque<Command> commands;std::vector<uint64_t> epochs;size_t retirement_reserved=0;
  std::vector<bool> requested,reported,released;
  std::vector<RootEvent> progress;std::vector<uint64_t> progress_sequence;
- Producer(Broker& b,owner::Pool& p,int m,int i):broker(b),pool(p),model(m),index(i),epochs(p.games.size()),requested(p.games.size()),reported(p.games.size(),true),released(p.games.size()),progress(p.games.size()),progress_sequence(p.games.size()){}
+ const std::shared_ptr<owner::Signal> signal;bool nudged=false;   // what its thread sleeps on, and whether Broker::nudge woke it
+ Producer(Broker& b,owner::Pool& p,int m,int i,std::shared_ptr<locks::Mutex> mutex):broker(b),pool(p),model(m),index(i),epochs(p.games.size()),requested(p.games.size()),reported(p.games.size(),true),released(p.games.size()),progress(p.games.size()),progress_sequence(p.games.size()),signal(std::make_shared<owner::Signal>(std::move(mutex))){}
  void run()noexcept;
  RootEvent result(int index,uint64_t token,uint64_t sequence=0);
  RootEvent unsearched(const Command& command);
@@ -97,8 +97,12 @@ struct Producer:std::enable_shared_from_this<Producer> {
 // The service owns only immutable snapshots and prediction messages. Producers
 // exclusively mutate their pools. No GPU callback dereferences a graph node.
 struct Broker {
- std::shared_ptr<owner::Signal> signal=std::make_shared<owner::Signal>();
- std::mutex& mutex=signal->mutex;std::condition_variable& wake=signal->wake;
+ const std::shared_ptr<locks::Mutex> shared=std::make_shared<locks::Mutex>();locks::Mutex& mutex=*shared;
+ // Everyone sleeps on what concerns them alone, for waking a thread costs more than most messages do: a producer on its signal, a
+ // launcher that cannot take a batch on `launchable`, a caller on `news`, the reclaimer on `waste`.
+ locks::Condition launchable,news,waste;std::atomic<int> listeners=0;   // launchers whose caller handles root events too
+ // The launcher that watches the clock does so without the mutex, and looks again once `changes` has moved.
+ std::atomic<uint64_t> changes=0;bool watched=false;int batch_rows=1;   // the last launcher's limit
  // Stable registry slots; old immutable jobs can retain a joined producer.
  // Model IDs never change identity, even after its last producer retires.
  std::vector<std::shared_ptr<Producer>> producers{16};std::map<int,std::string> models;
@@ -106,7 +110,9 @@ struct Broker {
  // Rows waiting for a device batch by model, oldest first. A withdrawn row stays, dead, until it reaches the front.
  struct Queue {std::deque<std::shared_ptr<Task>> rows;int live=0;};
  std::map<int,Queue> ready;
- std::map<uint64_t,std::vector<std::shared_ptr<Task>>> flights;
+ // Batches under way. One that has landed is computed, and its predictions are being decoded.
+ struct Flight {std::vector<std::shared_ptr<Task>> rows;bool landed=false;};
+ std::map<uint64_t,Flight> flights;
  int quantum,pending,merge_cells,flight_limit=2;double latency_ms;
  // Queued neural rows at which a producer's owner stops gathering views until it exports (0: 2*quantum). A low
  // limit splits one round of view leaves into several smaller batches that can be in flight together.
@@ -134,7 +140,8 @@ struct Broker {
  bool reclaiming_owner=false;size_t retirement_reserved=0;
  uint64_t reclaimed_owners=0,owner_reclaim_ns=0,retirement_deferred=0;
  struct Event {Producer* producer;int game;RootEvent data;};
- std::deque<Event> events;RootEvent last_data,last_progress;std::string last_event;
+ // Events wait in `events` until the caller comes for all of them at once. It alone sees `taken`, one after the other.
+ std::deque<Event> events,taken;RootEvent last_data,last_progress;std::string last_event;
  Broker(int q,int p,int merge,double latency):quantum(q),pending(p),merge_cells(merge),latency_ms(latency){
   if(q<1 || q>128 || p<1 || p>64 || merge<0 || !std::isfinite(latency) || latency<0 || latency>20)
    throw std::runtime_error("Invalid native inference service limits");
@@ -157,6 +164,8 @@ struct Broker {
   std::lock_guard lock(mutex);if(started)throw std::runtime_error("Configure root progress before starting");
   progress_enabled=enabled;
  }
+ // How many batches the device still has to compute.
+ int aloft()const{return int(std::count_if(flights.begin(),flights.end(),[](const auto& f){return !f.second.landed;}));}
  bool ready_rows()const{return std::any_of(ready.begin(),ready.end(),[](const auto& q){return q.second.live>0;});}
  // The queue whose first row has waited longest, null when no row waits.
  Queue* oldest(){
@@ -228,14 +237,14 @@ struct Broker {
   int64_t feed[6];hxgf_stats(pool.feed,feed);if(feed[4])throw std::runtime_error("Drain prior neural work before attaching a producer");
   if(auto found=models.find(model);found!=models.end() && found->second!=pool.model)
    throw std::runtime_error("Inference model identity conflict");
-  auto producer=std::make_shared<Producer>(*this,pool,model,index);
+  auto producer=std::make_shared<Producer>(*this,pool,model,index,shared);
   if(started){pool.ready_limit=ready_row_limit?ready_row_limit:2*quantum;pool.stop();if(pool.proof_owner)hxp_resume(pool.proof_owner);}
   models[model]=pool.model;*vacant=producer;pool.inference_owner=this;
-  if(pool.proof_listen)pool.proof_listen(pool.proof_owner,signal);
-  pool.listen(signal);
+  if(pool.proof_listen)pool.proof_listen(pool.proof_owner,producer->signal);
+  pool.listen(producer->signal);
   try{if(started)producer->thread=std::thread([producer]{producer->run();});}
   catch(...){if(pool.proof_listen)pool.proof_listen(pool.proof_owner,{});pool.listen({});vacant->reset();pool.inference_owner=nullptr;throw;}
-  wake.notify_all();return index;
+  return index;
  }
  void detach(int index){
   std::shared_ptr<Producer> producer;
@@ -251,7 +260,7 @@ struct Broker {
    for(auto& game:producer->pool.games)if(std::any_of(game->game->pins.begin(),game->game->pins.end(),[&](const auto& pin){
        return std::none_of(game->views.begin(),game->views.end(),[&](const auto& view){return pin.first==view.tree.get();});}))
     throw std::runtime_error("Close retired caller trees before detaching their producer");
-   producer->retiring=true;wake.notify_all();
+   producer->retiring=true;nudge(*producer);
   }
   producer->thread.join();
   std::lock_guard lock(mutex);if(producer->pool.proof_listen)producer->pool.proof_listen(producer->pool.proof_owner,{});producer->pool.listen({});producers[index].reset();producer->pool.inference_owner=nullptr;
@@ -265,11 +274,16 @@ struct Broker {
  bool commands_ready(const Producer& p)const{
   return std::any_of(p.commands.begin(),p.commands.end(),[&](const auto& c){return c.kind!=2 || retirement_room();});
  }
+ // These need the mutex. `nudge` has a producer go through its loop once more although nothing is addressed to it; `room` wakes
+ // those whose commands wait for retirement_room().
+ void nudge(Producer& p){p.nudged=true;p.signal->wake.notify_one();}
+ void nudge(){for(auto& p:producers)if(p)nudge(*p);}
+ void room(){for(auto& p:producers)if(p && !p->commands.empty())p->signal->wake.notify_one();}
  void start_reclaimer(){
   if(reclaimer.joinable())return;
   reclaimer=std::thread([this]{
    for(;;){Retired retired;bool owner=false;
-    {std::unique_lock lock(mutex);wake.wait(lock,[&]{return reclaim_stop || !garbage.empty();});
+    {std::unique_lock lock(mutex);waste.wait(lock,[&]{return reclaim_stop || !garbage.empty();});
      if(garbage.empty() && reclaim_stop)return;
      retired=std::move(garbage.front());garbage.erase(garbage.begin());reclaiming=true;
      owner=reclaiming_owner=bool(retired.game);
@@ -278,7 +292,7 @@ struct Broker {
     {std::lock_guard lock(mutex);reclaiming=false;reclaiming_owner=false;
      auto elapsed=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count());
      if(owner){++reclaimed_owners;owner_reclaim_ns+=elapsed;}else{++reclaimed;reclaim_ns+=elapsed;}
-     wake.notify_all();}
+     room();}
    }
   });
  }
@@ -297,7 +311,7 @@ struct Broker {
   start_reclaimer();
   // Allocate the queue entry before taking ownership, preserving the caller's
   // pool if deque growth throws.
-  garbage.emplace_back();garbage.back().pool.reset(pool);wake.notify_all();
+  garbage.emplace_back();garbage.back().pool.reset(pool);waste.notify_one();
  }
  void reclaim_owner(Producer& p,std::unique_ptr<owner::Owner> game){
   std::lock_guard lock(mutex);
@@ -305,7 +319,7 @@ struct Broker {
   // The released event drained proofs, detached neural subscribers and rejected
   // external caller pins. No producer can access this old graph after exchange.
   garbage.emplace_back();garbage.back().game=std::move(game);
-  --p.retirement_reserved;--retirement_reserved;wake.notify_all();
+  --p.retirement_reserved;--retirement_reserved;waste.notify_one();
  }
  void workers(int index,int count){
   std::unique_lock lock(mutex);
@@ -313,12 +327,12 @@ struct Broker {
      !producers[index] || count<1 || count>16)throw std::runtime_error("Invalid native host allocation");
   auto p=producers[index];
   if(p->done || p->retiring || p->worker_request)throw std::runtime_error("Producer is unavailable for host allocation");
-  p->worker_request=count;wake.notify_all();
-  wake.wait(lock,[&]{return !p->worker_request || cancelled || p->done;});
+  p->worker_request=count;p->signal->wake.notify_one();
+  news.wait(lock,[&]{return !p->worker_request || cancelled || p->done;});
   if(!error.empty())throw std::runtime_error(error);
   if(p->worker_request)throw std::runtime_error("Host allocation cancelled before acknowledgement");
  }
- void workers_ready(Producer& p){std::lock_guard lock(mutex);p.worker_request=0;wake.notify_all();}
+ void workers_ready(Producer& p){std::lock_guard lock(mutex);p.worker_request=0;news.notify_all();}
  void fail(const std::string& message){
   {std::lock_guard lock(mutex);if(error.empty())error=message;}cancel();
  }
@@ -328,8 +342,9 @@ struct Broker {
    if(!cancelled){cancelled_at=when;cancelled=true;}
    supply(when);
    for(auto& p:producers)if(p && p->pool.proof_owner)hxp_cancel(p->pool.proof_owner);
+   nudge();
   }
-  wake.notify_all();
+  ++changes;launchable.notify_all();news.notify_all();
  }
  Clock::time_point stop_time(){std::lock_guard lock(mutex);return cancelled?cancelled_at:Clock::now();}
  void start(double ms){
@@ -350,11 +365,11 @@ struct Broker {
   if(!continuous || !started || cancelled || producer<0 || producer>=int(producers.size()) || count<0 || (count && !cells) ||
      (!work && !(ms>0) && !source) || !std::isfinite(ms) || ms<0 || samples<1 || samples>1024 || views<1 || views>64 || !std::isfinite(noise) || noise<0 || noise>1 || !std::isfinite(concentration) || concentration<0 || !std::isfinite(temperature) || !(temperature>0))
    throw std::runtime_error("Invalid continuous search command");
-  std::lock_guard lock(mutex);if(!producers[producer])throw std::runtime_error("Producer is retired");auto& p=*producers[producer];
+  Command command{game,samples,views,expected+1,work,ms,noise,concentration,temperature,{}};command.queued=queued;command.in_flight=in_flight;command.keep=keep;if(count)command.cells.assign(cells,cells+2*count);
+  std::unique_lock lock(mutex);if(!producers[producer])throw std::runtime_error("Producer is retired");auto& p=*producers[producer];
   if(game<0 || game>=int(p.epochs.size()) || p.done || p.retiring || p.requested[game] || expected!=p.epochs[game] || !p.reported[game])
    throw std::runtime_error("Consume the matching game completion before retargeting");
   if(p.released[game]!=(source!=nullptr))throw std::runtime_error("Release the previous game before replacing its slot");
-  Command command{game,samples,views,expected+1,work,ms,noise,concentration,temperature,{}};command.queued=queued;command.in_flight=in_flight;command.keep=keep;if(count)command.cells.assign(cells,cells+2*count);
   if(source){
    auto& old=*p.pool.games[game];
    if(std::any_of(old.game->pins.begin(),old.game->pins.end(),[&](const auto& pin){
@@ -371,7 +386,7 @@ struct Broker {
   // pin before the producer can mutate the retained store; shared ownership
   // alone would not prevent concurrent unordered_map mutation on close().
   if(source)delete source;
-  wake.notify_all();
+  lock.unlock();p.signal->wake.notify_one();
  }
  void release(int producer,int game,uint64_t expected){
   std::lock_guard lock(mutex);
@@ -380,12 +395,12 @@ struct Broker {
   if(game<0 || game>=int(p.epochs.size()) || p.done || p.retiring || p.requested[game] || !p.reported[game] || p.released[game] || expected!=p.epochs[game])
    throw std::runtime_error("Consume the matching root completion before releasing its game");
   Command command{};command.game=game;command.token=expected+1;command.kind=1;
-  p.requested[game]=true;p.commands.push_back(std::move(command));wake.notify_all();
+  p.requested[game]=true;p.commands.push_back(std::move(command));p.signal->wake.notify_one();
  }
  void pause(bool value){
   std::lock_guard lock(mutex);
   if(!continuous || !started || cancelled)throw std::runtime_error("Resumable pause requires a running continuous inference service");
-  if(paused!=value){paused=value;++pause_epoch;pausing=paused?pause_epoch:0;}supply();wake.notify_all();
+  if(paused!=value){paused=value;++pause_epoch;pausing=paused?pause_epoch:0;}supply();nudge();++changes;launchable.notify_all();
  }
  bool admission(uint64_t& epoch){epoch=pausing;return !epoch;}
  void acknowledge(Producer& p,uint64_t epoch){
@@ -414,10 +429,10 @@ struct Broker {
   return out;
  }
  void publish(Producer& p,int game,uint64_t token,RootEvent event,bool released=false){
-  std::lock_guard lock(mutex);stamp(event);p.progress[game]={};p.epochs[game]=token;p.reported[game]=false;p.requested[game]=false;p.released[game]=released;events.push_back({&p,game,std::move(event)});wake.notify_all();
+  std::lock_guard lock(mutex);stamp(event);p.progress[game]={};p.epochs[game]=token;p.reported[game]=false;p.requested[game]=false;p.released[game]=released;events.push_back({&p,game,std::move(event)});news.notify_all();if(listeners){++changes;launchable.notify_all();}
  }
  void publish_progress(Producer& p,int game,uint64_t sequence,RootEvent event){
-  std::lock_guard lock(mutex);stamp(event);p.progress_sequence[game]=sequence;p.progress[game]=std::move(event);wake.notify_all();
+  std::lock_guard lock(mutex);stamp(event);p.progress_sequence[game]=sequence;p.progress[game]=std::move(event);
  }
  void stamp(RootEvent& event){
   if(event.built==Clock::time_point{})return;
@@ -435,13 +450,18 @@ struct Broker {
  }
  // Block a consumer until a root event, a failure or the end of all producers.
  bool wait_event(double ms){
+  if(!taken.empty())return true;
   std::unique_lock lock(mutex);
-  wake.wait_for(lock,std::chrono::duration<double,std::milli>(ms),[&]{return !events.empty() || !error.empty() || cancelled || done_locked();});
+  news.wait_for(lock,std::chrono::duration<double,std::milli>(ms),[&]{return !events.empty() || !error.empty() || cancelled || done_locked();});
   return !events.empty();
  }
  bool next_event(){
-  std::lock_guard lock(mutex);if(!error.empty())throw std::runtime_error(error);if(events.empty())return false;
-  auto event=std::move(events.front());events.pop_front();event.producer->reported[event.game]=true;last_data=std::move(event.data);
+  if(taken.empty()){
+   std::lock_guard lock(mutex);if(!error.empty())throw std::runtime_error(error);
+   taken.swap(events);for(auto& event:taken)event.producer->reported[event.game]=true;
+  }
+  if(taken.empty())return false;
+  last_data=std::move(taken.front().data);taken.pop_front();
   if(last_data.published!=Clock::time_point{})last_data.timing("event_queue_ms",std::chrono::duration<double,std::milli>(Clock::now()-last_data.published).count());return true;
  }
  bool event_rows(const char** text,const double** edges,int* count){
@@ -475,15 +495,17 @@ struct Broker {
    auto& task=*fresh.emplace_back(std::make_shared<Task>());
    task.key={job->owner->model,context};task.row=int(fresh.size())-1;task.representative=job;task.subscribers.push_back({job,task.row});task.queued=now;
   }
+  bool leaves=false;
   {std::lock_guard lock(mutex);auto& queue=ready[job->owner->model];
    for(auto& task:fresh){
     auto [found,added]=tasks.try_emplace(task->key,task);
     if(!added){found->second->subscribers.push_back(task->subscribers.front());++coalesced;continue;}
     task->order=created++;queue.rows.push_back(task);++queue.live;
    }
-   high_water=std::max(high_water,uint64_t(tasks.size()));supply();
+   high_water=std::max(high_water,uint64_t(tasks.size()));supply();++changes;
+   leaves=!watched && (queue.live>=batch_rows || aloft()<2);
   }
-  wake.notify_all();
+  if(leaves)launchable.notify_one();
  }
  void withdraw(const std::shared_ptr<Job>& job,int row){
   std::lock_guard lock(mutex);if(job->results[row])return;
@@ -495,7 +517,7 @@ struct Broker {
   std::erase_if(task->subscribers,[&](const Subscriber& s){return s.job==job && s.row==row;});
   finish_row({job,row},std::make_shared<Prediction>());
   if(task->subscribers.empty() && !task->flight){task->live=false;--ready[task->key.model].live;tasks.erase(found);++withdrawn;}
-  supply();wake.notify_all();
+  supply();
  }
  std::vector<Completion> completions(Producer& producer){   // with the mutex held
   std::vector<std::shared_ptr<Job>> jobs(producer.completed.begin(),producer.completed.end());
@@ -507,8 +529,12 @@ struct Broker {
   }
   if(!out.empty())producer.pause_ack=0;return out;
  }
+ // Puts a producer to sleep until something is addressed to it. Clocks and solver workers need a look every millisecond.
  void wait(Producer& producer){
-  std::unique_lock lock(mutex);wake.wait_for(lock,std::chrono::milliseconds(1),[&]{return cancelled || producer.worker_request || !producer.completed.empty() || commands_ready(producer) || producer.pool.answered->exchange(false) || (producer.pool.proof_ready && producer.pool.proof_ready(producer.pool.proof_owner));});
+  auto& pool=producer.pool;const bool often=pool.proof_owner || std::any_of(pool.games.begin(),pool.games.end(),[](const auto& game){return !game->stopped && game->time_limit_ms>0;});
+  std::unique_lock lock(mutex);
+  producer.signal->wake.wait_for(lock,std::chrono::milliseconds(often?1:50),[&]{return cancelled || std::exchange(producer.nudged,false) || producer.worker_request || !producer.completed.empty() ||
+   commands_ready(producer) || pool.answered->exchange(false) || (pool.proof_ready && pool.proof_ready(pool.proof_owner));});
  }
  bool done_locked()const{return started && std::all_of(producers.begin(),producers.end(),[](const auto& p){return !p || p->done;}) && flights.empty();}
  // The rows of the next device batch, packed; 0 after `wait_ms`, or earlier while root events wait for a caller that
@@ -516,71 +542,87 @@ struct Broker {
  int take(int limit,double wait_ms,uint64_t* token,int* model,void** snapshot,bool events_too=true){
   if(limit<1 || limit>1024 || !std::isfinite(wait_ms) || wait_ms<0 || wait_ms>1000)throw std::runtime_error("Invalid service batch request");
   auto until=Clock::now()+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(wait_ms));
-  std::unique_lock lock(mutex);
-  const auto called=[&]{return events_too && !events.empty();};
+  struct Listener {std::atomic<int>& count;const int one;Listener(std::atomic<int>& c,bool listens):count(c),one(listens){count+=one;}~Listener(){count-=one;}} listener(listeners,events_too);
+  std::unique_lock lock(mutex);batch_rows=limit;
+  const auto called=[&]{return events_too && !(events.empty() && taken.empty());};
   for(;;){
    if(!error.empty())throw std::runtime_error(error);
    if(cancelled || paused)return 0;
    if(profile_enabled)sample_admission(limit,Clock::now());
-   if(flights.size()>=size_t(flight_limit)){if(called() || !wait_ms || Clock::now()>=until)return 0;wake.wait_until(lock,until);continue;}
-   if(auto* queue=oldest()){
-    const int selected=queue->rows.front()->key.model;
-    auto due=queue->rows.front()->queued+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(latency_ms));
-    // Batching can wait behind an existing flight. With no flight, dispatch
-    // useful ready work now instead of leaving inference idle for the timer.
-    if(queue->live>=limit || flights.empty() || Clock::now()>=due || (wait_ms>0 && Clock::now()>=until)){
-     std::vector<std::shared_ptr<Task>> batch;
-     while(!queue->rows.empty() && int(batch.size())<limit){
-      auto task=std::move(queue->rows.front());queue->rows.pop_front();if(!task->live)continue;
-      task->flight=true;--queue->live;batch.push_back(std::move(task));
-     }
-     if(profile_enabled){++schedule[9];if(int(batch.size())>=limit)++schedule[13];
-      else {++schedule[10];schedule[11]+=flights.empty();schedule[12]+=Clock::now()>=due;}}
-     uint64_t id=++next;flights.emplace(id,batch);flight_high_water=std::max(flight_high_water,uint64_t(flights.size()));launched+=batch.size();++batches;supply();
-     lock.unlock();std::vector<void*> sources;std::vector<int> rows;
-     for(auto& task:batch){sources.push_back(task->representative->snapshot.get());rows.push_back(task->row);}
-     auto packed=hxgp_combine(sources.data(),rows.data(),int(rows.size()),merge_cells);
-     if(!packed){std::string message=gumbel::error;lock.lock();flights.erase(id);
-      for(auto it=batch.rbegin();it!=batch.rend();++it){auto& task=*it;task->flight=false;
-       if(task->subscribers.empty()){task->live=false;tasks.erase(task->key);}else {queue->rows.push_front(task);++queue->live;}}
-      supply();
-      throw std::runtime_error(message);
-     }
-     *token=id;*model=selected;*snapshot=packed;return int(rows.size());
-    }
-    // Control events do not wait for a batch that is accumulating behind
-    // an existing flight. An idle queue has already dispatched above.
-    if(profile_enabled)++schedule[14];
-    // A timed wait here can end a tick of the Windows timer late, which is 16 ms.
-    if(called() || !wait_ms)return 0;lock.unlock();std::this_thread::yield();lock.lock();
-   }else{
-    if(called() || done_locked() || Clock::now()>=until)return 0;wake.wait_until(lock,until);
+   auto* queue=flights.size()<size_t(flight_limit)?oldest():nullptr;
+   if(!queue){
+    if(called() || !wait_ms || done_locked() || Clock::now()>=until)return 0;
+    launchable.wait_until(lock,until);continue;
    }
+   const int selected=queue->rows.front()->key.model;
+   const auto due=queue->rows.front()->queued+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(latency_ms));
+   // The device takes about as long for a small batch as for a larger one. So one that is not full waits while two others
+   // are aloft: the device goes on, and this one leaves when the first of them lands. Behind a single one it waits for
+   // `latency_ms`, and with none it goes at once.
+   const int ahead=aloft();
+   if(queue->live>=limit || !ahead || (ahead<2 && (Clock::now()>=due || (wait_ms>0 && Clock::now()>=until)))){
+    std::vector<std::shared_ptr<Task>> batch;
+    while(!queue->rows.empty() && int(batch.size())<limit){
+     auto task=std::move(queue->rows.front());queue->rows.pop_front();if(!task->live)continue;
+     task->flight=true;--queue->live;batch.push_back(std::move(task));
+    }
+    if(profile_enabled){++schedule[9];if(int(batch.size())>=limit)++schedule[13];
+     else {++schedule[10];schedule[11]+=!ahead;schedule[12]+=Clock::now()>=due;}}
+    uint64_t id=++next;flights[id].rows=batch;flight_high_water=std::max(flight_high_water,uint64_t(flights.size()));launched+=batch.size();++batches;supply();
+    if(flights.size()<size_t(flight_limit) && ready_rows())launchable.notify_one();
+    lock.unlock();std::vector<void*> sources;std::vector<int> rows;
+    for(auto& task:batch){sources.push_back(task->representative->snapshot.get());rows.push_back(task->row);}
+    auto packed=hxgp_combine(sources.data(),rows.data(),int(rows.size()),merge_cells);
+    if(!packed){std::string message=gumbel::error;lock.lock();flights.erase(id);
+     for(auto it=batch.rbegin();it!=batch.rend();++it){auto& task=*it;task->flight=false;
+      if(task->subscribers.empty()){task->live=false;tasks.erase(task->key);}else {queue->rows.push_front(task);++queue->live;}}
+     supply();
+     throw std::runtime_error(message);
+    }
+    *token=id;*model=selected;*snapshot=packed;return int(rows.size());
+   }
+   // Control events do not wait for a batch that is accumulating behind
+   // an existing flight. An idle queue has already dispatched above.
+   if(profile_enabled)++schedule[14];
+   if(called() || !wait_ms)return 0;
+   if(ahead>1 || watched){if(Clock::now()>=until)return 0;launchable.wait_until(lock,until);continue;}
+   // A timed wait here can end a tick of the Windows timer late, which is 16 ms.
+   watched=true;const uint64_t seen=changes;lock.unlock();
+   for(const auto end=std::min(due,until);changes==seen && Clock::now()<end;)std::this_thread::yield();
+   lock.lock();watched=false;
   }
+ }
+ // The device has computed a batch, whose predictions follow.
+ void landed(uint64_t id){
+  {std::lock_guard lock(mutex);auto found=flights.find(id);if(found==flights.end())throw std::runtime_error("Unknown inference completion");found->second.landed=true;}
+  ++changes;launchable.notify_one();
  }
  // Hands a device batch's evaluations, one per row, to every subscriber.
  void complete(uint64_t id,const std::vector<PredictionPtr>& predictions){
-  std::vector<std::shared_ptr<Task>> batch;
+  std::vector<std::shared_ptr<Task>> batch;std::vector<std::shared_ptr<owner::Signal>> sleepers;
   {std::lock_guard lock(mutex);auto found=flights.find(id);
    if(found==flights.end())throw std::runtime_error("Unknown inference completion");
-   if(predictions.size()!=found->second.size())throw std::runtime_error("Invalid inference outputs");
-   batch=std::move(found->second);flights.erase(found);
+   if(predictions.size()!=found->second.rows.size())throw std::runtime_error("Invalid inference outputs");
+   batch=std::move(found->second.rows);flights.erase(found);
    for(size_t i=0;i<batch.size();++i){auto& task=batch[i];
     for(auto& s:task->subscribers){finish_row(s,predictions[i]);++delivered;}
     task->live=false;tasks.erase(task->key);
    }
    supply();
+   for(auto& p:producers)if(p && !p->completed.empty())sleepers.push_back(p->signal);
+   if(done_locked())news.notify_all();
   }
-  wake.notify_all();
+  for(auto& signal:sleepers)signal->wake.notify_one();
+  ++changes;launchable.notify_one();
  }
  size_t rows(uint64_t id){
   std::lock_guard lock(mutex);auto found=flights.find(id);if(found==flights.end())throw std::runtime_error("Unknown inference completion");
-  return found->second.size();
+  return found->second.rows.size();
  }
  void abort(uint64_t id){complete(id,std::vector<PredictionPtr>(rows(id),std::make_shared<Prediction>()));}
  void join(){
   cancel();for(auto& p:producers)if(p && p->thread.joinable())p->thread.join();
-  {std::lock_guard lock(mutex);if(!flights.empty())throw std::runtime_error("Fence and complete service batches before joining");reclaim_stop=true;wake.notify_all();}
+  {std::lock_guard lock(mutex);if(!flights.empty())throw std::runtime_error("Fence and complete service batches before joining");reclaim_stop=true;waste.notify_all();}
   if(reclaimer.joinable())reclaimer.join();
   std::lock_guard lock(mutex);joined=true;
  }
@@ -747,8 +789,8 @@ inline void Producer::run()noexcept{
   if(!hxgf_abandon_all(pool.feed))throw std::runtime_error(gumbel::error);
  }catch(const std::exception& e){broker.fail(e.what());}catch(...){broker.fail("Native producer teardown failed");}
   {std::lock_guard lock(broker.mutex);completed.clear();outstanding.clear();for(auto& frame:progress)frame={};
-  broker.retirement_reserved-=retirement_reserved;retirement_reserved=0;done=true;
- }broker.wake.notify_all();
+  broker.retirement_reserved-=retirement_reserved;retirement_reserved=0;done=true;broker.room();
+ }++broker.changes;broker.launchable.notify_all();broker.news.notify_all();
 }
 inline RootEvent Producer::unsearched(const Command& command){
  // This command never became a root. Its completion must carry its own history,
@@ -772,8 +814,8 @@ inline std::vector<Cell> winning_turn(owner::Owner& owner,Cell first){
  auto found=owner.game->outcomes.find(gumbel::keys(after).first);
  if(found==owner.game->outcomes.end() || found->second.player!=side || found->second.winner!=side)return {};
  const gumbel::EdgeProof* second=nullptr;
- for(auto& e:found->second.edges)if(e.winner==side && after.legal(e.action) && (!second || e.distance<second->distance))second=&e;
- return second?std::vector<Cell>{first,second->action}:std::vector<Cell>{};
+ for(auto& e:found->second.edges)if(e.winner==side && after.legal(gumbel::cell(e.action)) && (!second || e.distance<second->distance))second=&e;
+ return second?std::vector<Cell>{first,gumbel::cell(second->action)}:std::vector<Cell>{};
 }
 inline RootEvent Producer::result(int index,uint64_t token,uint64_t sequence){
  auto build_start=broker.progress_enabled?Clock::now():Clock::time_point{};
@@ -866,6 +908,8 @@ HX_API void hxb_cancel(void* p){static_cast<inference::Broker*>(p)->cancel();}
 HX_API int hxb_take(void* p,int limit,double wait,uint64_t* token,int* model,void** snapshot){try{return static_cast<inference::Broker*>(p)->take(limit,wait,token,model,snapshot);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
 // As hxb_take, for a caller that does not handle root events.
 HX_API int hxb_take_rows(void* p,int limit,double wait,uint64_t* token,int* model,void** snapshot){try{return static_cast<inference::Broker*>(p)->take(limit,wait,token,model,snapshot,false);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
+// Says that the device has computed a taken batch, whose predictions are still to be decoded, so that the next one may leave.
+HX_API int hxb_landed(void* p,uint64_t token){try{static_cast<inference::Broker*>(p)->landed(token);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 // Completes a taken batch from its own decoded rows, or from arrays laid out like hxgp_outputs.
 HX_API int hxb_complete_rows(void* p,uint64_t token,void* batch){try{static_cast<inference::Broker*>(p)->complete(token,packing::predictions(batch));return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_complete(void* p,uint64_t token,const int64_t* offsets,const int64_t* actions,const double* logits,const double* values){try{

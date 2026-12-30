@@ -24,10 +24,12 @@
 
 extern "C" {
 int hxb_take_rows(void*,int,double,uint64_t*,int*,void**);
+int hxb_landed(void*,uint64_t);
 int hxb_complete_rows(void*,uint64_t,void*);
 int hxb_abort(void*,uint64_t);
 void hxb_cancel(void*);
 int hxf_submit(void*,void*);
+int hxf_wait(void*,int);
 int hxf_collect(void*,int,int);
 void hxgp_free(void*);
 }
@@ -50,7 +52,7 @@ class Launcher {
  bool compute(void* engine,uint64_t token,int model,void* batch,int rows){
   const int flight=engine?hxf_submit(engine,batch):-1;
   if(flight<0){std::lock_guard lock(modules);return fallback(token,model,batch,rows)!=0;}
-  return flight && hxf_collect(engine,flight,1) && hxb_complete_rows(broker,token,batch);
+  return flight && hxf_wait(engine,flight) && hxb_landed(broker,token) && hxf_collect(engine,flight,1) && hxb_complete_rows(broker,token,batch);
  }
  void run(){
 #ifdef _WIN32

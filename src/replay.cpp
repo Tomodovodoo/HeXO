@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "threat_solver.hpp"
 
 #ifdef _WIN32
 #define API extern "C" __declspec(dllexport)
@@ -178,6 +179,25 @@ API int64_t hxr_sparse(const int64_t *start, const int16_t *moves, const int32_t
         kept[i] = int(best.size());
     }
     return total;
+}
+
+// Whether the threat solver decides the positions before placements `plies`, with nodes[0] nodes for a win of the side to move,
+// nodes[1] for the opponent's and nodes[2] for trying defences (Solver::analyse): 1 for a win of the side to move, -1 for a
+// loss, 0 otherwise. A position with fewer than two stones is never decided.
+API void hxr_settled(const Store *s, const int64_t *plies, const int32_t *game, int n, const uint32_t *nodes, int8_t *out) {
+    struct Stone { int64_t q, r; };
+    hexo::threat::Solver solver;
+    std::vector<Stone> stones;
+    for (int i = 0; i < n; ++i) {
+        stones.clear();
+        for (int64_t p = s->start[game[i]]; p < plies[i]; ++p) stones.push_back({s->moves[2*p], s->moves[2*p+1]});
+        out[i] = 0;
+        if (stones.size() < 2) continue;
+        solver.sync(stones);
+        const int64_t t = int64_t(stones.size());
+        const auto verdict = solver.analyse(player_at(t), remaining_at(t), {nodes[0], nodes[1], nodes[2]}).verdict;
+        out[i] = verdict == hexo::threat::Verdict::win ? 1 : verdict == hexo::threat::Verdict::loss ? -1 : 0;
+    }
 }
 
 API void hxr_measure(const Store *s, const Request *requests, int n, const int32_t *symmetries, int margin, Size *sizes) {

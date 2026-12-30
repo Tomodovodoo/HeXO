@@ -1078,10 +1078,13 @@ class SharedGraph(unittest.TestCase):
     def test_view_sessions_resume_without_inheriting_another_roots_credits(self):
         history = recorded_position(11)
         graph = self.graph(Uniform(), history)
-        graph.search(16, root_samples=4, batch_size=4)
+        result = graph.search(16, root_samples=4, batch_size=4)
         credits = graph.credits().copy()
         counters = graph.counters()
-        graph.at([*history, tuple(graph.result(0, 0, 0, 0)['action'])])
+        graph.at([*history, tuple(result['action'])])
+        graph.at(history)
+        np.testing.assert_array_equal(graph.result(0, 0, 0, 0)['scores'], result['scores'])
+        graph.at([*history, tuple(result['action'])])
         self.assertEqual(int(graph.credits().sum()), 0)
         graph.search(8, root_samples=4, batch_size=4)
         graph.at(history)
@@ -1850,6 +1853,45 @@ class HybridScheduler(unittest.TestCase):
             service.cancel()
             if batch is not None:
                 service.abandon_fenced(batch[0])
+            service.close()
+
+    def test_a_batch_that_is_not_full_waits_while_the_device_has_two_others(self):
+        import time
+        from types import SimpleNamespace
+        from hybrid_scheduler import InferenceService
+        from neural_search import checked, native
+        pool = self.pool([self.graph() for _ in range(5)], quantum=16, views=1, work=4096, cache=0)
+        service = InferenceService([pool], [SimpleNamespace(model_version='scheduler')], batch_size=2, pending=8,
+                                   flights=4)
+        batches = []
+
+        def search(game, rows=1):
+            service.retarget(0, game, [(0, 0), (game+1, -1), (game+1, 1)], work=4096, views=1)
+            until = time.monotonic()+PATIENCE
+            while service.supply()['ready_rows'] < rows and time.monotonic() < until:
+                time.sleep(.001)
+
+        def taken(wait):
+            if (batch := service.take(wait)) is not None:
+                batches.append(batch)
+            return batch and batch[2].count
+        try:
+            service.start(continuous=True)
+            for game in range(2):    # each search asks for its root and waits for it
+                search(game)
+                self.assertEqual(taken(1000.), 1)
+            search(2)
+            self.assertIsNone(taken(20.))
+            checked(native.hxb_landed(service.ptr, batches[0][0]))
+            self.assertEqual(taken(1000.), 1)
+            search(3)
+            self.assertIsNone(taken(20.))
+            search(4, rows=2)    # a full one leaves at once
+            self.assertEqual(taken(1000.), 2)
+        finally:
+            service.cancel()
+            for token, _, _ in batches:
+                service.abandon_fenced(token)
             service.close()
 
     def test_native_service_delivers_zero_row_root_and_release_without_batch_wait(self):
@@ -3842,12 +3884,10 @@ class NativeProofs(unittest.TestCase):
 
     @slow
     def test_owner_budget_holds_back_admission_under_load(self):
-        import time
         def run(budget):
             pool = self.pool([self.graph(self.opening) for _ in range(16)], quantum=16, views=1, work=1 << 30)
             proofs = pool.enable_proofs(slice_ms=2, table_mb=1, workers=8, owner_budget=budget)
-            end = time.perf_counter() + 1.5
-            while time.perf_counter() < end:
+            for _ in range(40):    # as many for both: nearly every step ends in an exit, so their number follows the steps
                 pool.step();self.answer(pool);proofs.step()
             stats = proofs.stats()
             pool.cancel();proofs.drain();pool.abandon_fenced()

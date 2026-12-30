@@ -111,7 +111,7 @@ single `model/manifest.json` still loads it.
 The picker puts the latest six-block 96-channel margin-four export first, on WebGPU the latest one that also draws
 only [near cells](strip-networks.md), and falls back to `web/engine/strip/manifest.json`. Saved selections still take
 priority. The bundled weights are the packed output of `python python/export_web.py ema.pt OUT` for the source
-SHA-256 in that manifest, release `bubble-628000`. Only the packed file is bundled, not the ONNX graphs. The same
+SHA-256 in that manifest, release `bubble-663000`. Only the packed file is bundled, not the ONNX graphs. The same
 exporter packs ten-block strips and compatible 96-channel pre-activation HexNets, preserving each network's own
 margin. Other architectures keep their ONNX graphs.
 

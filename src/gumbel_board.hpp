@@ -47,11 +47,20 @@ struct TreeBoard {
   }
   return true;
  }
- // The legal moves in sorted order, each as `move(q, r)`.
- template<class Make> auto legal_moves(Make move)const {
-  if(winner>=0 || history.empty() || apart)return moves_after(history,winner,[]{},move);
-  const auto& box=history.back().box;const int columns=int(box[1]-box[0])+17,rows=int(box[3]-box[2])+17;
-  if(std::max(columns,rows)>64)return moves_after(history,winner,[]{},move);
+ // The legal moves in sorted order, by runs along r: start(moves, runs) says how many there are, then run(q, r, size) names
+ // the moves (q, r) to (q, r+size-1).
+ template<class Start,class Run> void legal_runs(Start start,Run run)const {
+  const bool compact=winner<0 && !history.empty() && !apart;
+  const int columns=compact?int(history.back().box[1]-history.back().box[0])+17:0,rows=compact?int(history.back().box[3]-history.back().box[2])+17:0;
+  if(!compact || std::max(columns,rows)>64){
+   const auto all=moves_after(history,winner,[]{},[](int64_t q,int64_t r){return Cell{q,r};});
+   const auto begins=[&](size_t i){return !i || all[i].q!=all[i-1].q || all[i].r!=all[i-1].r+1;};
+   size_t runs=0;for(size_t i=0;i<all.size();++i)runs+=begins(i);
+   start(all.size(),runs);
+   for(size_t i=0,end;i<all.size();i=end){for(end=i+1;end<all.size() && !begins(end);)++end;run(all[i].q,all[i].r,int(end-i));}
+   return;
+  }
+  const auto& box=history.back().box;
   // A word for every column of the stones' box and eight cells around it, from its lowest row up.
   const int64_t q0=box[0]-8,r0=box[2]-8;std::array<uint64_t,64> taken,near{};
   for(int i=0;i<columns;++i){const auto& line=torus.lines[1][size_t((q0+i)&63)];taken[size_t(i)]=std::rotr(line.stones[0]|line.stones[1],int(r0&63));}
@@ -61,16 +70,19 @@ struct TreeBoard {
    near[size_t(i)]|=run|run<<8|low<<16;
    for(int k=1;k<=8;++k){const uint64_t reach=run|run<<(9-k);near[size_t(i+k)]|=reach;near[size_t(i-k)]|=reach<<k;}
   }
-  size_t count=0;for(int i=0;i<columns;++i){near[size_t(i)]&=~taken[size_t(i)];count+=size_t(std::popcount(near[size_t(i)]));}
-  std::vector<decltype(move(q0,r0))> out(count);auto* next=out.data();
+  size_t moves=0,runs=0;
+  for(int i=0;i<columns;++i){auto& line=near[size_t(i)];line&=~taken[size_t(i)];moves+=size_t(std::popcount(line));runs+=size_t(std::popcount(line&~(line<<1)));}
+  start(moves,runs);
   for(int i=0;i<columns;++i)for(uint64_t left=near[size_t(i)];left;){
    const int from=std::countr_zero(left),size=std::countr_one(left>>from);
-   for(int k=0;k<size;++k)next[k]=move(q0+i,r0+from+k);
-   next+=size;left&=left+(uint64_t(1)<<from);   // the carry clears the run
+   run(q0+i,r0+from,size);left&=left+(uint64_t(1)<<from);   // the carry clears the run
   }
+ }
+ std::vector<Cell> legal_moves()const {
+  std::vector<Cell> out;
+  legal_runs([&](size_t moves,size_t){out.reserve(moves);},[&](int64_t q,int64_t r,int size){for(int k=0;k<size;++k)out.push_back({q,r+k});});
   return out;
  }
- std::vector<Cell> legal_moves()const {return legal_moves([](int64_t q,int64_t r){return Cell{q,r};});}
  // The sets of at most `stones` empty cells, each in order, that give p six in a row, in sorted order.
  std::vector<std::vector<Cell>> completions(int p,int stones=2)const {
   std::vector<std::vector<Cell>> out;

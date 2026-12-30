@@ -429,11 +429,26 @@ work cheap, deduplicated and revocable; do not equate a larger ready backlog wit
 a larger immutable GPU backlog. Proofs, changed roots and deadlines may invalidate
 work before launch. Once submitted, preserve its buffers until the GPU is fenced.
 
-The current broker accepts producer chunk sizes 1-128 and outstanding chunks
-1-4. Each pool's ready watermark is twice its chunk size. The launcher
-keeps two GPU forwards in flight. These are separate limits. CPU proof capacity
-includes queued and live jobs and is separate again. Raising one setting does not
+The broker takes packets of 1 to 128 positions, up to 64 of them outstanding for
+each producer, and keeps up to 8 batches under way. Each pool's ready watermark
+is twice its packet size. These are separate limits. CPU proof capacity includes
+queued and live jobs and is separate again. Raising one setting does not
 automatically raise the others.
+
+A full batch leaves at once, and so does any batch when the device has nothing
+left to compute. Behind one batch that the device still computes, one that is not
+full waits for `latency_ms`. Behind two it waits until the first of them has
+landed (`hxb_landed`): a small batch takes the device about as long as a larger
+one, and the positions that arrive meanwhile fill it. Decoding comes after that
+and holds nothing up.
+
+Producers, launchers and the caller share the broker's mutex and take it more
+than a hundred thousand times a second. So nobody holds it while it waits, and
+everyone sleeps on a condition variable of their own. One launcher at a time
+watches the clock of a batch that is filling, without the mutex. The caller takes
+all finished searches at once and reads them without it. On Windows the mutex and
+the condition variables are the system's (`src/sync.hpp`), because those of
+MinGW's runtime put a thread to sleep at the first collision.
 
 Group by model and compatible canvas after context deduplication. Launch on
 sufficient real rows, request age, deadline or blocked useful dependencies. A
@@ -594,7 +609,7 @@ separately from the backed-up `node_value`.
 | Graph, complete legal records, sparse selection, root halving, exact propagation | `src/gumbel.cpp`, its board in `src/gumbel_board.hpp` |
 | Views, candidate allocation, records, path admission, retarget/lifecycle | `src/gumbel_owner.cpp` |
 | Bulk native feeding, deduplication, encoding, cache, packed results | `src/gumbel_feed.cpp`, `src/gumbel_batch.cpp` |
-| Independent producers, broker queue, completion ownership, retirement | `src/gumbel_broker.hpp`, `src/gumbel_parallel.hpp` |
+| Independent producers, broker queue, completion ownership, retirement | `src/gumbel_broker.hpp`, `src/sync.hpp`, `src/gumbel_parallel.hpp` |
 | CPU frontier, immutable jobs, scoped facts, native/external workers, endpoint replay | `src/gumbel_proof.cpp` |
 | Threads that study a single game's new positions | `src/gumbel_scouts.hpp` |
 | Search pools, proof and inference adapters | `python/hybrid_scheduler.py`, `python/native_dense.py` |
