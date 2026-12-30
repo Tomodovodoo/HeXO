@@ -202,13 +202,15 @@ struct Report {
 
 class Solver {
  public:
-  // 2^bits table entries of 32 bytes, and as much again for the attacks of open positions.
-  explicit Solver(int bits = 11);
+  // 2^bits table entries of 32 bytes. With `most` above that the table doubles as a question fills it, up to 2^most entries,
+  // so that a short one stays within the processor's cache. The attacks of open positions take as much memory as the largest
+  // table at the most.
+  explicit Solver(int bits = 11, int most = 0);
 
   // The position. Stones may go down in any order and for either player. What the table knows
   // stays useful from one position to the next.
   void clear();
-  // Drops what the table knows, so that the next report depends on its position alone.
+  // Drops what the table knows, so that the next report depends on its position alone. The table starts small again.
   void clear_table();
   void play(Cell c, int player);
   void undo();
@@ -327,8 +329,10 @@ class Solver {
   bool settle(int p, int stones, std::uint32_t nodes, Proof& proof, int width = 0);
 
   Word key(int p, int stones) const;
+  Entry* bucket(Word key) { return &table_[(key >> shift_) & ~std::size_t{1}]; }
   Entry* find(Word key);
   void store(const Entry& entry);
+  void grow();
 
   Board board_;
   std::vector<Placed> placed_;
@@ -337,8 +341,10 @@ class Solver {
   std::int64_t low_[2]{};
 
   std::vector<Entry> table_;
-  int shift_;
+  int least_, most_, shift_;       // the table's bits at the start and at the most, and 64 less those it has
+  std::size_t stored_ = 0;         // positions that came into the table
   std::vector<Attack> pool_;
+  std::size_t room() const { return (std::size_t{1} << most_) / 2; }  // of the pool
   std::uint16_t age_ = 1;
   std::uint32_t spent_ = 0, allowed_ = 0;
   int idle_ = Idle::few;  // how many of those to list

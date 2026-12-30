@@ -21,6 +21,22 @@ struct Study {
   solver.clear_table();solver.sync(history);report=solver.analyse(player,remaining,budget);state.store(done,std::memory_order_release);
  }
 };
+// A solver on loan for a question of many nodes. Its table grows to 4 MB if need be, and making one takes longer than most
+// answers, so it comes back afterwards. A process gets as many as its threads need at once.
+class Loan {
+ struct Shelf {std::mutex mutex;std::vector<std::unique_ptr<hexo::threat::Solver>> solvers;};
+ static Shelf& shelf(){static Shelf& all=*new Shelf;return all;}   // threads may outlive the static objects of a library
+ std::unique_ptr<hexo::threat::Solver> solver;
+public:
+ Loan(){
+  auto& all=shelf();
+  {std::lock_guard lock(all.mutex);if(!all.solvers.empty()){solver=std::move(all.solvers.back());all.solvers.pop_back();}}
+  if(solver)solver->clear_table();else solver=std::make_unique<hexo::threat::Solver>(10,16);
+ }
+ ~Loan(){auto& all=shelf();std::lock_guard lock(all.mutex);all.solvers.push_back(std::move(solver));}
+ Loan(const Loan&)=delete;Loan& operator=(const Loan&)=delete;
+ hexo::threat::Solver& operator*()const{return *solver;}
+};
 // Threads that answer such questions for a search with a thread to itself, while the network evaluates the positions.
 class Scouts {
  std::mutex mutex;std::condition_variable wake;std::deque<std::shared_ptr<Study>> open;int asleep=0;

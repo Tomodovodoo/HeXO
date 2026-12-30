@@ -2867,6 +2867,42 @@ class ThreatSolver(unittest.TestCase):
                         result = tree.search(8, 8)
                     self.assertEqual(over, winner)
 
+    def test_the_chosen_stone_gets_a_last_look(self):
+        from hybrid_scheduler import SearchPool
+
+        class Keen(Uniform):  # all but certain of one stone
+            def __init__(self, stone):
+                self.stone = stone
+            def evaluate(self, histories):
+                return [dict(p, logits=np.where((p['actions'] == self.stone).all(1), 20., 0.))
+                        for p in super().evaluate(histories)]
+
+        def play(history, stone, nodes, work=1, ms=0):
+            network = Keen(stone)
+            graph = GameGraph(network, 'keen', history, tactics=True, limit=256, puct=1.8, gumbel_scale=0.,
+                              threat_nodes=nodes)
+            self.addCleanup(graph.close)
+            pool = SearchPool([graph], quantum=16, views=1, work=work)
+            self.addCleanup(lambda: (pool.abandon_fenced(), pool.close()))
+            if ms:
+                pool.retarget(0, history, ms=ms)
+            while not pool.done():
+                pool.step()
+                while (batch := pool.feed.take(64)) is not None:
+                    answers = network.evaluate([h.tolist() for _, _, h in batch[1]])
+                    pool.feed.install(batch[0], [(p['actions'], p['logits'], p['q']) for p in answers])
+            evidence = pool.games[0].evidence()
+            return pool.games[0].choice(), evidence['eligible'][(evidence['actions'] == stone).all(1)].tolist()
+        # The turn's last stone loses to fours that the search itself is too short to see.
+        for before, turn in REFUTED:
+            *history, stone = [*before, *turn]
+            with self.subTest(stones=len(history)):
+                self.assertEqual(play(history, stone, 0, work=32), (list(stone), [True]))
+                for limit in (dict(work=32), dict(ms=1000)):
+                    chosen, eligible = play(history, stone, 64, **limit)
+                    self.assertNotEqual(chosen, list(stone))
+                    self.assertEqual(eligible, [False])
+
     def test_a_question_of_its_own_finds_wins_and_what_stops_them(self):
         for before, turn in REFUTED:
             history = [*before, *turn]

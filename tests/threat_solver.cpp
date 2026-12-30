@@ -433,6 +433,32 @@ void widening() {
   CHECK(wins(at, 1, 2, 30, 20000));
 }
 
+// A table that grows keeps what it knows. A long question gets as far with it as with a table that was large from the start,
+// and the next one starts afresh.
+void growth(std::mt19937_64& rng) {
+  Solver full(4, 5);
+  for (int i = 0; i < 100; ++i) {
+    Solver::Entry e;
+    e.key = rng(), e.work = 1 + std::uint32_t(rng() % 100);
+    full.store(e);
+  }
+  const auto known = full.table_;
+  CHECK(known.size() == 32);
+  full.grow();
+  for (const auto& e : known) CHECK(!e.work || (full.find(e.key) && full.find(e.key)->work == e.work));
+
+  Position at;
+  for (const Point& c : {Point{0, 0}, {1, 0}, {2, 0}}) at.add(c, 0);
+  for (const Point& c : {Point{0, -8}, {-1, -15}}) at.add(c, 1);
+  Solver small(6), growing(6, 14), large(14);
+  for (Solver* s : {&small, &growing, &large}) at.load(*s);
+  const Report first = growing.attack(0, 2, 20000), never = small.attack(0, 2, 20000), same = large.attack(0, 2, 20000);
+  CHECK(first.verdict == Verdict::win && same.verdict == Verdict::win && never.verdict == Verdict::unknown);
+  CHECK(first.nodes < same.nodes + same.nodes / 4);
+  growing.clear_table();
+  CHECK(growing.table_.size() == 64 && growing.attack(0, 2, 20000).nodes == first.nodes);
+}
+
 // Positions wider than the torus can hold are declined, and come back once undone.
 void frame() {
   Solver s;
@@ -471,6 +497,7 @@ int main(int argc, char** argv) {
   const int rounds = argc > 2 ? std::atoi(argv[2]) : 400;
   frame();
   widening();
+  growth(rng);
   board(rng);
   whole_turns(rng);
   covers(rng);

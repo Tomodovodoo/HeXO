@@ -210,11 +210,11 @@ struct HistoryLink {std::shared_ptr<const HistoryLink> before;Cell cell;int ston
 // `used` is the last search step that touched the node, and `carried` and `carried_sum` the visits and value sum (for its
 // mover) an evicted node of its context had when it left the store, less its own network value, which the node's expansion
 // supplies again. A `blind` node was expanded without an evaluation of its own: its value is its moves' alone. The
-// threat solver has had `studied` times the least budget for a node, and has found neither a win nor a threat in a `calm`
-// one.
+// threat solver has had `studied` times the least budget for a node, or `attacked` times for its mover's own win, and has
+// found neither a win nor a threat in a `calm` one.
 struct alignas(cache_line) Node : std::enable_shared_from_this<Node> {
  // A descent and a backup need the first two lines of memory and `states`.
- double q=0,value=0;uint64_t used=0;int n=0,distance=-1;int16_t exact_winner=-1,player=0,remaining=1,studied=0;
+ double q=0,value=0;uint64_t used=0;int n=0,distance=-1;int16_t exact_winner=-1,player=0,remaining=1,studied=0,attacked=0;
  bool expanded=false,pending=false,bound=false,dirty=false,dormant=false,blind=false,calm=false,published=false;
  std::shared_ptr<EdgeMemory> memory;
  // An expanded node's actions are its legal moves, numbered in sorted order. The moves and the network's evaluation of
@@ -1349,15 +1349,15 @@ struct Tree : Settings {
  }
  using Found=hexo::threat::Verdict;
  // What the threat solver may spend on the position `path` leads to: `times` threat_nodes for the opponent's win, as many for
- // trying defences, and twice as many for the mover's own win, or four times at a root, whose win decides the move. A stone
- // never helps the other side, so after a position that was calm for as much only the side that just placed one can have a
- // new win.
+ // trying defences, and twice as many for the mover's own win, or four times at a root, whose win decides the move, unless
+ // that has had as much before. A stone never helps the other side, so after a position that was calm for as much only the
+ // side that just placed one can have a new win.
  hexo::threat::Budget allowance(const Path& path,int times)const {
   const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(times),own=(times>1?4:2)*nodes;const Node* before=nullptr;
   if(!path.edges.empty())before=path.edges.back().node;
   else if(!lineage.empty() && lineage.front().first->stones+1==int(path.history.size()))before=lineage.front().first;
   const bool calm=before && before->calm && before->studied>=times,same=calm && before->player==path.player;
-  return {calm && !same?0:own,same?0:nodes,nodes};
+  return {(calm && !same) || path.leaf->attacked>=2*times?0:own,same?0:nodes,nodes};
  }
  // The solver that a game keeps has a small table, which stays in the processor's cache while many games take turns.
  hexo::threat::Solver& solver(){
@@ -1366,9 +1366,11 @@ struct Tree : Settings {
  // Asks the threat solver about the position `path` leads to, which nobody can win within this turn: who wins by fours, and
  // which actions stop the opponent from it.
  void study(Path& path,int times){
-  std::unique_ptr<hexo::threat::Solver> large;if(times>1)large=std::make_unique<hexo::threat::Solver>(12);
-  auto& asked=large?*large:solver();
-  asked.sync(path.history);path.report=asked.analyse(path.player,path.remaining,allowance(path,times));note(path,times);
+  const auto ask=[&](hexo::threat::Solver& asked){
+   asked.sync(path.history);path.report=asked.analyse(path.player,path.remaining,allowance(path,times));
+  };
+  if(times==1)ask(solver());else{const Loan large;ask(*large);}
+  note(path,times);
  }
  // Has a pending leaf below the root studied by another thread, if there are any. Its evaluation brings the answer (materialize).
  void scout(int request){
@@ -1434,6 +1436,21 @@ struct Tree : Settings {
   if(!root->expanded || root->studied>=times || root->exact_winner>=0 || board.winner>=0)return;
   Path path;path.leaf=root.get();path.history=board.cells;
   capture(path);study(path,times);heed(path,*root);if(graph){learn(*root);revise(*root);}
+ }
+ // A last look at the position after the root's action i, a turn's last stone, before it is played: false when the threat
+ // solver, with `times` its budget for a mover's own win, finds that the opponent wins there, which counts as proven then.
+ // Many lost games turn on such a stone, and few searches of a usual length see far enough to avoid it.
+ bool stands(int i,int times){
+  if(!solves() || root->remaining!=1 || root->state(i).exact_winner>=0)return true;
+  const Cell action=root->action(i);const auto next=root->state(i).child;
+  if(next && next->attacked>=times)return true;
+  Path path;path.history=board.cells;path.history.push_back(action);path.player=1-root->player;path.remaining=2;
+  {const Loan large;(*large).sync(path.history);path.report=(*large).attack(path.player,path.remaining,2*uint32_t(threat_nodes)*uint32_t(times));}
+  if(next){reactivate(next);next->attacked=int16_t(times);}
+  if(path.report.verdict!=Found::win)return true;
+  if(next){path.leaf=next.get();remember(path);}
+  if(next && next->expanded){heed(path,*next);learn(*next);revise(*next);}else mark(action,path.player,1+path.report.plies);
+  return false;
  }
  // Tree search: each edge keeps the running mean of the values backed up through it. Graph search (MCGS): each node has
  // q = (network value + sum over edges of visits * edge value) / (1 + sum of visits) from its children's current
