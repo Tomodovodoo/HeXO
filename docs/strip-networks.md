@@ -55,19 +55,23 @@ The openings decide how large a gain looks. These are matches with 264 simulatio
 | 620,000: the same, and only the cells near stones | 600,000 | own games | +145 | +110 to +184 | 200 |
 | 628,000: 8,000 more steps on the same games | 620,000 | own games | -4 | -42 to +35 | 150 |
 | 628,000 | 600,000 | all kinds | +50 | +17 to +84 | 200 |
+| 634,000: 6,000 more steps with 40% older games | 600,000 | all kinds | +24 | -8 to +57 | 200 |
+| 634,000 | 628,000 | all kinds | +13 | -18 to +44 | 200 |
 
-So a network is much better in the openings that its loop plays than elsewhere, and only the last row says how much stronger it is. The reason is that it forgets. Its games start from the empty board and soon look alike, and its loss on older games grew while the loss on its own fell. Below is the divergence of the search policies in held-out games from the network's, in nats. The last network is 628,000 after 6,000 steps with 40% of every batch from the older games:
+So a network is much better in the openings that its loop plays than elsewhere, and only the rows with all kinds say how much stronger it is. Older games in the batches changed nothing that these matches can tell. `--training-start-pool FILE` with `--book-fraction .3` starts that share of the self-play games from positions in a file, which makes the games differ more; what it brings is not measured.
 
-| Games | 600,000 | 616,000 | 628,000 | 634,000 |
-|---|---:|---:|---:|---:|
-| Deep searches of checkpoint 565,000 | 0.26 | 0.80 | 0.56 | 0.37 |
-| The run before the strip network | 0.89 | 1.29 | 1.14 | 0.85 |
-| Six's | 1.06 | 1.25 | 1.15 | 1.00 |
+### Where the network errs
 
-Against 600,000 it scored +24 Elo (-8 to +57, 200 pairs) on openings of all kinds and +103 (+39 to +174, 47 pairs) on the standard ones of three stones. Two things keep a loop from forgetting:
+A search asks the network about positions inside its tree, and no game ever reaches most of them. We took 4,170 leaves of trees of 528 simulations and compared the networks' values there with searches of 2,048 simulations. These are root mean square errors of values from -1 to 1:
 
-- **Older games in every batch.** Pack them into the run's store with `replay.py`, and give each source its share under `parts` in `runs/bubble/strip/config.json`.
-- **Varied starts.** `--training-start-pool FILE` with `--book-fraction .5` starts half of the self-play games from positions in a file.
+| Network | All leaves | Won or lost | Open |
+|---|---:|---:|---:|
+| 600,000 | 0.280 | 0.597 | 0.190 |
+| 616,000 | 0.288 | 0.697 | 0.148 |
+| 628,000 | 0.277 | 0.662 | 0.148 |
+| 634,000 | 0.273 | 0.596 | 0.178 |
+
+The long search proved 13% of the leaves won or lost. They hold three quarters of the squared error. The loop's own games make a network better at open positions and worse at decided ones, because self-play ends a game at its first proof. The older games went on to six in a row, so 634,000 judges decided positions better again. Their searches were weaker, and it judges open positions worse for it. The losses on held-out searches show none of this.
 
 ## The network
 
