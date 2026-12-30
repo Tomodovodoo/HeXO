@@ -4,7 +4,10 @@ import numpy as np
 from dense_config import search_options
 from hybrid_scheduler import SearchPool, InferenceService
 from dense_selfplay import record_network_values
-from neural_search import checked, native
+
+PENDING = 8, 4    # evaluations that a full and a cheap search may have pending within a halving round
+PACKETS = 12      # packets of positions that a search thread may have under way
+FLIGHTS = 3       # batches under way
 
 
 def label_prefixes(game, prefixes):
@@ -92,7 +95,7 @@ class HybridGames:
                         self.register(model)
                 self.waiting.update(range(len(games)))
                 self.service = InferenceService(self.pools,[m.evaluator for m in self.models],batch_size=batch_size,
-                    quantum=min(128,batch_size),pending=4)
+                    quantum=min(128,batch_size),pending=PACKETS,flights=FLIGHTS)
                 self.service.start(continuous=True)
                 self.service.launch()
                 for key in self.idle:
@@ -125,7 +128,8 @@ class HybridGames:
                         self.mapping[slot,model] = producer,owner
                         self.lookup[producer,owner] = slot,model
                         self.epochs[producer,owner] = 0
-            self.service = InferenceService(self.pools,[m.evaluator for m in self.models],batch_size=batch_size)
+            self.service = InferenceService(self.pools,[m.evaluator for m in self.models],batch_size=batch_size,
+                                            pending=PACKETS,flights=FLIGHTS)
             self.service.start(continuous=True)
             self.service.launch()
             for index in range(len(games)):
@@ -162,8 +166,6 @@ class HybridGames:
         for index,game in enumerate(self.games):
             s = game.settings
             source = model.tree([],game.seed+index,s.tactics,s.search_graph,s.graph_nodes,**search_options(s))
-            if s.hybrid_round_barrier:
-                checked(native.hxg_round_barrier(source.ptr, 1))
             placeholders[index] = source
         workers = self.allocate(model.sha).get(model.sha,self.split) if self.service else max(self.split,self.options['workers'])
         pools, attached, keys = [], [], {}
@@ -311,7 +313,7 @@ class HybridGames:
         self.service.retarget(producer,owner,game.moves,expected=self.epochs[producer,owner],
                               work=0 if self.ms and game.is_full else game.budget,
                               ms=self.ms if game.is_full else 0,samples=game.samples,
-                              views=self.views if game.is_full else 1,
+                              views=self.views if game.is_full else 1,in_flight=PENDING[not game.is_full],
                               noise=game.settings.root_noise if game.is_full else 0.,
                               concentration=game.settings.root_noise_concentration,temperature=game.temperature)
 

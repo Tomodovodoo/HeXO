@@ -119,7 +119,18 @@ Actors search on the hybrid scheduler ([search-scheduler-design.md](search-sched
 
 `hybrid_producers` threads search, by default half as many as the machine has logical processors and at most 16. The games of one network are split over half of them (`hybrid_model_producers`), so that a new network's games start while the last games of the old one finish. With historical games it is a quarter, which leaves room for two opponents. The [threat solver](threat-solver.md) makes these threads the limit. With the six-block [strip network](strip-networks.md), 256 simulations and an RTX 3070 Ti, on a PC busy with other work, an actor made 221 placements a second with 8 threads and 309 with 12, the games split over all of them. Without the solver it made 534 with 8.
 
-All of a position's simulations go to the position itself (`hybrid_views` 1), in slices of 128 (`hybrid_quantum`) in which its halving compares the candidates. A simulation knows the results of nearly all before it, and many end at positions that need no evaluation. PUCT selects below the root (`puct`, `urgency`) and a floor under the Q range (`q_range_floor`) keeps the targets honest ([neural-search.md](neural-search.md)). Actors used to spread the simulations over eight views, the position and positions below it, in slices of 32, without PUCT and without a floor. A `config.json` that names the old values keeps them until the actors get `--hybrid-views 1 --hybrid-quantum 128`; settings it does not name take today's defaults.
+The threads and the GPU wait for each other most of the time, so what counts is how many positions are under way. These are the rates of an actor with 12 threads, 160 games at once and searches of 256 or 32 simulations on that PC, busy with other work:
+
+| Under way | Placements a second | Evaluations a second | Positions a batch | GPU busy |
+|---|---:|---:|---:|---:|
+| One visit of each candidate at a time, 2 batches, 4 packets a thread | 369 to 394 | 29,100 to 31,600 | 59 | 57% |
+| 3 batches | 447 | 35,600 | 47 | 72% |
+| The rest of a halving round, 8 pending | 460 to 545 | 37,000 to 43,800 | 90 to 122 | 67% |
+| 12 packets a thread | 536 to 575 | 42,100 to 46,000 | 108 to 134 | 72% |
+
+While the learner trains on the same GPU the first makes about 290 placements a second and the last 390 to 450.
+
+All of a position's simulations go to the position itself (`hybrid_views` 1), in slices of 128 (`hybrid_quantum`) in which its halving compares the candidates. Within a halving round a full search has at most 8 evaluations pending and a cheap one 4 (`PENDING` in `hybrid_selfplay.py`), so a simulation knows the results of nearly all before it, and many end at positions that need no evaluation. PUCT selects below the root (`puct`, `urgency`) and a floor under the Q range (`q_range_floor`) keeps the targets honest ([neural-search.md](neural-search.md)). Actors used to spread the simulations over eight views, the position and positions below it, in slices of 32, without PUCT and without a floor. A `config.json` that names the old values keeps them until the actors get `--hybrid-views 1 --hybrid-quantum 128`; settings it does not name take today's defaults.
 
 A search of 8,192 simulations judged the policy targets of 393 self-play positions of network 565000, each the mean of three searches with 256 simulations. The value given up is how much more the best move is worth than the target's average move, on the scale from -1 to 1. The surprise is the target's cross-entropy with the best move, in nats. In brackets, the difference from the old search with its 95 percent interval:
 

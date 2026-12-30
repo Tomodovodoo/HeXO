@@ -748,7 +748,7 @@ class SelfPlayGame:
         self.trees = {model: model.tree([tuple(m) for m in forced], seed+k, settings.tactics, settings.search_graph,
                                         graph, **options)
                       for k, model in enumerate(dict.fromkeys(sides))}
-        if settings.hybrid_round_barrier:
+        if hybrid:    # the simulations of a halving round overlap (hybrid_selfplay.PENDING)
             for tree in self.trees.values():
                 checked(native.hxg_round_barrier(tree.ptr, 1))
         self.check = None

@@ -5356,7 +5356,7 @@ class EngineTests(unittest.TestCase):
         from hybrid_selfplay import ActorEngine
         torch.set_num_threads(2)
         models = [dense_selfplay.Model(hexnet.HexNet(TINY),f'rotate-{k}',f'fixed-{k}','cpu',64,128) for k in range(3)]
-        settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_round_barrier=True,hybrid_producers=2,hybrid_views=4,
+        settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_producers=2,hybrid_views=4,
             hybrid_quantum=8,game_graph=192,full_sims=16,cheap_sims=4,full_fraction=.5,
             max_plies=9,leaf_batch=64,opening_random_plies=0.)
         engine = ActorEngine(settings)
@@ -5402,7 +5402,7 @@ class EngineTests(unittest.TestCase):
         from hybrid_selfplay import ActorEngine
         torch.set_num_threads(2)
         models = [dense_selfplay.Model(hexnet.HexNet(TINY),f'split-{k}',f'fixed-{k}','cpu',64,128) for k in range(3)]
-        settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_round_barrier=True,hybrid_producers=4,
+        settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_producers=4,
             hybrid_model_producers=2,hybrid_views=4,hybrid_quantum=8,game_graph=192,full_sims=16,cheap_sims=4,
             full_fraction=.5,max_plies=5,leaf_batch=64,opening_random_plies=0.)
         engine = ActorEngine(settings)

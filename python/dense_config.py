@@ -59,7 +59,6 @@ class ActorSettings:
     native_feed: bool = False    # compiled selection, context cache and batch installation
     native_packing: bool = False # native crop packing/output decoding; requires native_feed
     hybrid_scheduler: bool = True # persistent native owners, one model-keyed inference queue; False: neural_search trees
-    hybrid_round_barrier: bool = False # explicit root sets, drain only before halving
     # Threads that search, and how many of them split one model's games. 0 chooses (producers): half the logical processors,
     # and half of those threads, so that a new network's games start while the last games of the old one finish. With
     # historical games it is a quarter, which leaves room for two opponents.
@@ -201,8 +200,6 @@ class ActorSettings:
             center = round(self.full_sims*self.deep_multiplier)  # as SelfPlayGame.plan draws the deep budget
             if max(center+int(center*self.search_budget_jitter), int(self.graph_nodes*self.deep_multiplier)) >= 2**31:
                 raise ValueError('deep_multiplier makes the deep search budget or graph cap overflow a native int')
-        if self.hybrid_round_barrier and not self.hybrid_scheduler:
-            raise ValueError('hybrid_round_barrier requires hybrid_scheduler')
         if not 0 <= self.hybrid_producers <= 16 or not 4 <= self.hybrid_quantum <= 128 or not 1 <= self.hybrid_views <= 64 or not 1 <= self.hybrid_depth <= 32:
             raise ValueError('Invalid hybrid scheduler producer, quantum, view or depth setting')
         if self.hybrid_scheduler and (self.pv_check or self.proven_line_rows or
@@ -478,13 +475,13 @@ class RunConfig:
 SECTIONS = dict(model=ModelSettings, actor=ActorSettings, learner=LearnerSettings, evaluation=EvaluationSettings)
 # Settings of earlier versions, ignored when a config or a checkpoint manifest is read.
 RETIRED = dict(actor=('flat_engine', 'hybrid_proof_workers', 'hybrid_proof_floor', 'hybrid_proof_slice_ms',
-                      'hybrid_proof_budget', 'hybrid_proof_stamps', 'native_proof_workers', 'native_proof_slice_ms',
-                      'native_proof_budget'),
+                      'hybrid_proof_budget', 'hybrid_proof_stamps', 'hybrid_round_barrier', 'native_proof_workers',
+                      'native_proof_slice_ms', 'native_proof_budget', 'native_round_barrier'),
                evaluation=('round_games', 'model_cache', 'uncertainty_parity'),
                learner=('policy_cache_mb', 'protect_steps', 'replace_interval', 'replace_margin', 'perturb'))
 # Settings older configs and manifests store under another name, read as their current one.
-RENAMED = dict(actor={'native_'+key: 'hybrid_'+key for key in ('scheduler', 'round_barrier', 'producers', 'model_producers',
-               'quantum', 'views', 'depth')})
+RENAMED = dict(actor={'native_'+key: 'hybrid_'+key for key in ('scheduler', 'producers', 'model_producers', 'quantum',
+               'views', 'depth')})
 
 
 def append_line(path, record):
