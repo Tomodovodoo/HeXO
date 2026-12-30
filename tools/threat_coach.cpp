@@ -344,7 +344,7 @@ Loss examine(const Weights& w, const Lessons& on, int threads) {
 
 // Adam with decay and a learning rate that rises and falls once. The threads share every step.
 Loss practise(Weights& w, std::vector<const std::uint8_t*> lessons, double epochs, double rate, double decay, int threads, std::mt19937_64& rng) {
-  constexpr int batch = 4096;
+  const int batch = int(std::clamp<std::size_t>(lessons.size(), 1, 4096));
   const long long steps = (long long)(epochs * double(lessons.size()) / batch);
   std::vector<Weights> gradient(static_cast<std::size_t>(threads), Weights(size));
   std::vector<Loss> part(static_cast<std::size_t>(threads));
