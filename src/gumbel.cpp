@@ -1437,16 +1437,21 @@ struct Tree : Settings {
   Path path;path.leaf=root.get();path.history=board.cells;
   capture(path);study(path,times);heed(path,*root);if(graph){learn(*root);revise(*root);}
  }
- // A last look at the position after the root's action i, a turn's last stone, before it is played: false when the threat
- // solver, with `times` its budget for a mover's own win, finds that the opponent wins there, which counts as proven then.
+ // A last look at the position after the root's action i, a turn's last stone, before it is played: the question whether the
+ // opponent wins there by force, with `times` the budget for a mover's own win, or null when that is known.
  // Many lost games turn on such a stone, and few searches of a usual length see far enough to avoid it.
- bool stands(int i,int times){
-  if(!solves() || root->remaining!=1 || root->state(i).exact_winner>=0)return true;
+ std::shared_ptr<Study> doubt(int i,int times)const {
+  if(!solves() || root->remaining!=1 || root->state(i).exact_winner>=0)return {};
+  if(const auto& next=root->state(i).child;next && next->attacked>=times)return {};
+  auto study=std::make_shared<Study>();study->history=board.cells;study->history.push_back(root->action(i));
+  study->player=1-root->player;study->remaining=2;study->attack=true;study->budget={2*uint32_t(threat_nodes)*uint32_t(times),0,0};
+  return study;
+ }
+ // Takes the answer: false when the opponent wins, which counts as proven then.
+ bool stands(int i,Study& study){
   const Cell action=root->action(i);const auto next=root->state(i).child;
-  if(next && next->attacked>=times)return true;
-  Path path;path.history=board.cells;path.history.push_back(action);path.player=1-root->player;path.remaining=2;
-  {const Loan large;(*large).sync(path.history);path.report=(*large).attack(path.player,path.remaining,2*uint32_t(threat_nodes)*uint32_t(times));}
-  if(next){reactivate(next);next->attacked=int16_t(times);}
+  Path path;path.history=study.history;path.player=study.player;path.remaining=study.remaining;path.report=std::move(study.report);
+  if(next){reactivate(next);next->attacked=int16_t(study.budget.attack/(2*uint32_t(threat_nodes)));}
   if(path.report.verdict!=Found::win)return true;
   if(next){path.leaf=next.get();remember(path);}
   if(next && next->expanded){heed(path,*next);learn(*next);revise(*next);}else mark(action,path.player,1+path.report.plies);
