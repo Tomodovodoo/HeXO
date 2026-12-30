@@ -144,7 +144,7 @@ instead, all stones of a turn at once.
 2. The network's best 16 first stones get 48 simulations each. They rank the second stones, so that the pairs can be
    sorted by the policy of both.
 3. The best 72 turns get a game graph each, whose root is the position after the turn. Twelve threads search six of
-   these graphs each. A graph has 8 evaluations pending while many turns are left and 32 at the end.
+   these graphs each. A graph has 8 evaluations pending while many turns are left and 128 at the end, for full batches.
 4. The better half goes on with about twice the simulations each, by value and, while the values rest on little, by
    policy. The rungs take the same time. The last 4 turns share the rest of the clock, half as much again as a rung.
 

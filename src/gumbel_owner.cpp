@@ -276,10 +276,11 @@ struct Owner {
   std::vector<void*> failures(views.size());int stopped_count=hxgf_install(feed,ids,count,offsets,actions,logits,values,failures.data(),int(failures.size()));
   if(stopped_count<0)throw std::runtime_error(gumbel::error);if(stopped_count){stop();throw std::runtime_error("Inference failed for native owner view");}return 1;
  }
- // Gives the threat solver a last look at the stones a caller may play, with up to 1,024 times its usual budget: the best of
- // the improved policy, and the choice among the last round's. One that loses leaves its place to the next best (Tree::stands).
+ // Gives the threat solver a last look at the stones a caller may play, with up to 1,024 times its usual budget, or 256 times
+ // for a game that shares its thread with others, which wait meanwhile: the best of the improved policy, and the choice among
+ // the last round's. One that loses leaves its place to the next best (Tree::stands).
  void confirm(double budget){
-  auto& t=*views[0].tree;auto& root=*t.root;const int times=int(std::min(budget,1024.));if(times<1 || !t.solves() || root.remaining!=1)return;
+  auto& t=*views[0].tree;auto& root=*t.root;const int times=int(std::min(budget,game->scouts?1024.:256.));if(times<1 || !t.solves() || root.remaining!=1)return;
   for(int tries=0;tries<8 && root.expanded && root.exact_winner<0;++tries){
    const auto weights=policy();int64_t cell[2];
    const int best=weights.empty()?-1:int(std::max_element(weights.begin(),weights.end())-weights.begin()),other=choice(cell)?root.find({cell[0],cell[1]}):-1;

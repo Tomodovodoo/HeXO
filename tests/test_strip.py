@@ -157,7 +157,7 @@ class Network(unittest.TestCase):
             evaluator = hexnet.DenseEvaluator(net.set_kernels('fused' if device == 'cuda' else 'reference'), device)
             if engine:
                 self.assertTrue(engine.available(net, device))
-                evaluator.flat = engine.Engine(evaluator.model, device)
+                evaluator.flat = engine.Engine(evaluator.model, device, **(dict(few=0) if engine is hexnet_solo else {}))
                 self.addCleanup(evaluator.flat.close)
             evaluator.free = []
             for _ in range(2):    # a second batch reuses the buffers

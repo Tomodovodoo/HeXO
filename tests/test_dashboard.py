@@ -17,6 +17,7 @@ import dense_config
 import dense_openings
 import dense_stats
 from dashboard import bound_evaluation
+from legacy.train import write_json
 
 
 class GameLengths(unittest.TestCase):
@@ -566,14 +567,19 @@ class OpeningBookPages(unittest.TestCase):
                        dict(opening=self.a, winner=0, plies=300, pair=0, seed=0)]))
         node = dict(self.nodes[1], games=4, p1_wins=3, p2_wins=0, capped=1)
         book = dict(nodes=[node], counted=dict(current=1, imported=1))
-        self.write(self.run/'openings.json', book)
+        path = self.run/'openings.json'
+        write_json(path, book)
+        first = path.stat()
         row = self.get()['rows'][0]
         self.assertEqual(row['report_games'], row['games'])
         self.assertEqual(row['median_plies'], 15)
         self.assertEqual(row['mean_plies'], 15)
         book['counted']['current'] = 2
         node.update(games=6, p2_wins=1, capped=2)
-        self.write(self.run/'openings.json', book)
+        write_json(path, book)
+        os.utime(path, ns=(first.st_atime_ns, first.st_mtime_ns))
+        self.assertEqual(path.stat().st_size, first.st_size)
+        self.assertEqual(path.stat().st_mtime_ns, first.st_mtime_ns)
         row = self.get()['rows'][0]
         self.assertEqual(row['report_games'], row['games'])
         self.assertEqual(row['median_plies'], 19)

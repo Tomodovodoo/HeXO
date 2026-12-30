@@ -136,7 +136,7 @@ struct Broker {
  struct Event {Producer* producer;int game;RootEvent data;};
  std::deque<Event> events;RootEvent last_data,last_progress;std::string last_event;
  Broker(int q,int p,int merge,double latency):quantum(q),pending(p),merge_cells(merge),latency_ms(latency){
-  if(q<1 || q>128 || p<1 || p>4 || merge<0 || !std::isfinite(latency) || latency<0 || latency>20)
+  if(q<1 || q>128 || p<1 || p>64 || merge<0 || !std::isfinite(latency) || latency<0 || latency>20)
    throw std::runtime_error("Invalid native inference service limits");
   garbage.reserve(2);
  }

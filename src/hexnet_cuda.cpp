@@ -406,6 +406,24 @@ public:
  }
  ~Solo() override {close(nullptr);}
 };
+
+// What a caller holds: an engine and, once it has one, a second for its small batches. A flight's number tells whose it is.
+class Handle {
+ const std::unique_ptr<Engine> own;Handle* few=nullptr;int most=0;
+ Engine& of(int flight)const {return flight&1?*few->own:*own;}
+public:
+ explicit Handle(Engine* engine):own(engine){}
+ // Batches of up to `rows` go to `other`, which must outlive this one's flights.
+ void beside(Handle* other,int rows){few=other;most=rows;}
+ int submit(void* batch){
+  if(few && hxgp_rows(batch)<=most)if(const int id=few->own->submit(batch);id>=0)return 2*id+1;
+  const int id=own->submit(batch);return id<0?id:2*id;
+ }
+ bool ready(int flight){return of(flight).ready(flight/2);}
+ void wait(int flight){of(flight).wait(flight/2);}
+ void collect(int flight,bool decode){of(flight).collect(flight/2,decode);}
+ void stats(int64_t* out){own->stats(out);if(few){int64_t more[7];few->own->stats(more);for(int i=0;i<7;++i)out[i]+=more[i];}}
+};
 }
 
 extern "C" {
@@ -414,21 +432,24 @@ HX_API int64_t hxf_arena(int cells,int positions){return flat::Arena(cells,posit
 // `shape`: cells and threads of a convolution block, cells per thread and threads of a line block, cells to leave out on
 // every side of a crop.
 HX_API void* hxf_new(const void* image,uint64_t weights,const int64_t* offsets,int blocks,uint64_t arena,int cells,int positions,const int* shape,int device){
- try{return static_cast<flat::Engine*>(new flat::Flat(image,weights,offsets,blocks,arena,cells,positions,{shape[0],shape[1],shape[2],shape[3],shape[4]},device));}
+ try{return new flat::Handle(new flat::Flat(image,weights,offsets,blocks,arena,cells,positions,{shape[0],shape[1],shape[2],shape[3],shape[4]},device));}
  catch(const std::exception& e){gumbel::error=e.what();return nullptr;}}
 // An engine on hexnet_solo.cu, whose blocks take `shared` bytes of shared memory, for passes of at most `cells` cells.
 HX_API void* hxf_solo(const void* image,uint64_t weights,int cells,int shared,int inset,int device){
- try{return static_cast<flat::Engine*>(new flat::Solo(image,weights,cells,shared,inset,device));}
+ try{return new flat::Handle(new flat::Solo(image,weights,cells,shared,inset,device));}
  catch(const std::exception& e){gumbel::error=e.what();return nullptr;}}
-HX_API void hxf_free(void* p){delete static_cast<flat::Engine*>(p);}
+HX_API void hxf_free(void* p){delete static_cast<flat::Handle*>(p);}
+// Sends the batches of up to `rows` that `p` gets to the engine `few`, which stays the caller's and must live longer. Not while
+// flights are under way.
+HX_API void hxf_beside(void* p,void* few,int rows){static_cast<flat::Handle*>(p)->beside(static_cast<flat::Handle*>(few),rows);}
 // A flight id from 1; -1 when the kernels cannot take a row, leaving the batch untouched; 0 with the error set.
-HX_API int hxf_submit(void* p,void* batch){try{int id=static_cast<flat::Engine*>(p)->submit(batch);return id<0?-1:id+1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+HX_API int hxf_submit(void* p,void* batch){try{int id=static_cast<flat::Handle*>(p)->submit(batch);return id<0?-1:id+1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 // 1 when the flight's predictions have landed, 0 before, -1 with the error set.
-HX_API int hxf_ready(void* p,int flight){try{return static_cast<flat::Engine*>(p)->ready(flight-1);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
+HX_API int hxf_ready(void* p,int flight){try{return static_cast<flat::Handle*>(p)->ready(flight-1);}catch(const std::exception& e){gumbel::error=e.what();return -1;}}
 // Waits for the predictions without decoding them; 0 with the error set.
-HX_API int hxf_wait(void* p,int flight){try{static_cast<flat::Engine*>(p)->wait(flight-1);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+HX_API int hxf_wait(void* p,int flight){try{static_cast<flat::Handle*>(p)->wait(flight-1);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 // Waits, decodes into the batch (or, with decode 0, only waits) and releases the flight; 0 with the error set.
-HX_API int hxf_collect(void* p,int flight,int decode){try{static_cast<flat::Engine*>(p)->collect(flight-1,decode!=0);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+HX_API int hxf_collect(void* p,int flight,int decode){try{static_cast<flat::Handle*>(p)->collect(flight-1,decode!=0);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 // Batches, rows, crop cells, passes, then nanoseconds in submit, waiting and decoding.
-HX_API void hxf_stats(void* p,int64_t* out){static_cast<flat::Engine*>(p)->stats(out);}
+HX_API void hxf_stats(void* p,int64_t* out){static_cast<flat::Handle*>(p)->stats(out);}
 }

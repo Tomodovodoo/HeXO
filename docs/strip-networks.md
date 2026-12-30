@@ -31,8 +31,9 @@ What differs from HexNet:
 - Batch norms are frozen into scales and biases, so training and play compute the same function.
 - The heads predict five move distributions, the result, three averages of later search values, the error to expect, where stones will stand and the winning line. A search reads the first move distribution and the result; the others only shape the training.
 - `convert` turns a HexNet into the strip network with a margin of 8 that computes the same function, `keep` takes blocks and cells away, `grow` adds blocks and channels.
+- With `near` the network sees only the cells within `margin` steps of a stone, not the whole rectangle around them. The [solo engine](gpu-kernels.md#solo-engine) then computes 104,000 positions a second instead of 75,600 (margin 4, full batches). A network needs some training to play this way. After 6,000 steps from the released one it was not measurably weaker at equal simulations (-22 Elo [-109, 61], 31 pairs). It is not in use, because with the solo engine self-play waits for the processor and not for the GPU.
 
-`hexnet.load_model` reads both kinds. Self-play, matches, timed play and the play page take a strip checkpoint wherever they take a HexNet, and run it on the [flat engine](gpu-kernels.md#flat-engine). `python/export_web.py` writes the same two graphs for the browser.
+`hexnet.load_model` reads both kinds. Self-play, matches, timed play and the play page take a strip checkpoint wherever they take a HexNet, and run it on the [solo engine](gpu-kernels.md#solo-engine). `python/export_web.py` writes the same two graphs for the browser.
 
 ## Training
 
@@ -66,7 +67,7 @@ python python/strip_live.py --run runs/bubble --source runs/small/checkpoints/14
 python python/bubble.py train --run runs/bubble
 ```
 
-The first command, needed once, exports the strip network as `runs/bubble/checkpoints/strip/014500` and has every service of the run follow that variant (`live-variant.json`; `--variant` gives it another name). From then on `bubble.py train` starts `strip_live.py` as the learner. It works in phases: the actors play until their new searched positions, each used `samples_per_row` times, pay for the next `check` steps (1,000); then they leave the GPU, the learner trains for some minutes, exports the averaged weights as the next checkpoint and hands the GPU back. The evaluator, the dashboard and the actors treat it like any other. The learning rate falls over a cycle of `steps`, by default ten phases.
+The first command, needed once, exports the strip network as `runs/bubble/checkpoints/strip/014500` and has every service of the run follow that variant (`live-variant.json`; `--variant` gives it another name). From then on `bubble.py train` starts `strip_live.py` as the learner. It works in phases: once the actors' new searched positions, each used `samples_per_row` times, pay for the next `check` steps (1,000), the learner trains for two or three minutes and exports the averaged weights as the next checkpoint. The evaluator, the dashboard and the actors treat it like any other. The actors go on meanwhile, because sharing the GPU gives more than taking turns: on an RTX 3070 Ti the learner trains 4,500 to 5,700 positions a second while an actor makes 390 to 450 placements a second instead of 540 to 600. The learning rate falls over a cycle of `steps`, by default ten phases.
 
 `runs/bubble/strip` holds the training state, the store and the settings; every phase reads `config.json` there when it starts. Games from before the switch stay out of the store. To train on other games as well, pack them into `runs/bubble/strip/store` with `replay.py` before the first command.
 

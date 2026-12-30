@@ -1,12 +1,12 @@
 """The learner of a training run whose network is a strip network (hexnet2), in phases.
 
     python strip_live.py --run RUN --source CHECKPOINT --phases 0    once
-    python strip_live.py --run RUN --actors N                        from then on, as bubble.py train does
+    python strip_live.py --run RUN                                   from then on, as bubble.py train does
 
-While the actors play, it packs their new shards into a store. Once the positions they searched since the last phase pay
-for the steps of another, each used the run's `samples_per_row` times, it has them leave the GPU and strip_learn trains on
-until its next check, `check` steps on. The averaged weights become checkpoints/<variant>/<step>, which the evaluator rates
-like any other. The learning rate follows a cosine over a cycle of `steps`, which is many phases long.
+It packs the actors' new shards into a store. Once the positions they searched since the last phase pay for the steps of
+another, each used the run's `samples_per_row` times, strip_learn trains on until its next check, `check` steps on. The
+actors go on meanwhile and share the GPU. The averaged weights become checkpoints/<variant>/<step>, which the evaluator
+rates like any other. The learning rate follows a cosine over a cycle of `steps`, which is many phases long.
 
 RUN/strip is a run of strip_learn: the settings (config.json, read again for every phase), the training state and the
 store. live.json counts the searched positions that earlier phases used. The first call makes it from a strip network that
@@ -26,7 +26,7 @@ import torch
 from bubble import strip_run
 import dense_config
 from dense_data import shard_dirs
-from dense_learn import PhaseHeartbeat, STATUS_SECONDS, await_actors, checkpoints, status_path
+from dense_learn import PhaseHeartbeat, STATUS_SECONDS, checkpoints, status_path
 import hexnet
 import hexnet2
 from legacy.train import write_json
@@ -120,7 +120,6 @@ def main():
     p.add_argument('--run', type=Path, required=True)
     p.add_argument('--source', type=Path, help='the strip network that a run without RUN/strip starts from')
     p.add_argument('--variant', default='strip', help='the name that its checkpoints then get')
-    p.add_argument('--actors', type=int, default=0, help='workers that have to leave the GPU before a phase')
     p.add_argument('--phases', type=int, default=math.inf, help='leave after so many (default: never)')
     args = p.parse_args()
     run = args.run
@@ -141,7 +140,7 @@ def main():
         told = time.monotonic()
         defaults = dict(samples_per_second=0., phase_waiting=[], error=None)
         status.write(**dict(defaults, stage=stage, variant=variant, step=step, last_export_step=exported, rows_available=rows,
-                            backlog_rows=rows-used, phase_rows=need, phase_request=request, phase_actors=args.actors,
+                            backlog_rows=rows-used, phase_rows=need, phase_request=request, phase_actors=0,
                             samples_per_row=per_row*(used+share*need)/max(rows, 1), samples_per_row_target=per_row,
                             vram=hexnet.vram(), **fields))
     dense_config.log_event(run, 'learner', 'info', f'{variant} strip learner started at step {step}', variant=variant, step=step)
@@ -161,9 +160,7 @@ def main():
                 say('phase-idle')
                 time.sleep(POLL_SECONDS)
                 continue
-            request = f'{os.getpid()}:{time.time_ns()}'
-            if args.actors:
-                await_actors(run, args.actors, variant, request, lambda waiting: say('waiting-for-actors', phase_waiting=waiting))
+            request = f'{os.getpid()}:{time.time_ns()}'    # keeps the heartbeat going through the phase
             say('training')
             learner, end = Learner(run, variant, config.device), step+left
 
