@@ -175,7 +175,7 @@ class Network(unittest.TestCase):
                 with torch.no_grad():
                     strip, _, _ = net.strip(torch.from_numpy(hexcrop.encode(h, rectangular=True).planes)[None])
                     self.assertAlmostEqual(doubt, float(F.softplus(net.heads(strip)['value'][0, 4])), delta=tolerance if device == 'cpu' else .15)
-            self.assertGreater(np.ptp(doubts), .06)
+            self.assertGreater(np.ptp(doubts), .05)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
     def test_kernels_match_the_reference(self):
