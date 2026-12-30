@@ -258,11 +258,11 @@ struct Loop {
  void observe(Tree& t,const gumbel::Path& path){
   const size_t i=t.state->evidence_game;if(pool.games[i]->game!=t.state || pool.games[i]->stopped)return;
   auto& f=frontiers[i];double relevance=1;for(auto& v:pool.games[i]->views)if(v.tree.get()==&t){relevance=v.relevance;break;}
-  double share=1;for(auto [parent,index]:path.edges)if(!parent->blind)share*=std::max(.001,parent->state(index).prior);   // a single reply is certain
-  double forcing=1+std::min(size_t(8),path.own.size()+path.threats.size());
+  double share=1;for(const auto& p:path.edges)if(!p.node->blind)share*=std::max(.001,p.edge().prior);   // a single reply is certain
+  double forcing=1+std::min(size_t(8),path.own.size()+path.threats.size());t.renew(*path.leaf);
   f.offer(path.leaf->shared_from_this(),path.history,std::max(.0001,relevance*share)*forcing,std::abs(path.leaf->q-path.leaf->value),
    t.tactics?int(!path.own.empty() || path.threats.empty()):-1);
-  for(auto [parent,index]:path.edges)if(parent->exact_winner>=0 && parent->stones<=int(path.history.size()))f.remember(std::vector<Cell>(path.history.begin(),path.history.begin()+parent->stones),*parent);
+  for(const auto& p:path.edges)if(p.node->exact_winner>=0 && p.node->stones<=int(path.history.size()))f.remember(std::vector<Cell>(path.history.begin(),path.history.begin()+p.node->stones),*p.node);
  }
  std::string context(size_t i,const Task& task){
   auto start=Clock::now();auto& f=frontiers[i];std::string text="{\"history\":";
@@ -538,7 +538,9 @@ struct Loop {
    auto start=Clock::now();++ticks;settle();
   admit_endpoints();
   for(size_t i=0;i<pool.games.size();++i){auto& o=*pool.games[i];if(o.stopped)continue;
-   for(auto& v:o.views)if(v.active && v.tree->root->expanded)frontiers[i].offer(v.tree->root,v.history,v.relevance,std::abs(v.tree->root->q-v.tree->root->value),-1,&v.tree->board);
+   for(auto& v:o.views)if(auto& root=v.tree->root;v.active && root->expanded){
+    v.tree->renew(*root);frontiers[i].offer(root,v.history,v.relevance,std::abs(root->q-root->value),-1,&v.tree->board);
+   }
   }
   if(load*std::exp(-std::chrono::duration<double>(start-marked).count()/.1)<=budget)admit();
   else{std::lock_guard lock(mutex);if(!stopping && enabled)publish({},Owner,OwnerExits);}
