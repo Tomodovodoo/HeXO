@@ -5,13 +5,13 @@ complete turn (go nodes) uniformly from `nodes`, and with probability `book_frac
 live book's training openings (dense_selfplay.BookStarts, without the actors' training-start pool, whose positions
 come from the evaluator's games against Six), played in a random orientation as a forced prefix without rows, the
 episode recording origin 'book' and `book` as actor book games do. The trained model searches every one of its
-placements for `sims` simulations with `root_samples` (a transposition graph and the actors' tactics), the games'
-searches batched together, and plays the highest improved policy, except that its first exponential(`random_plies`)
-own placements are sampled from that policy, so games against a near-deterministic engine differ. `engines` engine
-processes answer the waiting games' turns in parallel (each a share of the games, one at a time) while the model
-searches. A game ends at six in a
-row, at max_plies (cap), or when a placement or one of the model's searches no longer fits the largest crop (span);
-a game the engine fails is dropped. Sparring starts once the run has a checkpoint.
+placements for `sims` simulations with `root_samples` (a transposition graph with the actors' tactics and
+dense_config.SEARCH settings), the games' searches batched together, and plays the highest improved policy, except
+that its first exponential(`random_plies`) own placements are sampled from that policy, so games against a
+near-deterministic engine differ. `engines` engine processes answer the waiting games' turns in parallel (each a
+share of the games, one at a time) while the model searches. A game ends at six in a row, at max_plies (cap), or when
+a placement or one of the model's searches no longer fits the largest crop (span); a game the engine fails is
+dropped. Sparring starts once the run has a checkpoint.
 
 Output. Every `shard_games` finished games form a shard of origin 'actor' (dense_data) whose episodes record the
 engine as `opponent` (`name`). The model's placements are full searches with their improved policy. The engine's
@@ -220,8 +220,9 @@ class Sparring:
     def search(self, matches):
         """The model's search results at the current placement of each of `matches` (one shared model)."""
         model, actor = matches[0].model, self.config.actor
+        options = dense_config.search_options(actor)
         trees = [NeuralSearch(model.evaluator, model.sha, [tuple(m) for m in match.moves], match.seed+len(match.moves),
-                              model.cache, actor.tactics, graph=True) for match in matches]
+                              model.cache, actor.tactics, graph=True, **options) for match in matches]
         try:
             return SearchCoordinator(model.evaluator, model.sha, model.cache).search_many(
                 trees, self.s.sims, self.s.root_samples, actor.leaf_batch)

@@ -5,6 +5,7 @@ Prepare on CPU, then run one guarded live mode at a time:
   python tools/profile_evaluator.py prepare --run /path/to/runs/dense-v1
   python tools/profile_evaluator.py live --kernels reference
   python tools/profile_evaluator.py live --kernels fused
+  python tools/profile_evaluator.py live --kernels flat
 """
 
 import argparse
@@ -110,7 +111,7 @@ def live(args):
             raise ValueError(f'Checkpoint changed: {checkpoint}')
     if sha(run/'config.json') != frozen['run_config_sha256']:
         raise ValueError('Run configuration changed since preparation')
-    config = dense_eval.kernel_config(dense_config.load(run), args.kernels)
+    config = dense_eval.kernel_config(dense_config.load(run), 'fused' if args.kernels == 'flat' else args.kernels)
     settings = dense_config.section('evaluation', frozen['settings'])
     if config.actor.leaf_batch != frozen['actor_leaf_batch'] or settings.pool_games != 64:
         raise ValueError('Frozen evaluator settings do not match the 64-slot benchmark')
@@ -141,6 +142,8 @@ def live(args):
 
         for model in models:
             evaluator = model.evaluator
+            if args.kernels != 'flat':
+                evaluator.flat = None   # measure the network's modules
             predict = evaluator.predict
 
             def traced_predict(x, predict=predict):
@@ -240,7 +243,7 @@ def main():
     parser.add_argument('action', choices=('prepare', 'live'))
     parser.add_argument('--run', type=Path)
     parser.add_argument('--references', type=Path, default=ROOT/'artifacts/gpu-kernels/inputs.json')
-    parser.add_argument('--kernels', choices=('reference', 'fused'), default='reference')
+    parser.add_argument('--kernels', choices=('reference', 'fused', 'flat'), default='reference')
     parser.add_argument('--output', type=Path, default=ROOT/'artifacts/evaluator-profile')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()

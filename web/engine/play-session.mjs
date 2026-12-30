@@ -221,7 +221,7 @@ export class BrowserSession extends OfflineSession {
     const entry = this.entries.get(spec.engine), budget = spec.budget || {};
     // A Bubble or Six budget in time keeps its own evaluations (python/play.py search_key).
     const search = formKind(entry) && budget.ms ? `~ms${budget.ms}` : '';
-    const protocol = formKind(entry) === 'bubble' ? '~hybrid-frontier-v1' : '';
+    const protocol = formKind(entry) === 'bubble' ? '~hybrid-frontier-v2' : '';
     return [spec.engine, spec.checkpoint, (entry?.version || '') + protocol + search, entry?.models?.[spec.checkpoint ?? ''] ?? ''].join('|');
   }
   cacheKey(history, spec) { return `${this.engineKey(spec)}|${JSON.stringify(spec.budget)}|${position(history)}`; }
@@ -266,19 +266,25 @@ export class BrowserSession extends OfflineSession {
     const turns = review(this.history, (h, ply) => this.withProofs(h, this.lookupAt(ply === undefined ? position(h) : positions[ply], spec, true)), winner);
     return this.studied = {sig, proofs: this.proofs, records: this.records, evaluations, review: turns};
   }
-  state() {
-    const board = this.native.game(this.history), {player, remaining} = board, winner = board.winner >= 0 ? board.winner : this.outcome?.winner ?? -1;
-    const {evaluations, review: turns} = this.study(winner);
-    return {instance: `browser:${this.id}`, revision: this.revision, study: copy(this.tree), history: copy(this.history), player, remaining, winner,
-      paused: this.paused, seats: copy(this.seats), analysis: copy(this.analysis), engines: [...this.entries.values()], match: this.match,
-      clock: this.clockNow(), clock_spec: this.control(), outcome: this.outcome, saved_game: this.saved_game, models_folder: null, notice: this.notice, importing: this.importing, storage: {persistent: !!this.storage.db, error: this.storageError},
-      book: {available: !!this.bookData, ...this.book, count: this.bookData?.nodes.length, on_policy: this.bookData?.pool('wide').length, refreshed_by: this.bookData?.data.refreshed_by},
-      evaluations, stale: Object.keys(evaluations).map(Number).filter(ply => this.stale(evaluations[ply], ply)), review: turns,
-      review_preset: this.reviewSpec()?.preset ?? null,
-      jobs: this.jobs.filter(j => !j.controller.signal.aborted).map((job) => {
+  /** Progress messages change only jobs and the clock. The mounted page reads
+   * them once per animation frame, even when both workers report together. */
+  onprogress() { this.onchange(this.state()); }
+  progressState() {
+    return {instance: `browser:${this.id}`, revision: this.revision, clock: this.clockNow(),
+      jobs: this.jobs.filter(j => !j.controller.signal.aborted).map(job => {
         const {id, kind, status, done, total, error, history, side, live} = job;
         return {id, kind, status, done, total, error, ply: history.length, side, live: status === 'running' ? live : undefined, stage: status === 'queued' ? this.waiting(job) ?? job.stage : job.stage};
       })};
+  }
+  state() {
+    const board = this.native.game(this.history), {player, remaining} = board, winner = board.winner >= 0 ? board.winner : this.outcome?.winner ?? -1;
+    const {evaluations, review: turns} = this.study(winner);
+    return {...this.progressState(), study: copy(this.tree), history: copy(this.history), player, remaining, winner,
+      paused: this.paused, seats: copy(this.seats), analysis: copy(this.analysis), engines: [...this.entries.values()], match: this.match,
+      clock_spec: this.control(), outcome: this.outcome, saved_game: this.saved_game, models_folder: null, notice: this.notice, importing: this.importing, storage: {persistent: !!this.storage.db, error: this.storageError},
+      book: {available: !!this.bookData, ...this.book, count: this.bookData?.nodes.length, on_policy: this.bookData?.onPolicy, refreshed_by: this.bookData?.data.refreshed_by},
+      evaluations, stale: Object.keys(evaluations).map(Number).filter(ply => this.stale(evaluations[ply], ply)), review: turns,
+      review_preset: this.reviewSpec()?.preset ?? null};
   }
   static handles(path) { path = path.replace(/^\/study/, ''); return path === '/variation' || OfflineSession.handles(path) || ['/storage', '/openings', '/clock'].some(p => path === p || path.startsWith(p + '/')); }
   answer(path, body = {}) {
@@ -771,7 +777,7 @@ export class BrowserSession extends OfflineSession {
     const history = job.kind === 'review' ? job.history.slice(0, job.plies[job.cursor]) : job.history;
     try {
       const adapter = this.adapterOf(job);
-      await abortable(adapter.ready?.((f, stage) => { job.done = f * .1; job.stage = stageText(stage); this.onchange(this.state()); }, job.spec.checkpoint), signal);
+      await abortable(adapter.ready?.((f, stage) => { job.done = f * .1; job.stage = stageText(stage); this.onprogress(); }, job.spec.checkpoint), signal);
       if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
       job.stage = stageText(null);
       if (job.kind === 'move') this.runClock(true);
@@ -796,7 +802,7 @@ export class BrowserSession extends OfflineSession {
           replay: job.kind === 'move' || !budget.solver_nodes ? [] : this.proofs.replay(history),
           progress: (f, live, stage, placed) => {
             job.done = job.kind === 'review' ? job.cursor + f : .1 + .9 * f; job.stage = stageText(stage); if (live && job.kind !== 'review') job.live = live;
-            if (placed && job.kind === 'move') this.place(job, placed); else this.onchange(this.state());
+            if (placed && job.kind === 'move') this.place(job, placed); else this.onprogress();
           }});
       } catch (e) { if (!timeout) throw e; }
       clearTimeout(timer);
@@ -955,7 +961,7 @@ export class BrowserSession extends OfflineSession {
       }
       let data, type = 'application/json';
       if (path === '/state' && method === 'GET' && q.has('since') && +q.get('since') === this.revision) {
-        const state = this.state(); data = {instance: state.instance, revision: state.revision, jobs: state.jobs, clock: state.clock};
+        data = this.progressState();
       } else if (path === '/matches' && method === 'GET') data = {matches: await this.catalogue()};
       else if (path === '/matches/game') { data = await this.savedReplay(q.get('batch'), q.get('game')); if (q.get('format') === 'htttx') { const tree = new Study(data.study); tree.capture(data.history); data = writeV2(tree.record(h => data.records?.findLast(r => r.position === position(h)))).text; type = 'text/plain'; } }
       else if (path === '/matches/open') { await this.openGame(body.batch, body.game); data = {url: `?study=1&batch=${encodeURIComponent(body.batch)}&game=${body.game}`}; }

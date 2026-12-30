@@ -70,7 +70,7 @@ STATUS_SECONDS = 2.
 CHAMPION = 'champion'  # the symbolic base of a variant, bound to the champion when its comparison starts
 # The PROTOCOL fields of one side's search, which a variant may override; max_plies, opening_suite, seal_ms
 # and opening_book belong to the game.
-SIDE = ('sims', 'root_samples', 'tactics', 'search_graph', 'search_choice', 'q_range_floor', 'solver_root_nodes', 'solver_finalists', 'solver_finalist_nodes',
+SIDE = ('sims', 'root_samples', 'tactics', 'search_graph', 'search_choice', *dense_config.SEARCH, 'solver_root_nodes', 'solver_finalists', 'solver_finalist_nodes',
         'solver_threat_nodes', 'solver_defence', 'solver_defence_candidates')
 REMATCH_SPRT_LIMIT = 2    # a continued champion SPRT stops at this many times sprt_max_games
 SETTLE_GAMES = 64         # direct games a settlement needs to promote; a smaller sprt_min_games applies instead
@@ -91,27 +91,26 @@ class MatchGame:
     graph search per colour. A model playing both colours with one graph setting shares one tree, searched with the
     first such colour's tactics. choices, one value or a pair, selects the final move per colour; 'policy'
     takes the largest improved policy at unproven roots. Exact roots keep their shortest win or longest resistance.
-    floors, one value or a pair, is each colour's q_range_floor (neural_search); colours share a tree only when
-    their graph and floor settings agree."""
+    options, one dict or a pair, are each colour's further tree settings (dense_config.search_options); colours share
+    a tree only when their graph and options agree."""
 
     def __init__(self, sides, opening, seed, sims, samples, tactics, max_plies, record, seal=None, seal_ms=0,
-                 solvers=(None, None), anchor=SEAL, graphs=False, choices='policy', floors=0.):
+                 solvers=(None, None), anchor=SEAL, graphs=False, choices='policy', options={}):
         self.sides, self.max_plies, self.seal, self.seal_ms, self.record = sides, max_plies, seal, seal_ms, record
         self.anchor = anchor
         self.solvers = solvers
         self.reason, self.error = None, None
         per = lambda value: tuple(value) if isinstance(value, (tuple, list)) else (value, value)
         self.budgets, self.sample_counts, tactics, self.graphs = per(sims), per(samples), per(tactics), per(graphs)
-        self.choices, self.floors = per(choices), per(floors)
+        self.choices, self.options = per(choices), per(options)
         self.game, self.moves = Game([tuple(m) for m in opening]), [list(m) for m in opening]
         self.trees = {}
-        for colour, side in enumerate(sides):
-            key = id(side), self.graphs[colour], self.floors[colour]
+        self.keys = [(id(side), self.graphs[c], *sorted(self.options[c].items())) for c, side in enumerate(sides)]
+        for colour, (side, key) in enumerate(zip(sides, self.keys)):
             if side != self.anchor and key not in self.trees:
                 args = [tuple(m) for m in opening], seed*2+colour, tactics[colour]
-                options = {k: v for k, v in dict(graph=self.graphs[colour], q_range_floor=self.floors[colour]).items()
-                           if v}
-                self.trees[key] = side.tree(*args, **options)
+                graph = dict(graph=True) if self.graphs[colour] else {}
+                self.trees[key] = side.tree(*args, **graph, **self.options[colour])
         try:
             self.seal_turns()
         except Exception as error:
@@ -133,7 +132,7 @@ class MatchGame:
 
     @property
     def tree(self):
-        return self.trees[id(self.model), self.graphs[self.game.player], self.floors[self.game.player]]
+        return self.trees[self.keys[self.game.player]]
 
     @property
     def solver(self):
@@ -191,7 +190,7 @@ class MatchGame:
 def play(games, leaf_batch, heartbeat=lambda finished: None, schedule=None):
     """Run MatchGames to completion in one engine; returns their records in input order. heartbeat(records of
     the finished games, in finishing order) is called after every engine step."""
-    engine, records = Engine(leaf_batch, schedule=schedule), {}
+    engine, records = Engine(leaf_batch, schedule=schedule, native_feed=True, native_packing=True), {}
     try:
         for game in games:
             if game.over():
@@ -244,7 +243,7 @@ def paired_games(challenger, rival, games, label, config, settings, seal, book, 
                                  dict(record, pair=pair, seed=seed, opening=[list(m) for m in opening], challenger_color=colour),
                                  seal, settings.seal_ms, [Budgets.of(s) for s in search], anchor_name(settings),
                                  [s.search_graph for s in search], choices=[s.search_choice for s in search],
-                                 floors=[s.q_range_floor for s in search]))
+                                 options=[dense_config.search_options(s) for s in search]))
     return out
 
 
@@ -817,7 +816,8 @@ class Pool:
     releases the games still in flight, which are discarded."""
 
     def __init__(self, leaf_batch, schedule=None):
-        self.engine, self.games, self.ready = Engine(leaf_batch, schedule=schedule), {}, []
+        self.engine = Engine(leaf_batch, schedule=schedule, native_feed=True, native_packing=True)
+        self.games, self.ready = {}, []
         self.started = time.perf_counter()
 
     def solver(self):
@@ -833,9 +833,7 @@ class Pool:
 
     def synchronize(self):
         """Finish queued GPU work without collecting predictions or advancing any game."""
-        for _, _, _, handle in self.engine.inflight:
-            if handle[2] is not None:
-                handle[2].synchronize()
+        self.engine.synchronize_inflight()
 
     def add(self, lane, games):
         for game in games:
@@ -1158,7 +1156,8 @@ class Evaluator:
         Status shows the session's pairing from its first pass. When auxiliary is supplied, free slots
         may launch independent idle lanes up to two poolfuls per session; admissions stop for higher-priority work,
         but every launched colour pair still drains and is persisted."""
-        pool, waiting, added, failed = Pool(self.config.actor.leaf_batch, Schedule.of(self.settings)), {}, {}, {}
+        pool = Pool(self.config.actor.leaf_batch, Schedule.of(self.settings))
+        waiting, added, failed = {}, {}, {}
         placed, completed, shown_completed = 0, 0, 0
         gate_at, gate_open, miss, miss_at, checked_at = -float('inf'), False, None, 0., -float('inf')
         start, wall = self.pacer.clock(), time.time()
@@ -2285,7 +2284,7 @@ def calibrate(args):
     samples = min(settings.root_samples, args.sims)
     games = [MatchGame([model, model], e['moves'], k, args.sims, samples, settings.tactics, len(e['moves'])+args.extra,
                        dict(index=k), graphs=settings.search_graph, choices=settings.search_choice,
-                       floors=settings.q_range_floor) for k, e in enumerate(chosen)]
+                       options=dense_config.search_options(settings)) for k, e in enumerate(chosen)]
     started = time.perf_counter()
     records = play(games, config.actor.leaf_batch)
     methods = ['masked', 'root']+[f'td{lam:g}' for lam in args.lambdas]

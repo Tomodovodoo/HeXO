@@ -432,24 +432,18 @@ class TimedClocks(unittest.TestCase):
                                             solver=dict(enabled=False))), encoding='utf-8')
             self.assertIsNone(side_settings(path)['search']['max_simulations'])
             from timed_engine import TimedEngine
-            for search, solver in ((dict(hybrid_scheduler=True), {}), ({}, dict(nodes=512)), ({}, dict(leaf=True))):
+            for search, solver in ((dict(hybrid_scheduler=True), {}), ({}, dict(nodes=512)), ({}, dict(workers=4))):
                 path.write_text(json.dumps(dict(search=search, solver=solver)), encoding='utf-8')
                 with self.assertRaisesRegex(ValueError, 'Unsupported'):
                     side_settings(path)
                 with self.assertRaisesRegex(ValueError, 'Unsupported'):
                     TimedEngine(dict(kind='bubble', search=search, solver=solver))
-            path.write_text(json.dumps(dict(solver=dict(workers=12, budget=.1))), encoding='utf-8')
-            self.assertEqual(side_settings(path)['solver'], dict(workers=12, budget=.1))
-            for search, solver in ((dict(enabled=False), dict(workers=12)), ({}, dict(enabled=False, budget=.1))):
-                path.write_text(json.dumps(dict(search=search, solver=solver)), encoding='utf-8')
-                with self.assertRaisesRegex(ValueError, 'searching turns'):
+            path.write_text(json.dumps(dict(search=dict(threat_nodes=0, views=4))), encoding='utf-8')
+            self.assertEqual(side_settings(path)['search'], dict(threat_nodes=0, views=4))
+            for search in (dict(threat_nodes=-1), dict(views=0), dict(pass_simulations=1)):
+                path.write_text(json.dumps(dict(search=search)), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'search'):
                     side_settings(path)
-            for solver in (dict(budget=0), dict(budget=1.5), dict(workers=0)):
-                path.write_text(json.dumps(dict(solver=solver)), encoding='utf-8')
-                with self.assertRaisesRegex(ValueError, 'solver'):
-                    side_settings(path)
-            with self.assertRaisesRegex(ValueError, 'searching turns'):
-                TimedEngine(dict(kind='bubble', search=dict(enabled=False), solver=dict(workers=4)))
             path.write_text(json.dumps(dict(search=dict(native_feed=True))), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'Unsupported search'):
                 side_settings(path)
@@ -682,7 +676,7 @@ class TimedClocks(unittest.TestCase):
             (match.directory/'spec.json').write_text(json.dumps(spec), encoding='utf-8')
             restored = Match.restore(match.directory)
             try:
-                current = dict(kind='bubble', search=dict(max_simulations=64), solver=dict(enabled=True, workers=4))
+                current = dict(kind='bubble', search=dict(max_simulations=64), solver=dict(enabled=True))
                 self.assertEqual(restored.specification['players'], dict(cross=dict(kind='drip'), circle=current))
                 self.assertEqual(restored.specification['identities'],
                                  [dict(checkpoint='drip', engine_options=dict(kind='drip')),

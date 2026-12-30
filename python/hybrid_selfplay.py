@@ -1,9 +1,15 @@
 """Hybrid-scheduler self-play: played roots through persistent native graph owners and one GPU queue."""
 from collections import deque
+import time
 import numpy as np
-from hybrid_scheduler import SearchPool, InferenceService, ProofWorkers
+from dense_config import search_options
+from hybrid_scheduler import SearchPool, InferenceService
 from dense_selfplay import record_network_values
-from neural_search import checked, native
+
+PENDING = 8, 4    # evaluations that a full and a cheap search may have pending within a halving round
+PACKETS = 12      # packets of positions that a search thread may have under way
+FLIGHTS = 3       # batches under way
+COUNT_SECONDS = 1.    # between two readings of the service's counters
 
 
 def label_prefixes(game, prefixes):
@@ -42,126 +48,17 @@ def label_prefixes(game, prefixes):
             pending.append((ply-1,exact,bound+1 if bound>0 else 0,[game.moves[ply-1]]))
 
 
-def processor_times():
-    """(busy, total) seconds summed over every logical processor since boot, or None where unreadable.
-
-    Windows reads GetSystemTimes, Linux /proc/stat. The difference of two
-    readings gives the machine's busy share over that span, all processes included.
-    """
-    import os
-    if os.name == 'nt':
-        import ctypes as C
-        idle, kernel, user = C.c_uint64(), C.c_uint64(), C.c_uint64()
-        if not C.windll.kernel32.GetSystemTimes(C.byref(idle), C.byref(kernel), C.byref(user)):
-            return None
-        return (kernel.value+user.value-idle.value)/1e7, (kernel.value+user.value)/1e7
-    try:
-        with open('/proc/stat') as f:
-            # user nice system idle iowait irq softirq steal; guest time is already inside user and nice.
-            ticks = [int(v) for v in f.readline().split()[1:9]]
-    except (OSError, ValueError):
-        return None
-    hz = os.sysconf('SC_CLK_TCK')
-    return (sum(ticks)-ticks[3]-ticks[4])/hz, sum(ticks)/hz
-
-
-class ProofSizer:
-    """Serving proof workers sized so the GPU is fed first and spare CPU proves second.
-
-    Each `observe` after `window` seconds differences the service's supply
-    clocks over the window. `starved` is the share of the window in which a
-    batch slot was free and no row was ready, `backlog` the share in which
-    every slot was in flight with rows waiting, `proof_busy` the mean number
-    of workers holding a job, `machine` the busy share of all logical
-    processors from `processors()`, reported only. Starvation above `starved`
-    parks a quarter of the serving workers, at least one, never below `floor`.
-    Starvation below `fed`, with backlog of at least `queued` or at least
-    `rows` ready rows at the window's end, wakes one, never above the pool.
-    Anything between holds. A change starts a new window and the next comes no
-    sooner than the hold, `dwell` seconds. A change against the direction of
-    the last one, within `flip` seconds after its hold ended, doubles the hold
-    up to `longest`; any other change resets it. A floor at the pool size fixes the count.
-    Parked workers keep their solver tables. `reset` discards the window in
-    progress, as after a pause. `summary` reports the count, its changes as
-    (seconds since start, count), the current hold and the last full window.
-    """
-    def __init__(self, service, workers, floor, *, window=5., dwell=10., flip=60., longest=160., starved=.2, fed=.05,
-                 queued=.5, rows=128, processors=processor_times):
-        self.service, self.workers, self.processors = service, workers, processors
-        self.ceiling = workers.stats()['workers']
-        self.floor = max(1, min(floor, self.ceiling))
-        self.window, self.dwell, self.flip, self.longest = window, dwell, flip, longest
-        self.starved, self.fed, self.queued, self.rows = starved, fed, queued, rows
-        self.serving, self.changes, self.changed, self.direction, self.hold = self.ceiling, 0, None, 0, dwell
-        self.history, self.last = deque(maxlen=64), {}
-        self.reset()
-        self.origin = self.start['now']
-
-    def clocks(self):
-        clocks = dict(self.service.supply(), proof_service=self.workers.stats()['worker_service_ms']/1e3)
-        times = self.processors()
-        clocks['machine_busy'], clocks['machine_total'] = times if times else (None, None)
-        return clocks
-
-    def reset(self):
-        self.start = self.clocks()
-
-    def observe(self):
-        """Read the clocks; at the end of a window record it and resize at most once."""
-        now = self.clocks()
-        span = now['now']-self.start['now']
-        if span < self.window:
-            return
-        d = {k: now[k]-self.start[k] for k in ('starved', 'unflown', 'backlog', 'producer_wall', 'producer_wait',
-                                                'producer_cpu', 'proof_service')}
-        busy = d['producer_wall']-d['producer_wait']
-        known = now['machine_total'] is not None and self.start['machine_total'] is not None
-        total = now['machine_total']-self.start['machine_total'] if known else 0
-        self.last = dict(seconds=span, starved=d['starved']/span, unflown=d['unflown']/span, backlog=d['backlog']/span,
-                         machine=(now['machine_busy']-self.start['machine_busy'])/total if total > 0 else None,
-                         ready_rows=now['ready_rows'], oldest_ready_ms=now['oldest_ready_s']*1e3,
-                         producer_busy=busy/d['producer_wall'] if d['producer_wall'] > 0 else None,
-                         producer_cpu=d['producer_cpu']/busy if busy > 0 else None,
-                         proof_busy=d['proof_service']/span)
-        self.start = now
-        if self.changed is not None and now['now']-self.changed < self.hold:
-            return
-        w, count = self.last, self.serving
-        if w['starved'] > self.starved:
-            count = max(self.floor, count-max(1, count//4))
-        elif w['starved'] < self.fed and (w['backlog'] >= self.queued or w['ready_rows'] >= self.rows):
-            count = min(self.ceiling, count+1)
-        if count != self.serving:
-            direction = 1 if count > self.serving else -1
-            reversal = direction == -self.direction and now['now']-self.changed < self.hold+self.flip
-            self.hold = min(self.longest, 2*self.hold) if reversal else self.dwell
-            self.workers.serve(count)
-            self.serving, self.changed, self.direction = count, now['now'], direction
-            self.changes += 1
-            self.history.append((round(now['now']-self.origin, 1), count))
-
-    def summary(self):
-        return dict(serving=self.serving, floor=self.floor, ceiling=self.ceiling, changes=self.changes,
-                    hold=self.hold, history=list(self.history), window=dict(self.last))
-
-
 class HybridGames:
-    """Replenishable fixed-model slots with native graph ownership and proof retirement.
+    """Replenishable fixed-model slots with native graph ownership.
 
     `step` exposes a finished game only after every one of its model owners has
-    returned final fresh work. Dynamic mode attaches frozen checkpoints while
+    retired its graph. Dynamic mode attaches frozen checkpoints while
     older games continue; fixed cohorts retain their original model set.
     In dynamic mode `producers` bounds producer threads plus host workers, and
     each model's slots are split over `model_producers` independent producers.
-    Up to `proof_workers` native proof workers serve every producer's live games;
-    a ProofSizer serves between `proof_floor` (default: all of them) and all, from
-    inference starvation. `proof_budget` caps each graph owner's share of time in
-    proof work (ProofLoop owner_budget), and `proof_stamps` lets the proof loops
-    reuse the solver's stamps (ProofLoop stamps).
     """
     def __init__(self, games, *, producers=4, quantum=64, views=8, depth=8, cache=8192,
-                 batch_size=128, slice_ms=8, proof_workers=0, proof_package=None, ms=0, progress=None,
-                 dynamic=False, model_producers=1, proof_budget=1., proof_stamps=False, proof_floor=None):
+                 batch_size=128, ms=0, progress=None, dynamic=False, model_producers=1):
         if not games or any(not g.hybrid for g in games) or producers<1:
             raise ValueError('A nonempty cohort of hybrid games is required')
         if not 1<=model_producers<=producers:
@@ -173,22 +70,17 @@ class HybridGames:
             raise ValueError('At most sixteen frozen models can share a native service')
         self.slot_models = [set(g.trees) for g in games]
         self.views, self.ms, self.progress = views, ms, progress
-        self.pools, self.mapping, self.lookup, self.proof_loops = [], {}, {}, []
+        self.pools, self.mapping, self.lookup = [], {}, {}
         self.epochs, self.finished, self.closing, self.warming = {}, set(), {}, {}
-        self.service, self.receipt, self.sizer = None, None, None
-        self.proof_floor = proof_workers if proof_floor is None else proof_floor
+        self.service, self.receipt = None, None
         self.dynamic = dynamic
         self.batch_size = batch_size
         self.groups, self.idle, self.waiting, self.unbound = {}, {}, set(), set()
-        self.archived_proofs, self.archived_stats = deque(maxlen=512), deque(maxlen=512)
         self.detached = []  # producers' pools detached from the service, awaiting native reclamation
         self.options = dict(quantum=quantum,views=views,depth=depth,work=quantum,cache=cache,
                             workers=max(1,producers//len(self.models)))
         self.host_budget = min(16,producers if dynamic else max(producers,len(self.models)))
         self.split = min(model_producers,len(self.games))
-        self.proof_workers = ProofWorkers(proof_package,workers=proof_workers) if proof_workers else None
-        self.proof_options = dict(slice_ms=slice_ms,table_mb=4,shared=self.proof_workers,owner_budget=proof_budget,
-                                  stamps=proof_stamps)
         if dynamic:
             try:
                 if any(not self.fits({m.sha for m in g.trees}) for g in games):
@@ -205,10 +97,9 @@ class HybridGames:
                         self.register(model)
                 self.waiting.update(range(len(games)))
                 self.service = InferenceService(self.pools,[m.evaluator for m in self.models],batch_size=batch_size,
-                    quantum=min(128,batch_size),pending=4)
+                    quantum=min(128,batch_size),pending=PACKETS,flights=FLIGHTS)
                 self.service.start(continuous=True)
                 self.service.launch()
-                self.size_proofs()
                 for key in self.idle:
                     self.service.release(*key,expected=0)
             except BaseException:
@@ -236,16 +127,13 @@ class HybridGames:
                     producer = len(self.pools)
                     self.pools.append(pool)
                     for owner,(slot,_) in enumerate(assigned):
-                        pool.proof_mode(owner,not games[slot].solver_free)
-                    for owner,(slot,_) in enumerate(assigned):
                         self.mapping[slot,model] = producer,owner
                         self.lookup[producer,owner] = slot,model
                         self.epochs[producer,owner] = 0
-                    self.proof_loops.append(pool.enable_proofs(**self.proof_options) if proof_workers else None)
-            self.service = InferenceService(self.pools,[m.evaluator for m in self.models],batch_size=batch_size)
+            self.service = InferenceService(self.pools,[m.evaluator for m in self.models],batch_size=batch_size,
+                                            pending=PACKETS,flights=FLIGHTS)
             self.service.start(continuous=True)
             self.service.launch()
-            self.size_proofs()
             for index in range(len(games)):
                 self.next_root(index)
         except BaseException:
@@ -255,10 +143,6 @@ class HybridGames:
     @property
     def done(self):
         return len(self.finished)==len(self.games)
-
-    def size_proofs(self):
-        if self.proof_workers is not None:
-            self.sizer = ProofSizer(self.service,self.proof_workers,self.proof_floor)
 
     def fits(self, shas):
         """Whether these models' producers fit the host allocation."""
@@ -283,9 +167,7 @@ class HybridGames:
         placeholders = {}
         for index,game in enumerate(self.games):
             s = game.settings
-            source = model.tree([],game.seed+index,s.tactics,s.search_graph,s.q_range_floor,s.graph_nodes)
-            if s.hybrid_round_barrier:
-                checked(native.hxg_round_barrier(source.ptr, 1))
+            source = model.tree([],game.seed+index,s.tactics,s.search_graph,s.graph_nodes,**search_options(s))
             placeholders[index] = source
         workers = self.allocate(model.sha).get(model.sha,self.split) if self.service else max(self.split,self.options['workers'])
         pools, attached, keys = [], [], {}
@@ -294,15 +176,14 @@ class HybridGames:
                 slots = range(part,len(self.games),self.split)
                 pool = SearchPool([placeholders[i] for i in slots],seed=self.games[0].seed+part,**dict(self.options,workers=share))
                 pools.append(pool)
-                proof = pool.enable_proofs(**self.proof_options) if self.proof_workers else None
                 if self.service is None:
                     producer,model_id = len(self.pools),len(self.models)
-                    self.pools.append(pool);self.proof_loops.append(proof)
+                    self.pools.append(pool)
                 else:
                     producer,model_id = self.service.attach(pool,model.evaluator)
                     while len(self.pools)<=producer:
-                        self.pools.append(None);self.proof_loops.append(None)
-                    self.pools[producer],self.proof_loops[producer] = pool,proof
+                        self.pools.append(None)
+                    self.pools[producer] = pool
                 attached.append(producer)
                 for owner,index in enumerate(slots):
                     keys[index] = producer,owner
@@ -362,7 +243,7 @@ class HybridGames:
     def reclaim_detached(self):
         """Hand detached pools to native cleanup, oldest first. Producer threads reserve retirement room
         concurrently, so the room reclaim_ready() saw can be gone when reclaim() asks for it; a refused pool waits
-        for a later call (InferenceService.reclaim is safe to repeat: the pool's proof loop closes once)."""
+        for a later call (InferenceService.reclaim is safe to repeat)."""
         while self.detached and self.service.reclaim_ready():
             try:
                 self.service.reclaim(self.detached[0])
@@ -371,6 +252,13 @@ class HybridGames:
                     raise
                 return
             self.detached.pop(0)
+
+    @property
+    def unsettled(self):
+        """Whether anything waits for `maintain`: a game for its models, a finished one for its publisher, or an old model."""
+        return bool(self.waiting or self.detached or len(self.unbound)<len(self.finished)
+                    or any(g['retiring'] for g in self.groups.values())
+                    or any(m is not None and m.sha not in self.groups for m in self.models))
 
     def maintain(self):
         """Retire unused weights only after graph retirement and device work finish."""
@@ -392,12 +280,8 @@ class HybridGames:
                 producer = group['producers'].pop()
                 group['slots'] = {key:index for key,index in group['slots'].items() if key[0]!=producer}
                 self.service.detach(producer)
-                loop = self.proof_loops[producer]
-                if loop:
-                    self.archived_stats.append(dict(loop.stats(),model=sha))
-                    self.archived_proofs.extend(dict(r,model=sha) for r in loop.records())
                 self.detached.append(self.pools[producer])
-                self.pools[producer],self.proof_loops[producer] = None,None
+                self.pools[producer] = None
                 self.reclaim_detached()
             if not group['producers']:
                 del self.groups[sha]
@@ -430,7 +314,7 @@ class HybridGames:
                 self.lookup[key] = index,model
                 self.warming[index].add(key)
                 self.service.replace(*key,game.trees[model],expected=self.epochs[key],
-                                     samples=game.samples,views=self.views,seed=game.seed+k,proofs=not game.solver_free)
+                                     samples=game.samples,views=self.views,seed=game.seed+k)
 
     def next_root(self, index):
         game = self.games[index]
@@ -438,7 +322,7 @@ class HybridGames:
         self.service.retarget(producer,owner,game.moves,expected=self.epochs[producer,owner],
                               work=0 if self.ms and game.is_full else game.budget,
                               ms=self.ms if game.is_full else 0,samples=game.samples,
-                              views=self.views if game.is_full else 1,
+                              views=self.views if game.is_full else 1,in_flight=PENDING[not game.is_full],
                               noise=game.settings.root_noise if game.is_full else 0.,
                               concentration=game.settings.root_noise_concentration,temperature=game.temperature)
 
@@ -471,15 +355,13 @@ class HybridGames:
         for k,model in enumerate(game.trees):
             producer,owner = self.mapping[index,model]
             self.service.replace(producer,owner,game.trees[model],expected=self.epochs[producer,owner],
-                                 samples=game.samples,views=self.views,seed=game.seed+k,proofs=not game.solver_free)
+                                 samples=game.samples,views=self.views,seed=game.seed+k)
 
     def pause(self, **options):
         self.service.pause(**options)
 
     def resume(self):
         self.service.resume()
-        if self.sizer:
-            self.sizer.reset()
 
     def step(self, wait_ms=50.):
         """Consume immutable placement/lifecycle events, waiting up to `wait_ms` for one.
@@ -511,14 +393,6 @@ class HybridGames:
             if event.get('kind')=='released':
                 if index not in self.closing or key not in self.closing[index]:
                     raise ValueError('Unexpected native game retirement')
-                effort = {generation:dict(fresh_nodes=fresh,queries=queries,missing_fresh=missing)
-                          for generation,fresh,queries,missing in event['effort']}
-                for row in game.rows:
-                    if 'search' in row and game.sides[row['player']] is model:
-                        source = row['search']
-                        spent = effort.get(source['solver_generation'],dict(fresh_nodes=0,queries=0,missing_fresh=0))
-                        source.update(spent)
-                        row['solver_nodes'],row['solver_budget'] = spent['fresh_nodes'],0
                 self.closing[index].remove(key)
                 if not self.closing[index]:
                     del self.closing[index]
@@ -542,8 +416,6 @@ class HybridGames:
                 if self.progress:
                     self.progress(index,event)
                 continue
-            if event.get('proof_enabled',True)==game.solver_free:
-                raise ValueError('Native root proof mode does not match its game cohort')
             edges = np.asarray(event.pop('edges'),np.float64)
             player,winner = game.game.player,event['exact_winner']
             proven = 0 if winner<0 else 1 if winner==player else -1
@@ -559,7 +431,7 @@ class HybridGames:
                                     token=event['token'],comparison_credits=int(edges[:,7].sum()),
                                     direct_max=int(edges[:,7].max()),shared_visits=int(edges[:,6].sum()),
                                     root_completed=event['root_completed'],completed=event['completed'],
-                                    root_estimate=None,solver_generation=event['solver_generation'])
+                                    root_estimate=None)
             more = game.searched(result)
             result['search']['root_estimate'] = game.values[len(event['history'])]
             prefixes = event['exact_prefixes']
@@ -572,19 +444,15 @@ class HybridGames:
                 self.next_root(index)
             else:
                 self.retire(index)
-        if self.dynamic:
+        if self.dynamic and (finished or self.unsettled):
             self.maintain()
-        if self.sizer:
-            self.sizer.observe()
         return finished
 
     def close(self):
         if self.service is not None:
             self.service.close()
             if self.receipt is None:
-                self.receipt = dict(inference=self.service.stats(),
-                    proofs=[*self.archived_proofs,*[dict(r,producer=p) for p,loop in enumerate(self.proof_loops) if loop for r in loop.records()]],
-                    proof_stats=[*self.archived_stats,*[dict(loop.stats(),producer=p) for p,loop in enumerate(self.proof_loops) if loop]])
+                self.receipt = dict(inference=self.service.stats())
         for pool in [*reversed(self.pools),*self.detached]:
             if pool is not None:
                 pool.close()
@@ -592,8 +460,6 @@ class HybridGames:
         for tree in self.idle.values():
             tree.close()
         self.idle.clear()
-        if self.proof_workers is not None:
-            self.proof_workers.close()
 
 
 class ActorEngine:
@@ -604,8 +470,7 @@ class ActorEngine:
         self.evals = self.calls = self.full_calls = self.searches = 0
         self.solver = None
         self.paused, self.captures = False,[]
-        self.accounted = (0,0,0)
-        self.fresh_nodes = self.queries = self.missing_fresh = 0
+        self.accounted, self.counted = (0,0,0), 0.
 
     @property
     def closing(self):
@@ -622,41 +487,33 @@ class ActorEngine:
 
     def account(self):
         service = self.engine.service
-        current = (service.stats()['launched_rows'],service.calls,service.full_calls)
+        current = (service.stats()['launched_rows'],*service.batches())
         a,b,c = (x-y for x,y in zip(current,self.accounted))
         self.evals += a;self.calls += b;self.full_calls += c
-        self.accounted = current
+        self.accounted, self.counted = current, time.perf_counter()
 
     def summary(self):
         running = self.engine is not None and bool(self.engine.service._ptr)
         return dict(inference=self.engine.service.stats() if self.engine else None,
                     producers=sum(p is not None for p in self.engine.pools) if running else 0,
                     host_workers=sum(g['workers'] for g in self.engine.groups.values()) if running else 0,
-                    waiting_games=len(self.engine.waiting) if self.engine else 0,
-                    proof_workers=self.engine.sizer.summary() if running and self.engine.sizer else None,
-                    retired_fresh_nodes=self.fresh_nodes,retired_queries=self.queries,
-                    retired_missing_fresh=self.missing_fresh)
+                    waiting_games=len(self.engine.waiting) if self.engine else 0)
 
     def step(self):
         if self.paused:
             raise ValueError('Resume the hybrid actor before stepping')
         if self.engine is None:
             s = self.settings
-            self.engine = HybridGames(self.slots,dynamic=True,producers=s.hybrid_producers,
+            producers, share = s.producers
+            self.engine = HybridGames(self.slots,dynamic=True,producers=producers,
                 quantum=s.hybrid_quantum,views=s.hybrid_views,depth=s.hybrid_depth,
-                cache=s.cache_positions,batch_size=s.leaf_batch,proof_workers=s.hybrid_proof_workers,
-                slice_ms=s.hybrid_proof_slice_ms,progress=self.progress,model_producers=s.hybrid_model_producers,
-                proof_budget=s.hybrid_proof_budget,proof_stamps=s.hybrid_proof_stamps,proof_floor=s.hybrid_proof_floor)
+                cache=s.cache_positions,batch_size=s.leaf_batch,progress=self.progress,model_producers=share)
         finished = self.engine.step()
-        self.account()
+        if finished or time.perf_counter()-self.counted>=COUNT_SECONDS:
+            self.account()
         for index,game in finished:
             self.slots.remove(game)
             self.free.append(index)
-            for row in game.rows:
-                source = row.get('search',{})
-                self.fresh_nodes += source.get('fresh_nodes',0)
-                self.queries += source.get('queries',0)
-                self.missing_fresh += source.get('missing_fresh',0)
         return [game for _,game in finished]
 
     def synchronize_inflight(self, models=()):
