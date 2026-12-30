@@ -355,8 +355,6 @@ class Data(unittest.TestCase):
         for ply, verdict in zip(rows, self.store.settled(rows)):
             history = self.store.moves[self.store.start[self.store.games(np.array([ply]))[0]]:ply]
             winner = threats(history, 128, 64, 64).winner
-            if verdict and winner < 0:    # earlier questions help the solver along: a longer look has to confirm it
-                winner = threats(history, *[1 << 14]*3).winner
             self.assertEqual(verdict, 0 if winner < 0 else 1 if winner == player_at(len(history)) else -1)
 
     def test_tight_symmetries_include_the_evaluators(self):

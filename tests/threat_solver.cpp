@@ -51,11 +51,12 @@ void board(std::mt19937_64& rng) {
     for (int p = 0; p < 2; ++p)
       for (int axis = 0; axis < 3; ++axis)
         for (int line = 0; line < 64; ++line) {
-          const Line& l = s.board_.lines[axis][line];
-          const Line::Open open = l.open(p);
+          const Track& l = s.board_.lines[axis][line];
+          const Open open = l.open(p);
           CHECK((s.board_.at.four[p][axis] >> line & 1) == (open.four != 0));
           CHECK((s.board_.at.three[p][axis] >> line & 1) == (open.three != 0));
           CHECK((s.board_.at.two[p][axis] >> line & 1) == (open.two != 0));
+          CHECK(l.none(p) == open.none && l.one(p) == open.one && l.two(p) == open.two && l.three(p) == open.three && l.four(p) == open.four);
           CHECK(!l.six(p));
           for (int bit = 0; bit < 64; ++bit) {
             const auto i = want[p].find({axis, line, bit});
@@ -64,17 +65,17 @@ void board(std::mt19937_64& rng) {
             CHECK((open.three >> bit & 1) == (own == 3));
             CHECK((open.two >> bit & 1) == (own == 2));
             CHECK((open.one >> bit & 1) == (own == 1));
+            CHECK((open.none >> bit & 1) == !(std::rotr(l.stones[0] | l.stones[1], bit) & 63));
           }
         }
     while (!s.placed_.empty()) s.undo();
-    CHECK(!s.board_.at.hash);
-    CHECK(same(s.board_, Board{}));
+    CHECK(!s.board_.at.hash && same(s.board_, Board{}));
   }
 }
 
 bool same(const Solver::View& a, const Solver::View& b) { return !std::memcmp(&a, &b, sizeof a); }
 
-// Attacks with all their answers at once, up to three deep: the board and what a search reads of it against stones put down
+// Attacks and halves of them with all their answers at once, up to five deep: the board and what a search reads of it against stones put down
 // one by one, and the lines where the defender may have a four against every choice it had.
 void together(std::mt19937_64& rng) {
   int turns = 0, fours = 0;
@@ -88,9 +89,9 @@ void together(std::mt19937_64& rng) {
     Board one = start;
     s.enter(p);
     std::vector<Solver::View> before;
-    for (int depth = 0; depth < 3; ++depth) {
+    for (int depth = 0; depth < 5; ++depth) {
       std::array<Id, 2> turn;
-      if (s.look(p, depth ? 2 : stones, turn) != Solver::Look::quiet) break;
+      if (s.view_.first == none && s.look(p, depth ? 2 : stones, turn) != Solver::Look::quiet) break;
       s.pool_.clear(), s.value_.clear(), s.expand(p, depth ? 2 : stones);
       if (s.pool_.empty()) break;
       const auto a = s.pool_[rng() % s.pool_.size()];
@@ -103,6 +104,7 @@ void together(std::mt19937_64& rng) {
       for (int axis = 0; axis < 3; ++axis) {
         CHECK(!one.at.four[p][axis] && !s.view_.four[axis]);
         CHECK(one.at.three[p][axis] == s.view_.three[axis] && one.at.two[p][axis] == s.view_.two[axis]);
+        CHECK(one.at.three[!p][axis] == s.view_.danger[axis]);
       }
       axes([&]<int axis>() {
         for (unsigned i = 0; i < 64; ++i) {
@@ -128,7 +130,7 @@ void together(std::mt19937_64& rng) {
       });
       ++turns;
     }
-    for (; !before.empty(); before.pop_back()) s.take(p, before.back());
+    for (; !before.empty(); before.pop_back()) s.take(before.back());
     CHECK(same(start, s.board_) && !std::memcmp(&start.at, &s.board_.at, sizeof start.at));
     const Solver::View now = s.view_;
     s.enter(p);
@@ -222,22 +224,44 @@ void turns(std::mt19937_64& rng, int rounds, Tally& tally) {
           CHECK(Reference::number(ref.fours(p)) == 3 && ref.fours(!p).empty());
           continue;
         }
+        // Every turn that is not made of two halves, and every half with each other one that it leaves.
+        struct Turn {
+          Id a, b;
+          std::set<Point> front, back;
+          bool half;
+        };
+        std::vector<Turn> whole;
+        const auto cells_of = [&](const Solver::Attack& a, bool second) {
+          std::set<Point> out;
+          const auto add = [&](Id c) { out.insert(point(s, c)); };
+          return second ? a.second(add) : a.first(add), out;
+        };
         s.pool_.clear(), s.value_.clear(), s.expand(p, stones);
+        for (const auto a : std::vector(s.pool_)) {
+          if (!a.half()) {
+            whole.push_back({a.stone[0], a.stone[1], cells_of(a, false), cells_of(a, true), false});
+            continue;
+          }
+          const Solver::View before = s.view_;
+          s.make(a, p, s.hash(a, p));
+          s.pool_.clear(), s.value_.clear(), s.expand(p, 2);
+          for (const auto& b : s.pool_) CHECK(b.half()), whole.push_back({a.stone[0], b.stone[0], cells_of(a, false), cells_of(b, false), true});
+          s.take(before);
+        }
         std::set<std::pair<Point, Point>> got;
-        for (const auto& a : s.pool_) {
-          const std::pair<Point, Point> turn = std::minmax(point(s, a.stone[0]), point(s, a.stone[1] == none ? a.stone[0] : a.stone[1]));
+        for (auto& [a, b, front, back, half] : whole) {
+          const std::pair<Point, Point> turn = std::minmax(point(s, a), point(s, b == none ? a : b));
           const bool two = turn.first != turn.second;
           ref.put(turn.first, p);
           if (two) ref.put(turn.second, p);
-          // Every answer has a cell of either group, and every cell is one of an answer.
+          // Every answer has a cell of either group, and every cell is one of an answer, but for halves that stop fewer fours together.
           const auto made = ref.fours(p);
-          std::set<Point> front, back, used;
-          a.first([&](Id c) { front.insert(point(s, c)); }), a.second([&](Id c) { back.insert(point(s, c)); });
-          bool fits = ref.fours(!p).empty() && Reference::number(made) == 2;
+          std::set<Point> used;
+          bool fits = ref.fours(!p).empty() && Reference::number(made) >= 2;
           for (const auto& [x, y] : Reference::covers(made))
             fits = fits && ((front.count(x) && back.count(y)) || (front.count(y) && back.count(x))), used.insert(x), used.insert(y);
-          front.merge(back);
-          if (!fits || !back.empty() || front != used) {
+          if (!half) front.merge(back), fits = fits && Reference::number(made) == 2 && back.empty() && front == used;
+          if (!fits) {
             std::printf("player %d: (%lld,%lld) (%lld,%lld) in ", p, turn.first.first, turn.first.second, turn.second.first, turn.second.second), show(at);
             CHECK(!"the answers of an attack differ");
           }
@@ -253,7 +277,7 @@ void turns(std::mt19937_64& rng, int rounds, Tally& tally) {
         const bool loose = Reference::number(own) >= 2;
         for (const auto& turn : want)
           if (!got.count(turn)) CHECK(loose || alone[turn.first] >= 2 || alone[turn.second] >= 2);
-        CHECK(std::all_of(s.slot_.begin(), s.slot_.end(), [](auto v) { return v == absent; }));
+        for (int c = 0; c < 4096; ++c) CHECK(s.slot_[c] == absent || (s.slot_[c] < s.makers_ && s.maker_[s.slot_[c]].cell == c));
       }
   }
 }
@@ -267,21 +291,28 @@ std::vector<std::vector<Point>> turns(const Solver& s) {
   return out;
 }
 
-// The cells a win reports as its own: any one stone elsewhere, or any two, change nothing. Up to two of the defender's
-// stones are the turn on trial, and the stones elsewhere come in their place.
+// The cells a win reports as its own: any one stone elsewhere, or any two, change nothing. The win may be one against all turns
+// of one or two stones among some cells, and the stones elsewhere come in their place.
 void zones(std::mt19937_64& rng, int rounds, Tally& tally) {
   for (int round = 0; round < rounds; ++round) {
     const Position all = scatter(rng, 6 + int(rng() % 12), 4 + int(rng() % 3));
     const int p = int(rng() % 2);
     Solver s(18);
-    all.load(s), s.frame();
     Position at;
     std::vector<Point> trial;
-    for (const std::size_t size = rng() % 3; const auto& [c, q] : all.order)
-      if (q != p && trial.size() < size && rng() % 3 == 0) s.tried_[trial.size()] = torus({c.first, c.second}), trial.push_back(c);
+    Cells cells;
+    for (const std::size_t size = rng() % 7; const auto& [c, q] : all.order)
+      if (q != p && trial.size() < size && rng() % 2) cells.add(torus({c.first, c.second})), trial.push_back(c);
       else at.add(c, q);
+    at.load(s), s.frame();
+    const Board start = s.board_;
+    const int stones = trial.size() < 2 ? 1 : 1 + int(rng() % 2);
+    s.suppose(cells, stones, !p);
     Solver::Proof proof;
-    if (!s.settle(p, 2, 300, proof)) continue;
+    const bool won = s.settle(p, 2, 300, proof);
+    s.dismiss(!p);
+    CHECK(same(start, s.board_) && !std::memcmp(&start.at, &s.board_.at, sizeof start.at));
+    if (!won) continue;
     const auto line = turns(s);
     const auto touches = [&](Point x) { return proof.zone.cells.has(torus({x.first, x.second})); };
     const auto together = [&](Point x, Point y) {  // in a window of `pairs`
@@ -295,9 +326,11 @@ void zones(std::mt19937_64& rng, int rounds, Tally& tally) {
         }
       return false;
     };
-    // The turn on trial has lost, so it must not pass for a defence.
-    for (const Point& c : trial) CHECK(!touches(c));
-    if (trial.size() == 2) CHECK(!together(trial[0], trial[1]));
+    // The turns on trial have lost, so none must pass for a defence.
+    for (const Point& c : trial) {
+      CHECK(!touches(c));
+      for (const Point& d : trial) CHECK(stones == 1 || c == d || !together(c, d));
+    }
     std::vector<Point> near = trial;
     for (const Point& c : at.ref.stones)
       for (int axis = 0; axis < 3; ++axis)

@@ -16,6 +16,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -36,6 +37,33 @@ struct Cell {
 };
 
 constexpr Id torus(Cell c) { return Id((c.r & 63) << 6 | (c.q & 63)); }
+// The one it stands for among the 64 x 64 from `low` on.
+constexpr Cell unwrap(Id c, Cell low) { return {low.q + (((c & 63) - low.q) & 63), low.r + (((c >> 6) - low.r) & 63)}; }
+
+// Axes (1,0), (0,1), (1,-1). `at` grows along the axis.
+struct Spot {
+  unsigned line, at;
+};
+template <int axis>
+constexpr Spot spot(Id c) {
+  const unsigned q = c & 63, r = c >> 6;
+  if constexpr (axis == 0) return {r, q};
+  if constexpr (axis == 1) return {q, r};
+  if constexpr (axis == 2) return {(q + r) & 63, q};
+}
+template <int axis>
+constexpr Id cell(unsigned line, unsigned at) {
+  at &= 63;
+  if constexpr (axis == 0) return Id(line << 6 | at);
+  if constexpr (axis == 1) return Id(at << 6 | line);
+  if constexpr (axis == 2) return Id(((line - at) & 63) << 6 | at);
+}
+
+// Runs f<axis>() for each axis until one returns true.
+template <class F>
+constexpr bool axes(F&& f) {
+  return f.template operator()<0>() || f.template operator()<1>() || f.template operator()<2>();
+}
 
 // Windows are named by their first cell. Those that contain cell `at` of a line,
 constexpr Word holding(unsigned at) { return std::rotl(Word{63}, int(at) - 5); }
@@ -66,18 +94,19 @@ constexpr Count count(Word cells) {
   return {x ^ c0, y ^ z, (a1 & b1) | (c1 & carry) | (y & z)};
 }
 
+// A player's windows on a line with none of the opponent's stones, by how many of its own they have.
+struct Open {
+  Word none, one, two, three, four;  // four or more
+};
+
 // The stones of both players on a line of the grid.
 struct Line {
   Word stones[2]{};
 
-  // The windows with none of the opponent's stones and one, two, three, and four or five of p's.
-  struct Open {
-    Word one, two, three, four;
-  };
   Open open(int p) const {
     const Count n = count(stones[p]);
     const Word free = ~meeting(stones[!p]), few = free & ~n.high;
-    return {few & n.low & ~n.mid, few & n.mid & ~n.low, few & n.mid & n.low, free & n.high};
+    return {few & ~n.low & ~n.mid, few & n.low & ~n.mid, few & n.mid & ~n.low, few & n.mid & n.low, free & n.high};
   }
   // Whether six in a row of p's lie on it.
   bool six(int p) const {
@@ -87,20 +116,57 @@ struct Line {
   }
 };
 
-// The stones on the torus.
-struct Grid {
-  Line lines[3][64];
+// Four words at a time.
+using Words = Word __attribute__((vector_size(32)));
+
+// The same with those windows of both players, which follow every stone.
+struct Track : Line {
+  Word many[2]{};
+  Words few[2]{{~Word{0}, 0, 0, 0}, {~Word{0}, 0, 0, 0}};
+
+  Word none(int p) const { return few[p][0]; }
+  Word one(int p) const { return few[p][1]; }
+  Word two(int p) const { return few[p][2]; }
+  Word three(int p) const { return few[p][3]; }
+  Word four(int p) const { return many[p]; }
+  void put(int p, unsigned at) {
+    const Word windows = holding(at);
+    const Words in = Words{} | windows, more = __builtin_shufflevector(few[p], Words{}, 4, 0, 1, 2);
+    stones[p] |= Word{1} << at;
+    many[p] |= few[p][3] & windows, many[!p] &= ~windows;
+    few[p] = (few[p] & ~in) | (more & in), few[!p] &= ~in;
+  }
+  // Counts them again after stones have been taken away.
+  void renew() {
+    for (int p = 0; p < 2; ++p) {
+      const Open now = open(p);
+      few[p] = Words{now.none, now.one, now.two, now.three}, many[p] = now.four;
+    }
+  }
+};
+
+// The stones on the torus, line by line.
+template <class Kind>
+struct Lines {
+  Kind lines[3][64];
 
   // Puts a stone or takes it back.
-  void flip(Id c, int player);
+  void flip(Id c, int player) {
+    axes([&]<int axis>() {
+      const Spot s = spot<axis>(c);
+      lines[axis][s.line].stones[player] ^= Word{1} << s.at;
+      return false;
+    });
+  }
   bool empty(Id c) const {
     const Line& line = lines[0][c >> 6];
     return !((line.stones[0] | line.stones[1]) >> (c & 63) & 1);
   }
 };
+using Grid = Lines<Line>;
 
-// The same with a summary.
-struct Board : Grid {
+// The solver's board, with a summary.
+struct Board : Lines<Track> {
   // Lines on which a player has an open window with four or five, three, or two stones.
   struct Summary {
     Word four[2][3]{}, three[2][3]{}, two[2][3]{};
@@ -108,8 +174,10 @@ struct Board : Grid {
   };
 
   void put(Id c, int player);
+  // Reads a line afresh whose stones have changed.
+  void renew(int axis, unsigned line);
   // Takes a stone back; `before` is the summary from before it was put.
-  void take(Id c, int player, const Summary& before) { flip(c, player), at = before; }
+  void take(Id c, int player, const Summary& before);
   bool fours(int p) const { return at.four[p][0] | at.four[p][1] | at.four[p][2]; }
 
   Summary at;
@@ -179,6 +247,78 @@ struct Budget {                 // in nodes: a position judged at sight or a lis
   std::uint32_t defence = 128;  // for trying the mover's turns against that threat, in total
 };
 
+// A win of the opponent's and what it relies on: it stands after every turn of the mover's that leaves its cells alone and puts no
+// two stones into one of its windows. The game is then over within `plies` placements after that turn. A search tree keeps many of
+// them, so they are packed.
+class Clause {
+ public:
+  int plies = 0;
+
+  // Whether a stone may stop it by itself, and whether a turn with these two may.
+  bool has(Cell c) const { return covers(c) && part(0, torus(c) >> 6) >> (c.q & 63) & 1; }
+  bool stopped(Cell a, Cell b) const {
+    return has(a) || has(b) || (covers(a) && covers(b) && axes([&]<int axis>() {
+             const Spot s = spot<axis>(torus(a)), t = spot<axis>(torus(b));
+             return s.line == t.line && (part(axis + 1, s.line) & holding(s.at) & holding(t.at));
+           }));
+  }
+  // These call f(cell) until it returns true, for some cells twice: for the clause's own, for those of which the second stone of a
+  // turn has to take one after a first at `u` that is on none of its own, and for those of which every turn that stops it has one.
+  template <class F>
+  bool cells(F&& f) const {
+    std::size_t k = 0;
+    for (Word left = lines_[0]; left; left &= left - 1)
+      if (along<0>(std::countr_zero(left), parts_[k++], f)) return true;
+    return false;
+  }
+  template <class F>
+  bool partners(Cell u, F&& f) const {
+    return cells(f) || (covers(u) && axes([&]<int axis>() {
+             const Spot s = spot<axis>(torus(u));
+             return along<axis>(s.line, covered(part(axis + 1, s.line) & holding(s.at)) & ~(Word{1} << s.at), f);
+           }));
+  }
+  template <class F>
+  bool entries(F&& f) const {
+    std::size_t k = std::popcount(lines_[0]);
+    return cells(f) || axes([&]<int axis>() {
+             for (Word left = lines_[axis + 1]; left; left &= left - 1)
+               if (along<axis>(std::countr_zero(left), covered(parts_[k++]), f)) return true;
+             return false;
+           });
+  }
+  // Gives it one more cell. False if that is too far from the others.
+  bool add(Cell c);
+  // Whether it refutes all that `o` does.
+  bool within(const Clause& o) const;
+  // Memory besides the object's own.
+  std::size_t bytes() const { return parts_.capacity() * sizeof(Word); }
+
+ private:
+  friend class Solver;
+  bool covers(Cell c) const { return std::uint64_t(c.q - low_.q) < 64 && std::uint64_t(c.r - low_.r) < 64; }
+  Word part(int kind, unsigned line) const {
+    const Word mark = Word{1} << line;
+    if (!(lines_[kind] & mark)) return 0;
+    int at = std::popcount(lines_[kind] & (mark - 1));
+    while (kind) at += std::popcount(lines_[--kind]);
+    return parts_[std::size_t(at)];
+  }
+  template <int axis, class F>
+  bool along(unsigned line, Word places, F& f) const {
+    for (; places; places &= places - 1)
+      if (f(unwrap(cell<axis>(line, std::countr_zero(places)), low_))) return true;
+    return false;
+  }
+  // Whether all its cells and windows lie in these columns and rows of the torus.
+  bool lies(Word columns, Word rows) const;
+
+  Cell low_;  // its cells are among the 64 x 64 from here on
+  // The rows with cells of its own, then axis by axis the lines with windows, and a word for each of all these.
+  std::array<Word, 4> lines_{};
+  std::vector<Word> parts_;
+};
+
 struct Report {
   Verdict verdict = Verdict::unknown;
   int plies = 0;    // the game is over within this many placements
@@ -192,6 +332,8 @@ struct Report {
   int refuted = 0;
   std::vector<Cell> keep;
   std::uint32_t nodes = 0;
+  // The wins found: the player's own, against the turn of the opponent's before, or the opponent's, against this turn.
+  std::vector<Clause> clauses;
 };
 
 class Solver {
@@ -222,8 +364,9 @@ class Solver {
   static constexpr int owner(std::size_t stone) { return int((stone + 1) / 2 % 2); }
   bool fits() const { return !outside_; }
 
-  // `player` is to move with `remaining` stones left in the turn and the game is not over.
-  Report analyse(int player, int remaining, const Budget& budget);
+  // `player` is to move with `remaining` stones left in the turn and the game is not over. `known` are wins of the opponent's
+  // against the whole turn, which need no search. With one stone left the last one played is the turn's first.
+  Report analyse(int player, int remaining, const Budget& budget, std::span<const Clause> known = {});
   Report analyse(int player, int remaining) { return analyse(player, remaining, Budget{}); }
 
   // The attack half on its own: a win for `player`, or unknown.
@@ -249,20 +392,27 @@ class Solver {
     std::int64_t box[4];
     Board::Summary before;
   };
+  // The attacker's windows through a cell, axis by axis, each as one of 210 kinds (`kind`).
+  using Kinds = std::array<std::uint8_t, 3>;
   // A cell that turns a three into a four, and the blocks its fours need on each axis. Lines
   // through one cell share nothing else, so the blocks add up.
   struct Maker {
     Id cell;
     std::uint8_t need[3];
     std::uint8_t total;
-    std::uint8_t gain;
     Id block[2];  // the cells that stop them all, while total is one
+    Kinds kinds;
   };
+  // How an attack was found: the first half of a turn or the second, a maker and a stone that makes no four by itself, two
+  // makers or none, always on one line, a stone that needs two blocks and a free one, or a turn that has to answer a four.
+  enum Form : std::uint8_t { start, rest, mixed, twin, pair, loose, forced_ };
   // An attack and what stops it: one stone on a cell of the first group and one on a cell of the second. The groups grow from
-  // the ends of `answer` towards each other and leave at least one place free.
+  // the ends of `answer` towards each other and leave at least one place free. Half an attack is one stone that one other stops,
+  // and has no second group.
   struct Attack {
     Id stone[2]{none, none};
     Id answer[6]{none, none, none, none, none, none};
+    bool half() const { return answer[5] == none; }
     // Takes the groups from a cover of two. False if it does not fit, which is rare.
     bool answers(const Cover& cover);
     template <class F>
@@ -285,16 +435,20 @@ class Solver {
     std::uint16_t count = 0, age = 0;
   };
   static_assert(sizeof(Entry) == 24);
-  // What a search reads of the board: lines on which the attacker has open windows with four or five, three or two stones, or
-  // windows of two that a pair of stones may turn into fours on both sides, and lines on which the defender may have a four.
+  // What a search reads of the board: lines on which the attacker has open windows with four or five, three or two stones, and
+  // lines on which the defender may have a four.
   struct View {
-    Word four[3], three[3], two[3], pair[3], theirs[3];
+    Word four[3], three[3], two[3], theirs[3];
     Word choice[3];  // lines with two cells of which the defender has only one, as both stop the same fours
+    Word danger[3];  // lines on which the defender has an open three
     Word hash;
+    std::size_t kept;  // how much of `old_` belongs to earlier attacks
+    Word first;        // the stone that makes the first half of a turn, while the second is to come, else `none`
+    Word turns;        // how many are made
   };
   // What a win relies on. Defending stones that were not there when it was found leave it intact
-  // if none is in `cells` and no window of `pairs` holds two of them. If it was found against a
-  // defence on trial, the same goes for any turn in place of that one.
+  // if none is in `cells` and no window of `pairs` holds two of them. If it was found against
+  // turns on trial, the same goes for any other turn in their place.
   struct Zone {
     Cells cells;
     Word pairs[3][64]{};
@@ -307,7 +461,7 @@ class Solver {
   enum class Look : std::uint8_t { quiet, barren, lost, fork, done };  // barren: no fork and no attack
 
   bool inside(Id c) const { return columns_ >> (c & 63) & rows_ >> (c >> 6) & 1; }
-  Cell real(Id c) const;
+  Cell real(Id c) const { return unwrap(c, low_); }
   void frame();
 
   // Free stones to put next to an attack that does not need them, best first.
@@ -321,34 +475,55 @@ class Solver {
   void after(int p, Id a, Id b, Fours& out) const;
   template <int own>
   int potential(int p, Id c) const;
-  int gain(int p, Id c) const;
-  void scan(int p, bool gains);
-  void forget();
+  void scan(int p);
   template <int axis>
-  Count most(int player, unsigned line) const;
+  Count most(int player, unsigned line, bool tried) const;
   bool threat(int p, int stones, Cover& out) const;
 
   template <class Visit>
   bool forks(int p, Visit&& visit);
+  template <class Visit>
+  void halves(Visit&& visit) const;
   template <class Visit>
   void attacks(int p, Visit&& visit);
   template <class Visit>
   bool forced(int p, int stones, const Cover& threat, Visit&& visit);
   bool alive(int p) const;
 
+  Kinds kinds(int p, Id c) const;
+  template <class See>
+  void describe(int p, See&& see) const;
+  void weigh(int p);
+  // What there is about an attack: the windows through its stones, and the defender's threes that its answers make fours of.
+  struct Marks {
+    Kinds first, second;
+    bool two;
+    int help;
+  };
+  Marks marks(int p, const Attack& a) const;
+  int promise(int p, const Attack& a, Form form) const;
+
   Look look(int p, int stones, std::array<Id, 2>& turn);
   std::uint32_t judge(int p);
+  void record();
+  bool complete(Attack& a, int p) const;
+  template <class Visit>
+  void options(int p, int stones, Visit&& visit);
   void expand(int p, int stones);
   std::uint32_t visit(int p, int stones, std::uint32_t limit);
   bool prove(int p, int stones, std::uint32_t nodes, int width);
   bool confirm(int p, int stones, Proof& proof);
   bool settle(int p, int stones, std::uint32_t nodes, Proof& proof, int width = 0);
+  // Puts all turns of so many stones among some cells on trial, and takes them off again.
+  void suppose(const Cells& cells, int stones, int player);
+  void dismiss(int player);
+  void toggle(int player);
 
   // Starts a search for p's win. Then puts down an attack with every cell of its answers, and takes the last one back.
   void enter(int p);
   Word hash(const Attack& a, int p) const;
   void make(const Attack& a, int p, Word hash);
-  void take(int p, const View& before);
+  void take(const View& before);
 
   Word salt(int p, int stones) const;
   Entry* bucket(Word key) { return &table_[(key >> shift_) & ~std::size_t{1}]; }
@@ -361,7 +536,7 @@ class Solver {
   std::vector<Placed> placed_;
   int outside_ = 0;
   Word columns_ = ~Word{0}, rows_ = ~Word{0};
-  std::int64_t low_[2]{};
+  Cell low_;  // where the frame starts
 
   std::vector<Entry> table_;
   int least_, most_, shift_;       // the table's bits at the start and at the most, and 64 less those it has
@@ -377,12 +552,28 @@ class Solver {
   static constexpr int remembered = 256;
   Cells won_;
   std::vector<Zone> clauses_;
-  std::array<Id, 2> tried_{none, none};  // the defence on trial, already on the board
+  std::vector<int> ends_;  // the placements after the turn within which each of these wins
+  std::optional<Clause> spell(const Zone& zone, int plies) const;
+  bool hear(const Clause& c, int remaining);
+  // The turns on trial: all with `turn_` stones among these cells, which are on the board as stones of the defender's. The cells
+  // of each line, the lines that have any, and the board's summary without them.
+  Word tried_[3][64]{}, touched_[3]{};
+  int turn_ = 0;
+  Board::Summary certain_;
 
-  // The attacks made on the way to the position on the board. When a win was found, they lead to the turn that ends it.
+  // The attacks made on the way to the position on the board, half ones among them.
   static constexpr int deepest = 48;
   Attack path_[deepest + 1];
-  int depth_ = 0, length_ = 0;
+  // The lines through every stone on the way, as they were before its attack.
+  struct Old {
+    Track track;
+    Track* line;
+  };
+  std::vector<Old> old_;
+  int depth_ = 0;
+  // A win: its attacks, turn by turn, and the turn that ends it.
+  std::array<Id, 2> line_[deepest + 1];
+  int length_ = 0;
   std::array<Id, 2> finish_{none, none};
   bool done_ = false;  // that turn makes six
 
@@ -391,6 +582,10 @@ class Solver {
   int makers_ = 0, strong_ = 0;  // strong: those that need two blocks
   bool crowded_ = false;         // whether a line they lie on has six stones
   bool partnered_ = false;       // whether `forks` met an attack with one of them
+  Word scanned_ = 0;             // the position they are of, and what the attacker must stop there
+  Cover must_;
+  Word weighed_ = 0;             // the position that this describes to the guesses
+  std::array<std::int16_t, 16> sum_;
   std::array<std::uint8_t, 4096> slot_;
 };
 

@@ -193,6 +193,7 @@ API void hxr_settled(const Store *s, const int64_t *plies, const int32_t *game, 
         for (int64_t p = s->start[game[i]]; p < plies[i]; ++p) stones.push_back({s->moves[2*p], s->moves[2*p+1]});
         out[i] = 0;
         if (stones.size() < 2) continue;
+        solver.clear_table();    // the answer depends on the position alone
         solver.sync(stones);
         const int64_t t = int64_t(stones.size());
         const auto verdict = solver.analyse(player_at(t), remaining_at(t), {nodes[0], nodes[1], nodes[2]}).verdict;
