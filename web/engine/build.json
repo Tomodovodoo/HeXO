@@ -1,8 +1,9 @@
 {
  "sources": {
-  "src/gumbel.cpp": "688325aefab5322cfb63f677a94600464113baa5372bda92b29ecfbb97f2a23d",
-  "src/threat_solver.cpp": "f8a875eba0977d2e242c784367b581e5e81040f8acdd552c679bfd5fa7adcef7",
-  "src/threat_solver.hpp": "3e24855f4a4d01284c26932b506f5c0469277bc250efcc397b75e489c426acff",
+  "src/gumbel.cpp": "2ebf43aa7f063ab8b1280741c8a4b9b966c79e539d16802e9b3c7ecc9803a882",
+  "src/threat_solver.cpp": "bb9530add9a352519a86abb20e32f087e8d948b21cadc1e52d93ce05e759b38f",
+  "src/threat_solver.hpp": "fedce7dae819d5667d7c146fd55dfd1d4981105692875cd4e9dce43d1e68f434",
+  "src/threat_guesses.inc": "daa1a834449f8727a3c0a02a7bb3b3b06aa3a37b026fd8858400368f1a5604fc",
   "src/gumbel_board.hpp": "ebceaf3d6285d90bfb424885be39618f3eda48f0e02cd867c0ae80a895db372d",
   "src/gumbel_scouts.hpp": "0bef7eb2eb2fd7037df9588f261800c5dc8da568df7a964a7a946f43d1cc7ad4",
   "src/gumbel_owner.cpp": "4f5b5503da55b51bc79979400735a9b8fe375a75b8c5ac46449ab6df5e20fd98",
@@ -99,7 +100,7 @@
  },
  "artefacts": {
   "gumbel.mjs": "27cd42bc09407227ef8253c76ac3d4f8f6a6c79dd6cdeba70c9772de9e88bf43",
-  "gumbel.wasm": "ac23ba849bb9f4b0f61ec28329b101476943960445d2f952ed484539ec10d36f",
+  "gumbel.wasm": "928c5df25276fd308268021585568bb55cebb7bfc76e3d77f217de6c017644a5",
   "tactical.wasm": "8701ab6f52ce7b9ca8c07e29ea030facbf532849b163a0e747a09aa4aff336b2",
   "native/native.mjs": "4459d105e370c980e92e60d7f6588534d2187ecedd61e7ff5c63d5ef633195f7",
   "native/native.wasm": "81179d49fc4170d394d4d3d880a85d9d00bc42b01b8647914191890c1365d8fe",

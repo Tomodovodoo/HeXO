@@ -15,7 +15,7 @@ constexpr int nobody = -1;
 
 struct Tally {
   int searches = 0, wins = 0, losses = 0, forced = 0, edges = 0, played = 0, forgotten = 0, longest = 0;
-  int kept = 0, judged = 0, winners = 0, quiet = 0, entered = 0, passed = 0;
+  int kept = 0, judged = 0, winners = 0, quiet = 0, entered = 0, passed = 0, clauses = 0, left_alone = 0, hopeless = 0;
   long long simulations = 0, evaluations = 0;
 };
 
@@ -173,6 +173,53 @@ void audit(const gumbel::Node& node, Position& at, std::mt19937_64& rng, Tally& 
   if (node.exact_winner == 1 - p) CHECK(all);
   if (any) CHECK(node.exact_winner == p);
   if (all) CHECK(node.exact_winner == 1 - p);
+}
+
+// In a graph a turn's start knows wins of the opponent's that later positions have shown. Every turn that leaves one of them alone
+// has to lose to it.
+void clauses(const gumbel::Node& node, Position& at, std::set<const gumbel::Node*>& seen, std::mt19937_64& rng, Tally& tally) {
+  if (!node.expanded || at.ref.six(0) || at.ref.six(1) || !seen.insert(&node).second) return;
+  const int p = owner(at.order.size());
+  CHECK(node.clauses.empty() || left(at) == 2);
+  tally.clauses += int(node.clauses.size());
+  const auto at_cell = [&](int i) { return hexo::threat::Cell{node.action(i).q, node.action(i).r}; };
+  // A first stone is hopeless only if every second one leaves a win alone.
+  for (int k = 0; k < 8 && node.clauses.size() > 1; ++k) {
+    const int first = int(rng() % node.size());
+    if (!gumbel::Tree::hopeless(node.clauses, node.action(first))) continue;
+    ++tally.hopeless;
+    for (int i = 0; i < node.size(); ++i)
+      if (i != first) CHECK(std::any_of(node.clauses.begin(), node.clauses.end(), [&](const auto& c) { return !c.stopped(at_cell(first), at_cell(i)); }));
+  }
+  for (const auto& c : node.clauses) {
+    if (rng() % 8) continue;
+    std::vector<Point> near;  // where a stone may matter
+    c.entries([&](auto x) { return near.push_back({x.q, x.r}), false; });
+    for (int k = 0; k < 40; ++k) {
+      const int i = int(rng() % node.size()), j = int(rng() % node.size());
+      const bool starts = std::count(near.begin(), near.end(), cell(node, i)) || std::count(near.begin(), near.end(), cell(node, j));
+      if (i != j) CHECK(starts || !c.stopped(at_cell(i), at_cell(j)));
+    }
+    for (int k = 0; k < 3; ++k) {
+      Point turn[2];
+      for (int tries = 0;; ++tries) {
+        if (tries > 1000) return;
+        for (Point& x : turn) x = rng() % 3 < unsigned(k) ? near[rng() % near.size()] : cell(node, int(rng() % node.size()));
+        if (turn[0] == turn[1] || at.ref.at(turn[0]) >= 0 || at.ref.at(turn[1]) >= 0) continue;
+        if (!c.stopped({turn[0].first, turn[0].second}, {turn[1].first, turn[1].second})) break;
+      }
+      at.add(turn[0], p), at.add(turn[1], p);
+      if (!at.ref.six(p) && !wins(at, 1 - p, 2, 1000, 50000)) show(at, "a turn that leaves a win alone holds"), CHECK(false);
+      at.drop(), at.drop();
+      ++tally.left_alone;
+    }
+  }
+  for (const auto& s : node.states)
+    if (s.child) {
+      at.add(cell(node, s.action), p);
+      clauses(*s.child, at, seen, rng, tally);
+      at.drop();
+    }
 }
 
 // Every move a won root marks as winning has to win: by fours, unless the tree searched it and found a quiet way.
@@ -338,6 +385,8 @@ int main(int argc, char** argv) {
     const int winner = hxg_exact(&search.tree);
     tally.wins += winner == p, tally.losses += winner == 1 - p;
     if (!mode) audit(*search.tree.root, at, rng, tally, 0);
+    std::set<const gumbel::Node*> seen;
+    clauses(*search.tree.root, at, seen, rng, tally);
     if (winner == p) winners(search, at, rng, tally);
     if (winner != nobody) convert(search, at, winner, tally);
   }
@@ -346,6 +395,8 @@ int main(int argc, char** argv) {
   std::printf("%d searches, %lld simulations with %lld evaluations: %d won and %d lost roots\n", tally.searches, tally.simulations, tally.evaluations, tally.wins, tally.losses);
   std::printf("confirmed: %d nodes with spare stones, %d single edges; %d roots played out, longest %d placements, %d moves to positions expanded before, %d proofs lost on the way\n", tally.forced, tally.edges, tally.played, tally.longest, tally.entered, tally.forgotten);
   std::printf("kept roots: %d searched again, %d of them decided, %d turns that were passed over; %d winning moves, %d of them quiet\n", tally.kept, tally.judged, tally.passed, tally.winners, tally.quiet);
+  std::printf("wins of the opponent's: %d known at turn starts, %d turns that leave one alone lose, %d first stones leave no hope\n", tally.clauses, tally.left_alone, tally.hopeless);
+  CHECK(tally.left_alone);
   // A search may not find a deep proof again where the loser leaves the lines it knew. That is rare.
   CHECK(tally.played && 20 * (tally.forgotten - 1) <= tally.played);
 }

@@ -23,18 +23,20 @@ const auto report = solver.analyse(player, remaining, {64, 64, 128});
 
 The budget counts nodes, which are positions judged at sight and lists of attacks. `attack` is for the player's own
 win. `threat` is for the opponent's win if the player passes, and again after each defence that is tried. `defence` is
-the total for trying defences. With two stones left and no four to stop, a `defence` below 512 is not used, because it
-hardly ever finds anything. A small budget gives `unknown` more often and never a wrong answer. `plies` and `refuted` are
-upper bounds. `attack()` runs the first part alone. If it returns `unknown` with fewer `nodes` than its budget, that player
-ran out of attacks. After a win `turns()` lists the winner's turns, which win in this order against every defence.
+the total for trying defences. Below 512 it is used only where little is enough: for one look at all defences together when one
+stone is left, and for turns against a four when two are. A small budget gives `unknown` more often and never a wrong answer.
+`plies` and `refuted` are upper bounds. `attack()` runs the first part alone. If it returns `unknown` with fewer `nodes` than its
+budget, that player ran out of attacks. After a win `turns()` lists the winner's turns, which win in this order against every
+defence.
 
 ## How it works
 
 ### Board
 
 Each of the 3 x 64 grid lines is 16 bytes, a word of stones for each player. Carry-save additions count the stones in all
-64 windows of a line at once, so the windows with four or more stones and none of the opponent's take a few dozen
-instructions. A summary says which lines have fours, threes and twos, so scans visit only those.
+64 windows of a line at once. The board keeps the windows without the opponent's stones by how many stones they have, a word for
+each number, and a summary of the lines that have fours, threes and twos. A stone moves the windows through it from one word to
+the next, so a search changes three lines for each stone and counts nothing again.
 
 The board wraps around at 64 cells. Two stones at most 58 apart cannot share a window across the wrap, so the search
 stays inside a 59 x 59 frame around the stones. A position wider than that is `unknown`. The widest game in the test
@@ -48,6 +50,11 @@ and the legal moves there, and looks through the list of stones for a position t
 A four is a window with four or five stones of one player and none of the other's. A turn attacks when stopping its
 fours takes both of the defender's stones. If it takes more than two, the turn has won.
 
+Most attacks are two stones that each make a four of their own, on different lines, and each of these fours costs the defender one
+stone. The solver takes such a turn in halves: the first stone with everything that stops its four, then the second one. Twelve
+such stones make 66 turns but only 12 first halves, and the search looks at the second halves of the good ones alone. The two
+orders of a turn lead to the same position, which it knows from its table.
+
 After an attack the defender has at most four answers. Take any of the fours: one stone must fill one of its gaps, of
 which there are at most two. Take any four this leaves open: the other stone must fill one of its gaps. `cover` lists
 exactly those pairs. In the leaves below an attack has 3.7 answers on average, where the rules allow about 260,000
@@ -56,7 +63,8 @@ turns.
 Fours that share a stone lie on three lines with only that stone in common, so the blocks they need add up over the
 axes. On one axis a single block is enough exactly when all windows share an empty cell, and the first and the last
 window decide that. So one pass over the lines with threes finds every cell that makes a four and says how many blocks
-it needs. From those cells, and from the lines with twos, the solver lists every attack that needs both of its stones.
+it needs. Those that need one are the halves. From these cells, and from the lines with twos, the solver lists the attacks that
+have both stones on one line.
 
 One stone that needs two blocks by itself leaves the other one free. The solver tries that stone where it opens the
 most new threes, and then where it opens the most new twos. This is how three in a row with both ends open wins, in 22
@@ -74,16 +82,14 @@ attacker. For the defender's own fours the solver counts one stone of each group
 
 The price is a win that needs another attack after each answer. That is rare. Both halves of the leaves and the games have
 3,033 positions with two stones left and no four on the board, which makes 6,066 questions whether one side wins. With
-32,768 nodes this search finds 1,297 wins. A search that looks at each answer by itself finds 40 others and misses 25 of
-these. With 64 nodes this one finds 1,092 and the other one 807.
+32,768 nodes this search finds 1,298 wins. A search that looks at each answer by itself finds 40 others and misses 26 of
+these. With 64 nodes this one finds 1,216 and the other one 807.
 
 ### Search
 
 The search goes on with the most hopeful attack until it looks worse than the second best, with the attacker to move at every
-node. A position is worth as much as its best attack, and a new one gets a guess at the work left: it is less with more
-stones that make a four, with more of them that need two blocks and with more lines of open twos, and more with a four to
-answer first. An attack that nobody has tried yet counts by the threes it opens. The lists of attacks stay in a pool, so
-coming back to a position does not list them again.
+node. A position is worth as much as its best attack. A new position and an attack that nobody has tried get a [guess](#guesses).
+The lists of attacks stay in a pool, so coming back to a position does not list them again.
 
 An attack with a free stone gets the 4 best cells for it at first. If the budget is 4,096 nodes or more, the search
 moves on to the 64 best once the short list runs dry or has used 4,096 nodes. Each length has its own table entries,
@@ -94,6 +100,33 @@ of them and starts afresh.
 
 Before it reports a win, the solver plays the line out on the board. It counts the fours of both sides again after every
 attack. The table only suggests the attacks. A key collision can therefore lose a win, but it cannot invent one.
+
+### Guesses
+
+How good the search is depends on which attack it tries next, for with 64 nodes it can look at few of the thousands of lines. So
+the guesses are learned. Each one is the logarithm of the odds that a short search wins from there.
+
+A position is described by the things in it: the turns made, the lines on which the defender has an open three, each line with open
+twos (how many, and whether two stones can make fours on both sides), and the cells that make a four or join twos of two axes. Such
+a cell is known by the windows through it. An axis has six of them, and how many have three, two, one or none of the attacker's
+stones makes one of 210 kinds. Each thing has a row of 16 numbers, a cell the sum of the three for its kinds, cut off at zero. All
+rows are added up, and a layer of 8 turns the sum into the odds. An attack from the position adds a number for each kind of its
+stones, one for the way it was found and one for the threes of the defender's that its answers turn into fours, to odds that a second
+such layer gives the position. So a list of attacks costs one pass of the layer.
+
+`tools/threat_coach.cpp` learns the 15,938 numbers of `src/threat_guesses.inc` from the solver's own searches, without a network. It
+takes positions of self-play games, some with stones of the next turns put out of order, and asks for a win of either side. Then it
+takes a part of the attacks that a search has tried, searches from the position after each, fits the numbers to what won and starts
+the next round with them. A round of 200,000 positions takes about 30 seconds with 14 threads of a Ryzen 9 5900X.
+
+```sh
+c++ -std=c++20 -O3 -march=native tools/threat_coach.cpp -o build/threat_coach
+build/threat_coach games.txt build/threat_guesses.inc rounds=6
+```
+
+`games.txt` has a game on every line, its cells `q r q r …` in playing order for as long as the game is open. Copy the result to
+`src/threat_guesses.inc`. A change to the windows, kinds or marks in `Solver::describe` or `Solver::marks` needs a new run with
+`fresh=1`.
 
 ### Losses and must-play cells
 
@@ -109,17 +142,20 @@ satisfies them all, the position is lost. SAT solvers learn clauses in the same 
 A win against a defence on trial gets its zone as if the stones of that defence were not on the board, because another
 turn takes their place. So the clause always rules out the defence that led to it, and no defence is tried twice.
 
+With one stone left, all cells that satisfy the clauses go on trial together first, as after an attack. If the opponent wins even
+then, every turn loses. Otherwise a large budget tries them one by one.
+
 [proof-stamps.md](proof-stamps.md) keeps such conditions for whole certificates. This solver computes them for every
 proof in microseconds and lets them guide the defence.
 
 ## In the search
 
 `NeuralSearch(..., tactics=True, threat_nodes=n)` gives each game a solver (`Tree::study` in `src/gumbel.cpp`), which all
-searches of the game share. The first visit to a position asks only the network. When the search comes back, and before it
-chooses a move there, the position goes to the solver, unless somebody can win it within the turn. A third of the positions
-are never visited again. The solver gets n nodes for the opponent's win, n for trying defences and 2n for the mover's own
-win. A stone never helps the other side, so when the position before had a win for neither, only the side that just placed a
-stone is asked again.
+searches of the game share. At the first visit to a turn's start it looks for the mover's own win, with 2n nodes. If there is one,
+the network is not asked. When the search comes back to a position, and before it chooses a move there, the solver gets n nodes for
+the opponent's win and n for trying defences, and 2n for the mover's own win if the turn has begun. A third of the positions are
+never visited again. A stone never helps the other side, so when the position before had a win for neither, only the side that just
+placed a stone is asked again. Nobody asks where one turn decides.
 
 A search with a thread to itself, as in a timed turn or on the play page, leaves this work to other threads
 (`src/gumbel_scouts.hpp`). They study a new position while the network evaluates it, so such a search has both answers at the
@@ -136,6 +172,10 @@ time.
   `keep` is lost, the spare moves are too, and so is the position. A later look with more nodes may go by another win of
   the opponent's. Its `keep` then takes the place of the earlier one, because a turn that stops both wins can have one stone
   for each.
+- **A win of the opponent's stands against every turn that does not touch it.** So a search graph keeps the zones of those that turn
+  up below a turn's start there, as `clauses`, up to 24 of them. Each narrows the second stones after every other first one at
+  once, before the solver or the network sees those positions, and a first stone that no second one saves is lost. The solver
+  starts from them when it is asked about the second stone.
 - **The root** gets this budget for every fourth simulation, up to 64 times and twice as much of it for the mover's own win,
   before the network sees it. A won root needs neither the network nor simulations. A lost one asks the network which move
   to play.
@@ -172,25 +212,49 @@ The search of whole turns does so for its position and for the turns that get on
 
 All matches use paired openings and play the games out. The intervals are 95 percent.
 
-With the six-block [strip network](strip-networks.md) the solver gained 115 ± 28 Elo at equal time (276 pairs). An RTX
-3070 Ti and eight search threads played 2.4 times as many self-play placements a second without the solver, so the side
-with it got 256 simulations and the other 616. The solver's side needed 0.41 times the evaluations. At equal simulations
-128 nodes instead of 64 were worth +22 ± 27 Elo (226 pairs) and 32 instead of 64 +3 ± 32 (130 pairs). In all these matches
-the solver saw every position at the first visit, which takes more time than asking at the second.
+With the six-block [strip network](strip-networks.md) the first solver in the search gained 115 ± 28 Elo at equal time (276
+pairs). An RTX 3070 Ti and eight search threads played 2.4 times as many self-play placements a second without it, so the side with
+the solver got 256 simulations and the other 616. Giving the defender [all answers at once](#all-answers-at-once) gained 41 ± 17
+Elo on top of that at equal simulations and took two thirds of the time (2,049 pairs).
 
-That was the solver before it gave the defender [all answers at once](#all-answers-at-once). The present one finds more with
-the same nodes and takes less time. This is a tournament of 2,049 pairs with the strip network, on openings of all kinds and
-with 128 simulations a stone. The time is the processor's, for the whole search:
+Then came the learned [guesses](#guesses), attacks in halves, and in the search the look for the mover's own win before the network
+is asked and the `clauses` of a turn's start. This is a tournament of 1,359 pairs of the solver with all that against the one
+before, with the strip network, on openings of all kinds and with 128 simulations a stone. The time is the processor's, for the
+whole search, on a PC with all its threads at work:
 
 | Solver and nodes for a leaf | Elo (95 percent) | Thousand cycles an evaluation |
 | --- | ---: | ---: |
-| Before, 64 | 0 | 347 |
-| Present, 16 | -12 ± 17 | 113 |
-| Present, 32 | +10 ± 17 | 157 |
-| Present, 64, the default | +41 ± 17 | 232 |
+| Before, 64 | 0 | 295 |
+| Present, 32 | +37 ± 25 | 233 |
+| Present, 64, the default | +33 ± 26 | 347 |
+| Present, 128 | +42 ± 26 | 545 |
+| Present, 256 | +75 ± 27 | 884 |
+| Present, 1,024 | +101 ± 28 | 2,280 |
 
-In 1,005 more pairs 256 nodes gained 41 ± 19 Elo over 64 and took 646 thousand cycles, and 1,024 nodes gained 65 ± 20 and
-took 1,977 thousand. Root looks and last looks grew with the budget of a leaf here, so part of these gains may be theirs.
+Root looks and last looks grew with the budget of a leaf here, so part of these gains may be theirs. With one stone left the solver
+still tried all defences one by one, whatever the budget. That was worth 2 ± 11 Elo and took a third of its time, so below 512
+nodes it no longer does. The two changes in the search and the parts of the budget, each at equal simulations:
+
+| Change | Elo (95 percent) | Pairs |
+| --- | ---: | ---: |
+| Looking for the mover's own win before the network is asked, for 4% fewer evaluations | +23 ± 13 | 1,243 |
+| Keeping the opponent's wins at a turn's start | +23 ± 13 | 1,243 |
+| Twice the nodes for the mover's own win | +10 ± 11 | 1,454 |
+| Twice the nodes for the opponent's win | +7 ± 11 | 1,454 |
+| Twice the nodes for trying defences | +4 ± 11 | 1,454 |
+
+A quiet turn wins if the opponent then loses whatever it does, and trying defences can prove that. In 600 decided self-play games
+the winner's last turn from which the solver finds no win by fours is taken. The table says how often it proves that the turn
+played there had won, and the thousands of cycles for that:
+
+| Nodes | Before | Cycles | Present | Cycles |
+| --- | ---: | ---: | ---: | ---: |
+| 64 | 5.8% | 236 | 10.2% | 241 |
+| 256 | 10.5% | 707 | 21.0% | 509 |
+| 1,024 | 18.3% | 2,312 | 27.0% | 1,449 |
+| 4,096 | 25.8% | 6,160 | 28.5% | 3,182 |
+
+The figures from here on are from the solver before these changes.
 
 A small network that runs on the CPU and is weak at tactics gains more. These matches are at equal simulations, and a leaf
 got 64 nodes for each side's win and 128 for defences.
@@ -278,20 +342,20 @@ trees. `threat_corpus.py` writes the benchmark positions from the fixtures in th
 ## Measurements
 
 These are from one thread of a busy desktop with a Ryzen 9 5900X, with g++ 15.2 and the flags of the release build. A look
-for a win or a fork takes 0.12 to 0.16 µs, a list of attacks 0.65 µs and a node of a search about 0.6 µs.
+for a win or a fork takes 0.14 to 0.17 µs, a list of attacks 0.6 to 0.7 µs and a node of a search 0.6 to 0.8 µs.
 
 What a leaf analysis adds to the one-turn rules, with budgets 64, 64 and 128. Leaves are game positions with one to
 four plausible stones added, from the half of the games that was not used for fitting.
 
 | Positions | Stones left | Time | New wins | New losses | Under a threat | Cells kept |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 972 leaves | 1 | 24 µs | 4.8% | 2.1% | 23.6% | 15.5 |
-| 907 leaves | 2 | 17 µs | 13.8% | 0.8% | 25.4% | 41.9 |
-| 1,866 game positions | 1 | 19 µs | 1.2% | 1.4% | 20.0% | 13.2 |
-| 1,892 game positions | 2 | 17 µs | 3.1% | 0.7% | 35.5% | 43.4 |
+| 972 leaves | 1 | 14 µs | 5.0% | 1.7% | 25.7% | 19.9 |
+| 907 leaves | 2 | 19 µs | 15.0% | 0.9% | 26.0% | 44.2 |
+| 1,866 game positions | 1 | 16 µs | 1.7% | 1.4% | 21.0% | 17.2 |
+| 1,892 game positions | 2 | 26 µs | 3.9% | 0.8% | 36.5% | 44.7 |
 
 The averages hide two cases. Facing a four, 1 or 2 cells are left of about 730 legal moves. Against a deeper threat it
-is about 22 with one stone left and 73 with two.
+is about 28 with one stone left and 74 with two.
 
 Wins found and time per position, for positions with two stones left and no four on the board. Six's solver is
 `tools/six/src/threats.cpp`. The Rust times include the certificate and its check, which this solver does not make. The times
@@ -299,11 +363,11 @@ of both are from a laptop with a Ryzen AI 7 PRO 350, which is about as fast.
 
 | Solver and budget | 699 leaves: won | Time | 1,597 game positions: won | Time |
 | --- | ---: | ---: | ---: | ---: |
-| Here, 64 nodes | 121 | 9 µs | 51 | 7 µs |
-| Here, 256 | 130 | 19 µs | 61 | 17 µs |
-| Here, 1,024 | 134 | 42 µs | 68 | 42 µs |
-| Here, 4,096 | 136 | 112 µs | 74 | 126 µs |
-| Here, 32,768 | 137 | 295 µs | 76 | 378 µs |
+| Here, 64 nodes | 129 | 11 µs | 68 | 8 µs |
+| Here, 256 | 134 | 22 µs | 74 | 19 µs |
+| Here, 1,024 | 135 | 48 µs | 75 | 44 µs |
+| Here, 4,096 | 137 | 163 µs | 76 | 146 µs |
+| Here, 32,768 | 137 | 425 µs | 76 | 443 µs |
 | Six, 2 turns and 64 nodes | 85 | 76 µs | 26 | 61 µs |
 | Six, 8 turns and 64 nodes | 94 | 186 µs | 33 | 149 µs |
 | Six, 8 and 256 | 115 | 457 µs | 48 | 373 µs |
@@ -313,13 +377,13 @@ of both are from a laptop with a Ryzen AI 7 PRO 350, which is about as fast.
 | Rust, 256 | 95 | 3.0 ms | | |
 | Rust, 2,500 | 123 | 15 ms | | |
 
-It wins 12 of the 22 puzzles in 10,603 nodes and 7 ms together, and runs out of attacks in the others. `0l4291i_live`,
+It wins 12 of the 22 puzzles in 15,986 nodes and 15 ms together, and runs out of attacks in the others. `0l4291i_live`,
 `lz60mfb`, `qietby7` and `zrugh2x` are won, but every line of attacks has an answer that asks for another one. Three of the
 others are lost for the player to move, which `analyse` proves in 0.2 ms or less. `94gnnol`, `l9mxn59` and `mvp2lvc` stay
 `unknown`, also for the Rust solver at 200,000 nodes.
 
-Running out of attacks early is a reliable sign. Of the 6,066 questions [above](#all-answers-at-once), 4,039 run out of
-attacks within 64 nodes. With 32,768 nodes 7 of these are won, because more free stones are tried then, and 17 by a search that
+Running out of attacks early is a reliable sign. Of the 6,066 questions [above](#all-answers-at-once), 3,853 run out of
+attacks within 64 nodes. With 32,768 nodes 3 of these are won, because more free stones are tried then, and 9 by a search that
 looks at each answer by itself.
 
 ## Limits

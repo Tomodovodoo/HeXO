@@ -270,6 +270,8 @@ struct alignas(cache_line) Node : std::enable_shared_from_this<Node> {
  // Canonical legal-action order is stable for this context. One bit per move
  // records exclusions already applied to the carried average before eviction.
  std::vector<uint64_t> carried_excluded;
+ // At a turn's start: wins of the opponent's that stand after every turn which does not touch them (Tree::absorb).
+ std::vector<hexo::threat::Clause> clauses;
  // A queried root's comparison distribution is not its improved playing policy.
  // Retain the last root's own credits separately from shared visits; `published`
  // says that there are any. Sparse canonical indices survive eviction without
@@ -438,6 +440,7 @@ struct Archive {
   return sizeof(Node)+2*sizeof(void*)+n.payload()+n.states.capacity()*sizeof(EdgeState)
    +n.slots.bytes()+n.cold.capacity()*sizeof(ColdBlock)
    +n.carried_excluded.capacity()*sizeof(uint64_t)
+   +std::accumulate(n.clauses.begin(),n.clauses.end(),n.clauses.capacity()*sizeof(hexo::threat::Clause),[](size_t sum,const auto& c){return sum+c.bytes();})
    +n.policy_credits.capacity()*sizeof(decltype(n.policy_credits)::value_type)
    +n.parents.capacity()*sizeof(Parent)+size_t(n.stones)*(sizeof(HistoryLink)+2*sizeof(void*));
  }
@@ -1403,17 +1406,20 @@ struct Tree : Settings {
   schedule(selectable());
   prepare_root();
  }
- using Found=hexo::threat::Verdict;
+ using Found=hexo::threat::Verdict;using Clause=hexo::threat::Clause;
+ // The position before the last stone of `path`, if the graph has it.
+ const Node* previous(const Path& path)const {
+  if(!path.edges.empty())return path.edges.back().node;
+  return !lineage.empty() && lineage.front().first->stones+1==int(path.history.size())?lineage.front().first:nullptr;
+ }
  // What the threat solver may spend on the position `path` leads to: `times` threat_nodes for the opponent's win, as many for
  // trying defences, and twice as many for the mover's own win, or four times at a root, whose win decides the move, unless
  // that has had as much before. A stone never helps the other side, so after a position that was calm for as much only the
- // side that just placed one can have a new win.
- hexo::threat::Budget allowance(const Path& path,int times)const {
-  const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(times),own=(times>1?4:2)*nodes;const Node* before=nullptr;
-  if(!path.edges.empty())before=path.edges.back().node;
-  else if(!lineage.empty() && lineage.front().first->stones+1==int(path.history.size()))before=lineage.front().first;
+ // side that just placed one can have a new win, unless one of the opponent's is known (`threatened`).
+ hexo::threat::Budget allowance(const Path& path,int times,bool threatened=false)const {
+  const uint32_t nodes=uint32_t(threat_nodes)*uint32_t(times),own=(times>1?4:2)*nodes;const Node* before=previous(path);
   const bool calm=before && before->calm && before->studied>=times,same=calm && before->player==path.player;
-  return {(calm && !same) || path.leaf->attacked>=2*times?0:own,same?0:nodes,nodes};
+  return {(calm && !same) || path.leaf->attacked>=2*times?0:own,same && !threatened?0:nodes,nodes};
  }
  // The solver that a game keeps has a small table, which stays in the processor's cache while many games take turns.
  hexo::threat::Solver& solver(){
@@ -1422,8 +1428,10 @@ struct Tree : Settings {
  // Asks the threat solver about the position `path` leads to, which nobody can win within this turn: who wins by fours, and
  // which actions stop the opponent from it.
  void study(Path& path,int times){
+  const Node* start=path.remaining==2?path.leaf:previous(path);
+  std::span<const Clause> known;if(start && start->player==path.player)known=start->clauses;
   const auto ask=[&](hexo::threat::Solver& asked){
-   asked.sync(path.history);path.report=asked.analyse(path.player,path.remaining,allowance(path,times));
+   asked.sync(path.history);path.report=asked.analyse(path.player,path.remaining,allowance(path,times,!known.empty()),known);
   };
   if(times==1)ask(solver());else{const Loan large;ask(*large);}
   note(path,times);
@@ -1460,6 +1468,82 @@ struct Tree : Settings {
   }
   announce(node.position,turn);
  }
+ static hexo::threat::Cell outside(Cell c){return {c.q,c.r};}
+ // Gives the actions without a proof that are not among `kept`, which is sorted, this verdict. True if that changed any.
+ static bool confine(Node& node,const std::vector<int>& kept,const Verdict& other){
+  if(node.states.empty() && node.untouched==Verdict{}){node.presume(other);for(int i:kept)node.verdict(i,{});return int(kept.size())<node.size();}
+  bool changed=false;
+  for(int i=0;i<node.size();++i)if(const auto& e=node.state(i);e.exact_winner<0 && !std::binary_search(kept.begin(),kept.end(),i)){Verdict v=other;v.eligible=e.eligible;node.verdict(i,v);changed=true;}
+  return changed;
+ }
+ // The actions that place a stone on one of the cells which `each` calls a function with, sorted.
+ template<class Each> static std::vector<int> among(const Node& node,Each each){
+  std::vector<int> out;each([&](hexo::threat::Cell c){if(const int i=node.find({c.q,c.r});i>=0)out.push_back(i);return false;});
+  std::sort(out.begin(),out.end());out.erase(std::unique(out.begin(),out.end()),out.end());return out;
+ }
+ // With one stone left every action loses that leaves a win of the opponent's alone. The turn's first stone was on the board when
+ // the solver found it, or else is `first`. True if that refuted any.
+ static bool narrow(Node& node,const Clause& c,const Cell* first=nullptr){
+  if(!node.expanded || node.exact_winner>=0 || (first && c.has(outside(*first))))return false;
+  const auto kept=among(node,[&](auto f){if(first)c.partners(outside(*first),f);else c.cells(f);});
+  return confine(node,kept,{1-node.player,c.plies+1,true});
+ }
+ // Within how many placements every turn with a stone at `first` loses to one of these wins, 0 if one may hold.
+ static int hopeless(const std::vector<Clause>& clauses,Cell first){
+  const auto u=outside(first);const Clause* left=nullptr;int plies=0;
+  for(const auto& c:clauses)if(!c.has(u)){if(!left)left=&c;plies=std::max(plies,c.plies);}
+  const auto holds=[&](auto v){return std::all_of(clauses.begin(),clauses.end(),[&](const auto& c){return c.stopped(u,v);});};
+  return !left || left->partners(u,holds)?0:plies+2;
+ }
+ // Adds a win of the opponent's to what is known at a turn's start. That refutes the first stones that no second one saves, and
+ // after each of the others every second stone that leaves a win alone which the first one does not touch.
+ void absorb(Node& start,const Clause& c){
+  if(!start.expanded || start.exact_winner>=0 || start.remaining!=2)return;
+  auto& known=start.clauses;
+  for(const auto& old:known)if(old.within(c))return;
+  std::erase_if(known,[&](const auto& old){return c.within(old);});
+  if(known.size()>=24)return;
+  known.push_back(c);bool changed=false,spare=false;
+  start.each_state([&](const EdgeState& e){spare|=e.spare;});
+  if(!spare){   // the first one: every turn worth playing has a stone on one of these
+   const auto kept=among(start,[&](auto f){c.entries(f);});const Verdict other{-1,c.plies+2,false,false,true};
+   if(start.states.empty() && start.untouched==Verdict{}){start.presume(other);for(int i:kept)start.verdict(i,{});}
+   else for(int i=0;i<start.size();++i)if(const auto& e=start.state(i);e.shared() && e.exact_winner<0 && !std::binary_search(kept.begin(),kept.end(),i))start.verdict(i,other);
+   changed=true;
+  }
+  for(int i=0;i<start.size();++i)if(const auto& e=start.state(i);e.exact_winner<0 && !e.spare)
+   if(const int plies=hopeless(known,start.action(i)))changed|=start.prove(i,1-start.player,plies,true);
+  if(changed){settle(start);learn(start);revise(start);}
+  if(start.exact_winner>=0)return;
+  for(size_t k=0;k<start.states.size();++k)if(const auto half=start.states[k].child){
+   const Cell first=cell(start.states[k].cell);
+   if(narrow(*half,c,&first)){settle(*half);learn(*half);revise(*half);}
+  }
+ }
+ // Applies the wins known at the turn's start to a new position after its first stone.
+ void listen(const Path& path,Node& node){
+  const Node* start=path.remaining==1?previous(path):nullptr;if(!start || start->player!=node.player)return;
+  bool changed=false;for(const auto& c:start->clauses)changed|=narrow(node,c,&path.history.back());
+  if(changed)settle(node);
+ }
+ // Hands the wins that the solver has just found to the turn they stand against.
+ void tell(Path& path){
+  auto clauses=std::move(path.report.clauses);if(!graph || clauses.empty())return;
+  const bool won=path.report.verdict==Found::win;const int loser=won?1-path.player:path.player;
+  size_t above=path.edges.size();Node* at=path.leaf;   // a position of the loser's, and the edges on the way there
+  if(won){
+   // The winner's stones of the same turn have to go down as well.
+   for(;above && path.edges[above-1].node->player==path.player;--above){
+    const auto own=outside(cell(path.edges[above-1].edge().cell));
+    for(auto c=clauses.begin();c!=clauses.end();)if(c->add(own)){++c->plies;++c;}else c=clauses.erase(c);
+   }
+   if(!above)return;
+   at=path.edges[--above].node;bool changed=false;for(const auto& c:clauses)changed|=narrow(*at,c);
+   if(changed){settle(*at);learn(*at);revise(*at);}
+  }
+  if(at->remaining==1){if(!above || path.edges[above-1].node->player!=loser)return;at=path.edges[above-1].node;}
+  for(const auto& c:clauses)absorb(*at,c);
+ }
  // Installs the solver's report on an expanded node: the winning turn, a loss, or the actions left against a threat. With one
  // stone left every other action loses. With two each turn needs one of them, so the others are spare. An earlier look may have
  // gone by another win of the opponent's: a turn that stops both can have one stone for each, so what one look passes over
@@ -1485,8 +1569,9 @@ struct Tree : Settings {
  // and what the solver finds narrows those moves or refutes the way there.
  void study_again(Path& path,Node& node){
   path.history=board.cells;path.legal=node.moves;path.player=node.player;path.remaining=node.remaining;
-  study(path,1);heed(path,node);path.report={};
+  study(path,1);heed(path,node);
   if(graph && node.exact_winner>=0){learn(node);revise(node);}
+  tell(path);path.report={};
  }
  // One of the positions whose evaluation the searches from this root have asked for, each as likely as another: at a node
  // of N visits a walk from the root ends with chance 1/N, else it goes on to a child in proportion to its visits. Returns
@@ -1512,6 +1597,7 @@ struct Tree : Settings {
   if(!root->expanded || root->studied>=times || root->exact_winner>=0 || board.winner>=0)return;
   Path path;path.leaf=root.get();path.history=board.cells;
   capture(path);study(path,times);heed(path,*root);if(graph){learn(*root);revise(*root);}
+  tell(path);
  }
  // A last look at the position after the root's action i, a turn's last stone, before it is played: the question whether the
  // opponent wins there by force, with `times` the budget for a mover's own win, or null when that is known.
@@ -1531,6 +1617,8 @@ struct Tree : Settings {
   if(path.report.verdict!=Found::win)return true;
   if(next){path.leaf=next.get();remember(path);}
   if(next && next->expanded){heed(path,*next);learn(*next);revise(*next);}else mark(action,path.player,1+path.report.plies);
+  // The same win stands against every other last stone that leaves it alone.
+  if(graph){bool changed=false;for(const auto& c:path.report.clauses)changed|=narrow(*root,c);if(changed){settle(*root);learn(*root);revise(*root);}}
   return false;
  }
  // Tree search: each edge keeps the running mean of the values backed up through it. Graph search (MCGS): each node has
@@ -1665,6 +1753,13 @@ struct Tree : Settings {
   bool immediate=!path.own.empty() || !left;
   // A won root needs no evaluation, only the winning turn.
   if(solves() && !immediate && path.edges.empty() && !node->expanded){study(path,attention());immediate=path.report.verdict==Found::win;}
+  // A turn's start that its mover wins needs no evaluation either. Helpers find that out while the network evaluates it.
+  if(graph && !state->scouts && solves() && !immediate && !path.edges.empty() && path.remaining==2 && !node->expanded && !node->attacked)
+   if(const uint32_t nodes=allowance(path,1).attack){
+    solver().sync(path.history);path.report=solver().attack(path.player,2,nodes);node->attacked=2;
+    if(path.report.verdict==Found::win){remember(path);tell(path);return finish(path,1);}
+    path.report={};
+   }
   // The network cannot judge a board wider than its largest crop. Below the root such a position counts as good as the one
   // before it; only a root that wide stops a search. Fewer than 32 stones, each within eight cells of another, always fit.
   if(!immediate && !path.edges.empty() && path.history.size()>=32 && !crop(path)){
@@ -1716,7 +1811,7 @@ struct Tree : Settings {
   if(node.exact_winner>=0 && node.exact_winner!=node.player)node.presume({node.exact_winner,node.distance,true,true});
   if(tactics)classify(path,node);
   if(path.study){path.report=Scouts::report(*path.study,solver());note(path,1);}
-  if(solves())heed(path,node);
+  if(solves()){heed(path,node);listen(path,node);}
   if(at_root && root_noise>0 && root_concentration>0)draw_noise();
   if(graph){
    // A live expanded peer of the position hands over its edge proofs; the shared outcome keeps them when no peer
@@ -1725,6 +1820,7 @@ struct Tree : Settings {
    if(auto o=outcomes.find(node.position);o!=outcomes.end())apply(o->second,node);
    inherit_half_losses(node);
    if(shared)link(path,node);
+   tell(path);
   }
  }
  // Completes a request with the evaluation of its position or, without one, with what is proven of it: a win within

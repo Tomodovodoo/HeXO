@@ -2961,7 +2961,8 @@ class ThreatSolver(unittest.TestCase):
             graphs = [GameGraph(evaluator, 'made up', h, tactics=True, limit=256, puct=1.8, gumbel_scale=0., threat_nodes=nodes)
                       for h in histories]
             pools = [SearchPool(group, quantum=16, views=1, work=32) for group in ([graphs] if together else [[g] for g in graphs])]
-            service, found = InferenceService(pools, [evaluator], batch_size=64), {}
+            # Answer looks at a row's canvas, which must not depend on what else is in the batch.
+            service, found = InferenceService(pools, [evaluator], batch_size=64, merge_cells=0), {}
             try:
                 service.start(continuous=True)
                 service.launch()
