@@ -46,11 +46,14 @@ def main():
     config.write_text(f'[patch."{URL}"]\n'+"".join(
         f'{name} = {{ path = {json.dumps((source/"hexo-rs"/name).as_posix())} }}\n' for name in names), encoding="utf-8")
     command = [args.cargo, "build", "--release", "--locked", "--manifest-path", str(package/"Cargo.toml"),
-               "--config", str(config)]
-    subprocess.run(command, check=True)
+               "--config", str(config), "--target-dir", str(package/"target"), "--message-format=json-render-diagnostics"]
+    output = subprocess.check_output(command, encoding="utf-8")
     executable = package/"target/release/hexo-strix-learned"
     if os.name == "nt":
         executable = executable.with_suffix(".exe")
+    events = (json.loads(line) for line in output.splitlines() if line.startswith("{"))
+    if not any(executable in map(Path, event["filenames"]) for event in events if event["reason"] == "compiler-artifact"):
+        raise ValueError(f"Cargo did not report {executable}. Check the configured build target.")
     report = dict(upstream=URL, revision=REVISION, patch_file=relative,
         pristine_sha256=hashlib.sha256(pristine).hexdigest(), patched_sha256=hashlib.sha256(patched).hexdigest(),
         patch="cfg(not(wasm32)) -> cfg(target_os = \"linux\") for unused inference_subprocess module",
