@@ -1,6 +1,11 @@
 """Offline proof pass (dense_solve): gate and solve on a position with a known win, windows, lookback, sidecars,
 the restart buffer, restart games in the actor, and the learner's use of sidecar labels. CPU only, tiny models."""
+import contextlib
 from dataclasses import asdict, replace
+import functools
+import hashlib
+import io
+import itertools
 import json
 from pathlib import Path
 import tempfile
@@ -23,7 +28,7 @@ from dense_data import player_at
 from forcing_material import worth_solving
 from hexo import Game
 from proof import VerificationTimeout
-from tactical_proof import NativeTactics
+from tactical_proof import IsolatedTactics, NativeTactics, library
 from tests import slow
 from tests.test_dense import source_shard, winning_game, write_games
 from tests.test_dense_solver import TINY, tiny_model
@@ -463,6 +468,203 @@ class WorkerCountTests(unittest.TestCase):
             self.assertEqual(coordinator.workers()[0], 3)
             now[0] += dense_solve.STALE_SECONDS+1
             self.assertEqual(coordinator.workers()[0], 1)
+
+
+class UnavailableSolverTests(unittest.TestCase):
+    """A solver that cannot start (worker exit code 18) gives a shard neither a result nor a failed attempt."""
+    OLDEST, NEWEST = '1000000000001', '1000000000002'
+    SLOW, VERDICT = 'tactical worker not ready; replaced', 'no verified strategy'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.run = new_run(Path(tmp.name)/'run')
+        for name in (self.OLDEST, self.NEWEST):
+            shard_of(self.run, name, [episode(PREFIX, -1)])
+        (self.run/'.solve').mkdir()
+        self.answer = self.run/'.solve'/f'{self.NEWEST}.json'
+
+    def worker(self, engine):
+        """Exit code of the shard worker entry point on NEWEST, which asks three queries of IsolatedTactics `engine`."""
+        argv = ['dense_solve.py', '--run', str(self.run), '--shard', self.NEWEST]
+        with unittest.mock.patch.object(dense_solve, 'IsolatedTactics', engine), \
+                unittest.mock.patch.object(dense_solve, 'below_normal'), \
+                unittest.mock.patch.object(dense_solve, 'worth_solving', return_value=True), \
+                unittest.mock.patch('sys.argv', argv), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                dense_solve.main()
+            except SystemExit as stop:
+                return stop.code
+        return 0
+
+    @staticmethod
+    def scripted(*reasons):
+        """A solver whose queries end UNKNOWN with `reasons` in turn, the last one repeating."""
+        tactics = unittest.mock.Mock()
+        tactics.history.side_effect = (dict(status='UNKNOWN', reason=reason, elapsed_ms=1.)
+                                       for reason in itertools.chain(reasons, itertools.repeat(reasons[-1])))
+        return tactics
+
+    def coordinator(self, codes, workers=1):
+        """A pass with clock self.now whose spawned workers exit with `codes` in turn (None: runs until killed)."""
+        self.now, self.started, self.processes = 1000., [], []
+
+        def spawn(name):
+            code = codes.pop(0)
+            if code == 0:
+                write_json(self.run/'.solve'/f'{name}.json', dict(windows=[], entries=[], observations=[],
+                                                                  stats=dense_solve.new_stats()))
+            self.started.append(name)
+            self.processes.append(Process() if code is None else SimpleNamespace(poll=lambda: code))
+            return self.processes[-1]
+        coordinator = dense_solve.Pass(self.run, self.run, replace(SMALL, solve_workers_min=workers), clock=lambda: self.now)
+        coordinator.spawn = spawn
+        return coordinator
+
+    def sidecars(self):
+        return sorted(p.parent.name for p in (self.run/'shards').glob(f'*/{dense_data.SIDECAR}'))
+
+    def errors(self):
+        events = [json.loads(line) for line in (self.run/'events.jsonl').read_text().splitlines()]
+        return [e for e in events if e['kind'] == 'error']
+
+    def test_a_real_solver_startup_failure_leaves_the_shard_pending(self):
+        package = self.run/'solver'
+        coordinator = dense_solve.Pass(self.run, self.run, SMALL)
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                if not missing:
+                    # Reject changed source before the stand-in binary could be loaded.
+                    binary = library(package)
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(b'placeholder')
+                    (package/'source').write_bytes(b'changed')
+                    write_json(binary.with_suffix(binary.suffix+'.json'),
+                               dict(binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                                    sources={'source': hashlib.sha256(b'original').hexdigest()}))
+                code = self.worker(functools.partial(IsolatedTactics, package))
+                if not code:
+                    coordinator.record(self.NEWEST, json.loads(self.answer.read_text()))
+                self.assertEqual(self.sidecars(), [])
+                self.assertEqual(coordinator.pending(), [self.NEWEST, self.OLDEST])
+                self.assertEqual(code, 18)
+                self.assertFalse(self.answer.exists())
+
+    def test_recovery_keeps_a_previous_shards_proofs(self):
+        older = self.run/'shards'/self.OLDEST
+        dense_solve.write_sidecar(older, [dict(game=0, kind='deblunder', first_ply=1, owner=1)])
+        original = (older/dense_data.SIDECAR).read_bytes()
+        coordinator = self.coordinator([18, 0])
+        self.assertTrue(coordinator.step())
+        self.assertTrue(coordinator.step())
+        self.assertEqual(coordinator.pending(), [self.NEWEST])
+        self.assertEqual((older/dense_data.SIDECAR).read_bytes(), original)
+        self.now += 3600.
+        self.assertTrue(coordinator.step())
+        self.assertFalse(coordinator.step())
+        self.assertEqual(self.started, [self.NEWEST, self.NEWEST])
+        self.assertEqual((older/dense_data.SIDECAR).read_bytes(), original)
+
+    def test_a_solver_process_that_cannot_be_created_is_unavailable(self):
+        self.assertEqual(self.worker(unittest.mock.Mock(side_effect=OSError('no process'))), 18)
+        self.assertFalse(self.answer.exists())
+
+    def test_a_startup_problem_is_unavailable_only_when_it_repeats(self):
+        for reasons, code, queries in (((self.SLOW,), 18, 2), ((self.SLOW, self.VERDICT), 0, 4),
+                                       ((self.VERDICT, 'tactical worker failed to start: exit'), 18, 3)):
+            with self.subTest(reasons=reasons):
+                self.answer.unlink(missing_ok=True)
+                tactics = self.scripted(*reasons)
+                self.assertEqual(self.worker(lambda: tactics), code)
+                self.assertEqual((tactics.history.call_count, tactics.close.call_count), (queries, 1))
+                self.assertEqual(self.answer.exists(), code == 0)
+
+    def test_clean_empty_solves_and_tolerated_failures_publish_an_empty_sidecar(self):
+        for reason, failures in ((self.VERDICT, 0), ('hard deadline; tactical worker killed', 3),
+                                 ('tactical worker exited (memory cap or crash)', 3), ('tactical worker pipe closed', 3)):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.worker(lambda: self.scripted(reason)), 0)
+                result = json.loads(self.answer.read_text())
+                self.assertEqual((result['windows'], result['stats']['failures']), ([], failures))
+                coordinator = dense_solve.Pass(self.run, self.run, SMALL)
+                coordinator.record(self.NEWEST, result)
+                sidecar = self.run/'shards'/self.NEWEST/dense_data.SIDECAR
+                self.assertEqual((sidecar.read_bytes(), coordinator.pending()), (b'', [self.OLDEST]))
+                sidecar.unlink()
+
+    def test_an_outage_keeps_the_backlog_and_recovers_without_a_restart(self):
+        coordinator = self.coordinator([18, 18, 18, 0, 0])
+        for tries in range(1, 4):
+            for _ in range(3):  # start, collect, wait
+                self.assertTrue(coordinator.step())
+            status = json.loads((self.run/'solver-status.json').read_text())
+            self.assertEqual((self.started, self.sidecars()), ([self.NEWEST]*tries, []))
+            self.assertEqual((status['stage'], status['shards_pending'], status['shards_failed']),
+                             ('solver unavailable', 2, {}))
+            self.now += 3600.
+        self.assertEqual([coordinator.step() for _ in range(3)], [True, True, False])
+        self.assertEqual(self.started, [self.NEWEST]*4+[self.OLDEST])
+        self.assertEqual(self.sidecars(), [self.OLDEST, self.NEWEST])
+        self.assertEqual((coordinator.failed, len(self.errors())), ({}, 1))
+
+    def test_only_one_worker_probes_recovery(self):
+        coordinator = self.coordinator([18, 18, 0, 0], workers=2)
+        coordinator.step()
+        coordinator.step()
+        self.now += 60.
+        coordinator.step()
+        self.assertEqual(self.started, [self.NEWEST, self.OLDEST, self.NEWEST])
+        self.assertTrue(coordinator.step())
+        self.assertEqual(self.started[-1], self.OLDEST)
+        self.assertFalse(coordinator.step())
+        self.assertEqual((self.sidecars(), len(self.errors())), ([self.OLDEST, self.NEWEST], 1))
+
+    def test_once_drains_existing_workers_and_reports_the_outage_even_after_a_long_drain(self):
+        coordinator = self.coordinator([18, None], workers=2)
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            self.assertLessEqual(len(sleeps), 3)
+            self.now += 70.
+            if len(sleeps) == 3:
+                write_json(self.run/'.solve'/f'{self.OLDEST}.json',
+                           dict(windows=[], entries=[], observations=[], stats=dense_solve.new_stats()))
+                self.processes[1].poll = lambda: 0
+
+        with self.assertRaisesRegex(RuntimeError, 'solver unavailable'):
+            coordinator.loop(once=True, sleep=sleep)
+        self.assertFalse(self.processes[1].killed)
+        self.assertEqual(self.started, [self.NEWEST, self.OLDEST])
+        self.assertEqual((coordinator.failed, coordinator.pending()), ({}, [self.NEWEST]))
+        self.assertEqual((self.sidecars(), len(self.errors())), ([self.OLDEST], 1))
+
+    def test_outages_do_not_change_the_attempts_of_a_failing_shard(self):
+        coordinator = self.coordinator([18, 1, 18, 1])
+        for _ in range(12):
+            working = coordinator.step(limit=1)
+            self.now += 3600.
+        self.assertFalse(working)
+        self.assertEqual((self.started, coordinator.failed), ([self.NEWEST]*4, {self.NEWEST: 2}))
+        self.assertEqual([e['attempts'] for e in self.errors() if 'attempts' in e], [1, 2])
+        self.assertEqual(self.sidecars(), [])
+
+    def test_shutdown_during_an_outage_stops_running_workers_and_keeps_shards_pending(self):
+        coordinator, sleeps = self.coordinator([18, None], workers=2), []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            self.assertFalse(self.processes[1].killed)
+            if len(sleeps) == 3:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            coordinator.loop(sleep=sleep)
+        self.assertEqual(sleeps, [1.]*3)
+        self.assertEqual(self.started, [self.NEWEST, self.OLDEST])
+        self.assertTrue(self.processes[1].killed)
+        self.assertEqual((coordinator.failed, self.sidecars()), ({}, []))
+        resumed = dense_solve.Pass(self.run, self.run, SMALL)
+        self.assertEqual(resumed.pending(), [self.NEWEST, self.OLDEST])
 
 
 class RestartBufferTests(unittest.TestCase):
