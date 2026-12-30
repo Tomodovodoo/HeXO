@@ -75,7 +75,7 @@ if hasattr(native, 'hxg_view'):
     bind('hxg_view_counters', None, ptr, ptr)
     bind('hxg_root_credits', C.c_int, ptr, ptr)
 HOLD = -3  # hxg_next: the search waits at its armed hold
-GRAPH_LIMIT = 32768  # expanded nodes a GameGraph keeps between searches, about 6 KB each at 540 legal moves
+GRAPH_LIMIT = 32768  # expanded nodes a GameGraph keeps between searches, about 4 KB each at 670 legal moves
 PV_DROP = .05       # completed-Q fall (value units, -1 to 1) of the chosen stone that sends a checked search back
 # How a tree searches (see NeuralSearch): each setting with its native setter.
 SETTINGS = {name: getattr(native, 'hxg_'+name) for name in (

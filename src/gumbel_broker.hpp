@@ -814,8 +814,8 @@ inline std::vector<Cell> winning_turn(owner::Owner& owner,Cell first){
  auto found=owner.game->outcomes.find(gumbel::keys(after).first);
  if(found==owner.game->outcomes.end() || found->second.player!=side || found->second.winner!=side)return {};
  const gumbel::EdgeProof* second=nullptr;
- for(auto& e:found->second.edges)if(e.winner==side && after.legal(e.action) && (!second || e.distance<second->distance))second=&e;
- return second?std::vector<Cell>{first,second->action}:std::vector<Cell>{};
+ for(auto& e:found->second.edges)if(e.winner==side && after.legal(gumbel::cell(e.action)) && (!second || e.distance<second->distance))second=&e;
+ return second?std::vector<Cell>{first,gumbel::cell(second->action)}:std::vector<Cell>{};
 }
 inline RootEvent Producer::result(int index,uint64_t token,uint64_t sequence){
  auto build_start=broker.progress_enabled?Clock::now():Clock::time_point{};

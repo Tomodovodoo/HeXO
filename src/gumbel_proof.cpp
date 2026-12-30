@@ -501,8 +501,8 @@ struct Loop {
     {Restore restore(board);for(int i=0;i<job.move_count;++i){Cell c{job.moves[2*i],job.moves[2*i+1]};if(!board.legal(c))throw std::runtime_error("Illegal winning witness");board.make(c);}
      if(board.winner<0 && board.player==player)throw std::runtime_error("Incomplete winning turn");}
     int distance=job.move_count+4*(int(job.info[2])-1);Cell first{job.moves[0],job.moves[1]};
-    if(job.move_count==2){Restore restore(board);board.make(first);publish(view,board,{player,player,distance-1,int(board.history.size()),true,{{Cell{job.moves[2],job.moves[3]},player,distance-1,true}}});}
-    publish(view,board,{player,player,distance,int(job.history.size()),true,{{first,player,distance,true}}});view.proof_root();
+    if(job.move_count==2){Restore restore(board);board.make(first);publish(view,board,{player,player,distance-1,int(board.history.size()),true,{{Cell{job.moves[2],job.moves[3]},player,distance-1,true}},{}});}
+    publish(view,board,{player,player,distance,int(job.history.size()),true,{{first,player,distance,true}},{}});view.proof_root();
    }else if(!hxg_prove_loss(&view,1-player,4*int(job.info[2])+2))throw std::runtime_error(gumbel::error);
    view.trim_archive();f.remember(job.history,*view.root);f.tasks.erase(task.key);++installed;
    if(!job.result.empty()){records.push_back("{\"id\":"+std::to_string(job.id)+",\"game\":"+std::to_string(job.game)+",\"generation\":"+std::to_string(job.generation)+",\"request\":"+job.context+",\"result\":"+job.result+'}');if(records.size()>512)records.pop_front();}

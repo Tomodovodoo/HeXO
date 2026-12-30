@@ -6,16 +6,16 @@
 #include <functional>
 #include <set>
 #include <thread>
-static std::shared_ptr<feeding::Prediction> evaluation(std::vector<float> logits){
- auto p=std::make_shared<feeding::Prediction>();p->logits=std::move(logits);p->complete();return p;
+static std::shared_ptr<feeding::Prediction> evaluation(const std::vector<float>& logits){
+ auto p=std::make_shared<feeding::Prediction>();p->complete(logits);return p;
 }
 static std::shared_ptr<const gumbel::Moves> listed(const std::vector<Cell>& cells){
- auto moves=std::make_shared<gumbel::Moves>();for(auto c:cells)moves->push_back({int16_t(c.q),int16_t(c.r)});return moves;
+ auto moves=std::make_shared<gumbel::Moves>();for(auto c:cells)moves->add(c.q,c.r,1);return moves;
 }
 // Expands a node with these legal moves, given in order, and an evaluation that is its value so far; without logits the
 // moves are equally likely.
 static void expand(gumbel::Node& n,const std::vector<Cell>& moves,std::vector<float> logits={}){
- logits.resize(moves.size());auto p=evaluation(std::move(logits));p->mean=n.value;n.expand(listed(moves),p);
+ logits.resize(moves.size());auto p=evaluation(logits);p->mean=n.value;n.expand(listed(moves),p);
 }
 static std::vector<Cell> row(int count){std::vector<Cell> out;for(int i=0;i<count;++i)out.push_back({i,0});return out;}
 // Completes a request with a logit and a value for every legal move, 0 unless given.
@@ -40,6 +40,23 @@ int main(){
    std::vector<float> logits;for(int i=0;i<count;++i)logits.push_back(float(int(rng()%uint64_t(kinds)))/float(kinds)*-9);
    std::vector<int> order(static_cast<size_t>(count));std::iota(order.begin(),order.end(),0);std::stable_sort(order.begin(),order.end(),[&](int a,int b){return logits[size_t(a)]>logits[size_t(b)];});
    const auto p=evaluation(logits);assert(p->leaders==std::min(count,16));for(int k=0;k<p->leaders;++k)assert(p->leading[size_t(k)]==order[size_t(k)]);
+  }
+ }
+ // One that knows the logit of the moves out of the network's view says the same in less memory.
+ {std::mt19937_64 rng(7);
+  for(int count:{1,63,64,65,900})for(int seen:{0,1,2,100}){
+   std::vector<float> logits;for(int i=0;i<count;++i)logits.push_back(int(rng()%100)<seen?float(rng()%1000)/100-9:-3.5f);
+   const auto plain=evaluation(logits),shared=std::make_shared<feeding::Prediction>();shared->complete(logits,-3.5f);
+   for(int i=0;i<count;++i)assert(plain->logit(i)==logits[size_t(i)] && shared->logit(i)==logits[size_t(i)]);
+   assert(shared->moves==count && shared->mass==plain->mass && shared->top==plain->top && shared->leading==plain->leading);
+   assert(count<900 || seen>2 || 4*shared->bytes()<plain->bytes());
+  }
+ }
+ // The states of a node's actions are numbered by block, and most blocks have none.
+ {std::mt19937_64 rng(9);std::pmr::unsynchronized_pool_resource pool;
+  for(int count:{1,32,33,700}){gumbel::Slots slots(&pool);std::vector<uint16_t> plain(size_t(count),0);assert(slots.empty());
+   for(int k=0;k<60;++k){const int i=int(rng()%uint64_t(count));const auto number=uint16_t(rng()%9);slots.set(i,number,count);plain[size_t(i)]=number;
+    for(int j=0;j<count;++j)assert(slots[j]==plain[size_t(j)]);}
   }
  }
  // Continuation identities include coloured stones, placement phase and the
@@ -89,10 +106,31 @@ int main(){
     const auto& box=plain.history.back().box;far+=std::max(box[1]-box[0],box[3]-box[2])>hexo::threat::reach;
     assert(plain.winner==full.winner && plain.player==full.player && plain.remaining==full.remaining && plain.legal_moves()==full.legal_moves());
     for(int side:{0,1})for(int stones:{1,2}){const auto found=full.completions(side,stones);assert(plain.completions(side,stones)==found);threats+=!found.empty();}
-    for(int k=0;k<8;++k){const Cell x{c.q+int64_t(rng()%23)-11,c.r+int64_t(rng()%23)-11};assert(plain.at(x)==full.at(x) && plain.legal(x)==full.legal(x));}
+    const auto moves=gumbel::shared_moves(plain);const auto legal=full.legal_moves();assert(moves->size()==int(legal.size()));
+    for(int i=0;i<moves->size();++i)assert(gumbel::cell((*moves)[i])==legal[size_t(i)] && moves->find(legal[size_t(i)].q,legal[size_t(i)].r)==i);
+    for(int k=0;k<8;++k){const Cell x{c.q+int64_t(rng()%23)-11,c.r+int64_t(rng()%23)-11};assert(plain.at(x)==full.at(x) && plain.legal(x)==full.legal(x) && (moves->find(x.q,x.r)>=0)==full.legal(x));}
    }
   }
   assert(threats>100 && far>100);
+ }
+ // What a position's outcome knows of its moves is the best of what its nodes have proven, whether they share a proof with most
+ // moves or have one of their own.
+ {std::mt19937_64 rng(47);const auto cells=row(40);int shared=0;
+  const auto known=[&](const gumbel::Outcome& o,int i){for(const auto& e:o.edges)if(gumbel::cell(e.action)==cells[size_t(i)])return gumbel::Proof(e);return o.others;};
+  for(int game=0;game<200;++game){gumbel::Tree t(3);t.graph=true;const gumbel::Key position{uint64_t(game),1};std::vector<gumbel::Proof> best(cells.size());
+   for(int node=0;node<3;++node){gumbel::Node n;n.player=0;n.position=position;n.stones=8;expand(n,cells);
+    // A lost position: every move loses, most of them within the same distance.
+    const int usual=2+2*int(rng()%4);n.exact_winner=1;n.distance=usual+20;
+    for(int i=0;i<n.size();++i){const int distance=rng()%8?usual:2+2*int(rng()%9);const bool bound=rng()%2;n.verdict(i,{1,distance,bound});
+     auto& b=best[size_t(i)];gumbel::tighten(1,distance,bound,b.winner,b.distance,b.bound);}
+    t.learn(n);
+   }
+   const auto& o=t.outcomes.at(position);shared+=o.edges.size()<cells.size();
+   for(int i=0;i<int(cells.size());++i)assert(known(o,i)==best[size_t(i)]);
+   gumbel::Node other;other.player=0;other.position=position;expand(other,cells);t.apply(o,other);
+   for(int i=0;i<other.size();++i){const auto& e=other.state(i);assert(e.exact_winner==1 && e.distance==best[size_t(i)].distance && e.bound==best[size_t(i)].bound);}
+  }
+  assert(shared>100);
  }
  // Discarding a child graph must not discard the second stone of a retained
  // winning turn. Orphan proof records do not keep their own descendants alive.
