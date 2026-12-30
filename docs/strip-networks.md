@@ -31,8 +31,9 @@ What differs from HexNet:
 - Batch norms are frozen into scales and biases, so training and play compute the same function.
 - The heads predict five move distributions, the result, three averages of later search values, the error to expect, where stones will stand and the winning line. A search reads the first move distribution and the result; the others only shape the training.
 - `convert` turns a HexNet into the strip network with a margin of 8 that computes the same function, `keep` takes blocks and cells away, `grow` adds blocks and channels.
+- With `near` the network sees only the cells within `margin` steps of a stone, not the whole rectangle around them. The [solo engine](gpu-kernels.md#solo-engine) then computes 104,000 positions a second instead of 75,600 (margin 4, full batches). A network needs some training to play this way. After 6,000 steps from the released one it was not measurably weaker at equal simulations (-22 Elo [-109, 61], 31 pairs). It is not in use, because with the solo engine self-play waits for the processor and not for the GPU.
 
-`hexnet.load_model` reads both kinds. Self-play, matches, timed play and the play page take a strip checkpoint wherever they take a HexNet, and run it on the [flat engine](gpu-kernels.md#flat-engine). `python/export_web.py` writes the same two graphs for the browser.
+`hexnet.load_model` reads both kinds. Self-play, matches, timed play and the play page take a strip checkpoint wherever they take a HexNet, and run it on the [solo engine](gpu-kernels.md#solo-engine). `python/export_web.py` writes the same two graphs for the browser.
 
 ## Training
 

@@ -125,7 +125,7 @@ class NeuralSearch:
     `puct` c > 0 selects below the root by value + c * prior * sqrt(1 + node visits) / (1 + move visits) instead of
     the improved policy; a move without a value counts as its node's less `urgency` * sqrt(prior mass of the visited
     moves). With `tactics`, `threat_nodes` n > 0 has the threat solver study the root and every position the search returns to,
-    with a budget of n nodes, in a graph for every fourth visit (docs/threat-solver.md). `root_noise` e in [0, 1) is the
+    with a budget of n nodes (docs/threat-solver.md). `root_noise` e in [0, 1) is the
     uniform share of the root's candidate sampling: Gumbel-top-k draws the root samples from (1 - e) p + e / N over
     the N eligible moves instead of the prior p, while halving, the final choice and the policy target keep p.
     `root_concentration` c > 0 replaces the uniform 1 / N by KataGo's shaped Dirichlet noise, drawn once per search

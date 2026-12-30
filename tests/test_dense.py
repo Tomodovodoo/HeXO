@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import copy
 import dataclasses
+import functools
 import gc
 from dataclasses import asdict, replace
 import hashlib
@@ -1307,16 +1308,20 @@ class FusedCudaTests(unittest.TestCase):
         # Crops of one cell, a few hundred and several thousand cells share a pass.
         mixed = [[], [(0, 0)], line_history(9, 4), [], line_history(3), *POSITIONS[4:40]]
         wide = [line_history(26), *mixed[:3]]
-        for module, tolerance in ((hexnet_flat, .01), (hexnet_solo, .1)):
-            with self.subTest(module.__name__):
-                engine = module.Engine(evaluator.model, 'cuda')
+        for name, make, tolerance in (('flat', hexnet_flat.Engine, .01), ('solo', functools.partial(hexnet_solo.Engine, few=0), .1),
+                                      ('both', functools.partial(hexnet_solo.Engine, few=1), .1)):    # the batch of one is the flat one's
+            with self.subTest(name):
+                engine = make(evaluator.model, 'cuda')
                 self.addCleanup(engine.close)
                 flights = [engine.submit(packed_rows(self, h)) for h in (mixed, mixed[:1], mixed[::-1])]
                 self.assertNotIn(None, flights)
                 flights.pop(1).close()                      # abandoned: its slot is free again
                 for histories, flight in zip((mixed, mixed[::-1]), flights):
                     check(histories, flight, tolerance)
-                self.assertGreater(engine.stats()['cells'], 0)
+                check(mixed[3:4], engine.submit(packed_rows(self, mixed[3:4])), tolerance)
+                self.assertEqual(engine.stats()['rows'], 2*len(mixed)+2)
+                if name == 'both':
+                    self.assertEqual(engine.few.stats()['rows'], 2)
                 # A crop too wide for the kernels' shared memory sends its batch to the network's own modules.
                 evaluator.flat = engine
                 self.assertIsNone(engine.submit(packed_rows(self, wide)))

@@ -19,6 +19,25 @@ A batch with a crop too wide for the kernels' shared memory runs on the modules 
 
 Over 5,564 recorded self-play roots, its values differ from the single-precision network's by at most 0.032 on the scale from -1 to 1, and the divergence between searched policy and prior by at most 0.043 nats.
 
+## Solo engine
+
+The flat engine computes a batch layer by layer, and every layer is a launch that waits for the one before it. The solo engine (`python/hexnet_solo.cu`, `python/hexnet_solo.py`) gives each position a thread block that takes it through all layers, so a batch is one launch and the positions of the next batch start while the last ones of this one run. The hex convolutions multiply 8-bit integers, which the tensor cores do at twice the rate of binary16. The weights are rounded with regard to one another (GPTQ), and the ranges of the activations come from 128 self-play positions. Preparing a network takes two to three seconds.
+
+Every evaluator that can use the flat engine uses this one. A small batch leaves most of the processors without a position, so batches of up to 48 rows still go to the flat engine, which spreads each position over all of them. Positions a second of the six-block strip network with two batches under way, on the RTX 3070 Ti alone:
+
+| Rows of a batch | Flat | Solo |
+|---:|---:|---:|
+| 256 | 53,100 | 75,600 |
+| 128 | 53,000 | 72,300 |
+| 64 | 44,600 | 51,300 |
+| 48 | 41,700 | 38,400 |
+| 24 | 33,300 | 23,200 |
+| 8 | 15,300 | 8,600 |
+
+On 64 positions its policies differ from the flat engine's by 0.0008 nats on average and 0.004 at most, its values by 0.009 (root mean square) and 0.031 at most on the scale from -1 to 1.
+
+A third of its time goes into the line convolutions and another third into the products of the hex convolutions. The heads take 2 percent, and waiting for the GPU's memory about 6.
+
 ## Measured on the RTX 3070 Ti
 
 Paired reference/fused/fused/reference windows on frozen real inputs, with the training run sharing the card.

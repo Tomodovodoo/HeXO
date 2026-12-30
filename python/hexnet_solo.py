@@ -1,6 +1,8 @@
 """The solo engine: a frozen HexNet or HexNet2 on hexnet_solo.cu, one position per thread block and 8-bit convolutions.
 
-It has hexnet_flat.Engine's interface and is about twice as fast. Its predictions differ a little more from the network's: rounding
+It has hexnet_flat.Engine's interface and is faster with full batches: 75,600 positions a second instead of 53,200 on an RTX 3070 Ti,
+for six blocks of 96 channels. A small batch leaves most of its blocks' processors without a position, so batches of up to FEW go to
+the flat engine, which spreads every position over all of them. Its predictions differ a little more from the network's: rounding
 a weight to eight bits moves it by up to a 254th of the largest one of its output. Rounded one by one, those errors add up to a shift
 of whole channels, so `settle` lets every weight make up for the errors of the ones before it, as far as their inputs move
 together (GPTQ, https://arxiv.org/abs/2210.17323). How they move, and the range of every channel, comes from the network's activations
@@ -23,9 +25,11 @@ SOURCE, BOARDS = Path(__file__).with_suffix('.cu'), Path(__file__).with_suffix('
 SHARED, RESIDENT = 51200, 2    # bytes of a block's shared memory; the blocks that share an SM's 100 KB
 UNIT = 36          # hexnet_solo.cu's byte for a feature of one
 LARGEST = 1.5      # an activation's byte 255, in units of the channel's largest value on the positions
+FEW = 48           # rows of a batch up to which the flat engine is the faster one
 LIMIT = 2**22      # of a sum of products, which hexnet_solo.cu reads as the low bits of a binary32
 
 bind('hxf_solo', ptr, C.c_char_p, C.c_uint64, C.c_int, C.c_int, C.c_int, C.c_int)
+bind('hxf_beside', None, ptr, ptr, C.c_int)
 
 
 def options(model):
@@ -168,13 +172,20 @@ def pack_weights(model):
     return blob
 
 
+def _close(pointer, few, *memory):
+    _release(pointer)
+    if few is not None:
+        few.close()
+
+
 class Engine:
     """One frozen network on one CUDA device, with hexnet_flat.Engine's interface. Its weights take about two seconds to prepare.
+    Batches of up to `few` rows go to a flat engine if that computes the network.
 
     A pass takes up to CELLS cells, a larger batch several. Every batch under way has about 520 bytes of device memory for each of its cells."""
     CELLS = 131072
 
-    def __init__(self, model, device='cuda'):
+    def __init__(self, model, device='cuda', few=FEW):
         self.device = torch.device(device)
         index = torch.cuda.current_device() if self.device.index is None else self.device.index
         major, minor = torch.cuda.get_device_capability(index)
@@ -183,6 +194,9 @@ class Engine:
         inset = HALO-model.config.margin if isinstance(model, HexNet2) else 0    # crops hold all legal cells
         self.ptr = native.hxf_solo(hexnet_flat.kernels(f'sm_{major}{minor}', options(model), SOURCE), weights.data_ptr(), self.CELLS, SHARED, inset, index)
         checked(self.ptr)
-        self.close = weakref.finalize(self, _release, self.ptr, weights)
+        self.few = hexnet_flat.Engine(model, self.device) if few and hexnet_flat.available(model, self.device) else None
+        if self.few is not None:
+            native.hxf_beside(self.ptr, self.few.ptr, few)
+        self.close = weakref.finalize(self, _close, self.ptr, self.few, weights)
 
     submit, stats = hexnet_flat.Engine.submit, hexnet_flat.Engine.stats

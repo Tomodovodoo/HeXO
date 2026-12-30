@@ -19,13 +19,13 @@ import numpy as np
 
 THREADS = min(12, os.cpu_count() or 1)    # search pools of a game; each has a thread
 GRAPHS = 6       # graphs of a pool: threads x graphs turns can be searched at the same time
-SLICE = 128      # simulations of one sequential halving within a turn's search
+SLICE = 2048     # simulations of the longest sequential halving within a turn's search
 FIRST = 16       # first stones whose second stones a short search ranks
 LOOK = 48        # simulations of that search
 LEAST = 48       # simulations a turn gets before it may drop out
 FINALISTS = 4    # turns that are searched to the end
-WAIT = 8, 32     # evaluations of one search that may be pending, the more the fewer searches run
-ROWS = 144       # pending evaluations of all of them that this is to reach
+WAIT = 8, 128    # evaluations of one search that may be pending, the more the fewer searches run
+ROWS = 512       # pending evaluations of all of them that this is to reach, for full batches
 BATCH = 256      # positions of one launch of an engine that takes any number
 LIMIT = 8192     # expanded nodes a graph keeps from rung to rung; it forgets them for the next turn
 CACHE = 1024     # evaluations a pool keeps for positions that come back
@@ -57,8 +57,8 @@ class TurnSearch:
     """The graphs and threads one game searches its turns with. They stay from turn to turn until close()."""
 
     def __init__(self, evaluator, version, history, *, cache=None, threads=THREADS, graphs=GRAPHS, finalists=FINALISTS,
-                 first=FIRST, look=LOOK, least=LEAST, prior=1., rows=ROWS, wait=WAIT[1], nodes=NODES, seed=1740,
-                 **tree):
+                 first=FIRST, look=LOOK, least=LEAST, prior=1., rows=ROWS, wait=WAIT[1], slice=SLICE, nodes=NODES,
+                 seed=1740, **tree):
         from hybrid_scheduler import SearchPool
         from neural_search import GameGraph
         self.evaluator, self.pools, self.graphs = evaluator, [], []
@@ -71,7 +71,7 @@ class TurnSearch:
                 mine = [GameGraph(evaluator, version, history, seed=seed+thread*graphs+i, cache=cache, tactics=True,
                                   limit=LIMIT, **TREE | tree) for i in range(graphs)]
                 self.graphs += mine
-                self.pools.append(SearchPool(mine, quantum=SLICE, views=1, depth=8, work=1, cache=CACHE,
+                self.pools.append(SearchPool(mine, quantum=slice, views=1, depth=8, work=1, cache=CACHE,
                                              seed=seed+thread))
         except BaseException:
             self.close()
@@ -270,8 +270,9 @@ class Race:
             return True
         likely = max(4, int(np.searchsorted(np.cumsum(prior), .995))+1)
         waiting, after = {}, {}
-        for i, slot in enumerate(self.search.slots[:min(self.search.first, likely, len(stones))]):
-            self.ask(slot, [stones[i]], 8, work=self.search.look)
+        count = min(self.search.first, likely, len(stones), len(self.search.slots))
+        for i, slot in enumerate(self.search.slots[:count]):
+            self.ask(slot, [stones[i]], 8, work=self.search.look, others=count)
             waiting[slot] = i
         while waiting:
             found = self.answers()

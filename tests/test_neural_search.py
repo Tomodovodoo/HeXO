@@ -2930,28 +2930,6 @@ class ThreatSolver(unittest.TestCase):
         self.assertTrue((bound['visits'][~bound['eligible']] == 0).all())
         self.assertEqual(bound['policy'][~bound['eligible']].sum(), 0)
 
-    def test_a_line_that_keeps_its_visits_is_searched_for_longer_wins(self):
-        class Keen(Uniform):  # all but certain of one stone
-            def __init__(self, stone):
-                self.stone = stone
-            def evaluate(self, histories):
-                return [dict(p, logits=np.where((p['actions'] == self.stone).all(1), 20., 0.))
-                        for p in super().evaluate(histories)]
-        # The last stone loses to a win that the first look at the position after it is too short for. Searches of four
-        # simulations look no longer at their root either.
-        for (before, turn), nodes in zip(REFUTED, (256, 64)):
-            *history, stone = [*before, *turn]
-            for graph in (dict(graph=True), dict(limit=1024)):
-                with self.subTest(stones=len(history), **graph):
-                    tree = NeuralSearch(Keen(stone), 'keen', history, tactics=True, threat_nodes=nodes, **graph)
-                    self.addCleanup(tree.close)
-                    holds = []
-                    for _ in range(48):
-                        result = tree.search(4, 1)
-                        self.assertEqual(result['proven'], 0)
-                        holds += result['eligible'][(result['actions'] == stone).all(1)].tolist()
-                    self.assertEqual((holds[0], holds[-1]), (True, False))
-
     def test_the_budget_is_checked(self):
         for nodes in (-1, 1 << 20, float('nan')):
             with self.assertRaisesRegex(ValueError, 'threat solver'):
