@@ -142,6 +142,13 @@ def block_reference(strip, x, scale1, bias1, weight1, taps, pool_weight, pool_bi
     return z if middle else store(x+conv_reference(strip, store(F.relu(z*scale2+bias2)*mask), weight2))
 
 
+def near(stones, steps):
+    """The cells within `steps` of a stone on boards [B, H, W] of rows along the first axis and columns along the second."""
+    reach = torch.arange(-steps, steps+1, device=stones.device)
+    ball = ((reach[:, None]+reach).abs() <= steps)[None, None].float()
+    return F.conv2d(stones[:, None].float(), ball, padding=steps)[:, 0] > .5
+
+
 def features_reference(strip):
     """[N, INPUTS] input channels; hexstrip.cu documents them."""
     codes, n, device = strip.codes.long(), len(strip), strip.codes.device

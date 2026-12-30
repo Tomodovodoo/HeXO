@@ -35,30 +35,11 @@ struct Timer {
  explicit Timer(uint64_t* target):total(target){if(total)start=std::chrono::steady_clock::now();}
  ~Timer(){if(total)*total+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());}
 };
-// Rule-equivalent boards with a different first stone or prior turn do not share predictions.
-ContextPtr context(const int64_t* history,int n) {
- // A legal history starts at the origin and grows by at most eight cells a placement, so its coordinates pack.
- auto packed=[](int64_t q,int64_t r){
-  constexpr int64_t limit=int64_t(1)<<30;
-  if(q<-limit || q>=limit || r<-limit || r>=limit)throw std::runtime_error("Position coordinates out of range");
-  return uint64_t(q+limit)<<32|uint64_t(r+limit);
- };
- auto result=std::make_shared<Context>();auto& words=result->words;words.reserve(n+4);words.push_back(uint64_t(n));
- for(int i=0;i<n;++i)words.push_back(uint64_t((i+1)/2%2)<<63|packed(history[2*i],history[2*i+1]));
- std::sort(words.begin()+1,words.end());
- const int start=n==0||n%2?n:n-1;
- if(start<n)words.push_back(packed(history[2*start],history[2*start+1]));
- const size_t turn=words.size();
- for(int i=std::max(0,start-2);i<start;++i)words.push_back(packed(history[2*i],history[2*i+1]));
- std::sort(words.begin()+turn,words.end());
- uint64_t h=0xcbf29ce484222325ULL;
- for(auto v:words){h^=v;h*=0x100000001b3ULL;h^=h>>32;}
- result->hash=h;return result;
-}
 struct Subscriber { void* tree;int request; };
-struct Task { ContextPtr key;std::vector<Subscriber> subscribers;bool submitted=false; };
-struct Cached { PredictionPtr prediction;std::list<ContextPtr>::iterator recency; };
-struct Root { ContextPtr key;double value=0;bool known=false; };
+// Rule-equivalent boards with a different first stone or prior turn do not share predictions.
+struct Task { Key key;std::vector<Subscriber> subscribers;bool submitted=false; };
+struct Cached { PredictionPtr prediction;std::list<Key>::iterator recency; };
+struct Root { Key key;double value=0;bool known=false; };
 void Prediction::complete() {
  auto valid=[](double value){return fastmath::finite(value) && std::abs(value)<=1;};
  bool sound=!logits.empty() && valid(value);const int count=int(logits.size());
@@ -71,6 +52,17 @@ void Prediction::complete() {
   b.mass=float(fastmath::exp_sum(logits.data()+first,last-first,logits[size_t(b.best)]));top=std::max(top,logits[size_t(b.best)]);first=last;
  }
  mass=0;for(const auto& b:blocks)mass+=b.mass*fastmath::exp(double(logits[size_t(b.best)])-top);
+ // The best move is a block's best. The block's next one, after it in this order, takes its place.
+ std::vector<float> heads;std::vector<int> moves;heads.reserve(blocks.size());moves.reserve(blocks.size());
+ for(const auto& b:blocks){heads.push_back(logits[size_t(b.best)]);moves.push_back(b.best);}
+ leaders=std::min(count,int(leading.size()));
+ for(int k=0;k<leaders;++k){
+  const size_t b=size_t(std::max_element(heads.begin(),heads.end())-heads.begin());const int taken=moves[b];const float head=heads[b];
+  leading[size_t(k)]=uint16_t(taken);
+  const int first=int(b)*block,last=std::min(first+block,count);float next=-std::numeric_limits<float>::infinity();int move=-1;
+  for(int i=first;i<last;++i)if(const float x=logits[size_t(i)];(x<head || (x==head && i>taken)) && x>next){next=x;move=i;}
+  heads[b]=next;moves[b]=move;
+ }
  mean=value;
  if(!values.empty()){double weighted=0,total=0;for(int i=0;i<count;++i){const double weight=fastmath::exp(double(logits[i])-top);total+=weight;weighted+=weight*values[i];}mean=weighted/total;}
 }
@@ -86,10 +78,10 @@ struct Feed {
  size_t capacity;
  uint64_t next=1;
  std::map<uint64_t,Task> tasks;
- ContextMap<uint64_t> pending;
+ KeyMap<uint64_t> pending;
  std::deque<uint64_t> ready;
- ContextMap<Cached> cache;
- std::list<ContextPtr> recency;
+ KeyMap<Cached> cache;
+ std::list<Key> recency;
  std::unordered_map<void*,Root> roots;
  int64_t new_rows=0,joins=0,hits=0,installed=0;
  uint64_t proof_requests=0,proof_rows=0,prune_ns=0;
@@ -108,7 +100,7 @@ struct Feed {
   auto ns=[](auto start){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count());};
   uint64_t elements=0,bytes=0;auto cached=cache.size();int count=workers?workers->size():0;
   for(auto& [key,row]:cache){auto& p=*row.prediction;elements+=p.logits.size();
-   bytes+=key->words.capacity()*sizeof(uint64_t)+p.actions.capacity()*sizeof(int64_t)+p.logits.capacity()*sizeof(float)+p.values.capacity()*sizeof(double)+p.blocks.capacity()*sizeof(Prediction::Block);}
+   bytes+=p.actions.capacity()*sizeof(int64_t)+p.logits.capacity()*sizeof(float)+p.values.capacity()*sizeof(double)+p.blocks.capacity()*sizeof(Prediction::Block);}
   auto start=Clock::now();roots.clear();recency.clear();cache.clear();auto cache_ns=ns(start);
   start=Clock::now();ready.clear();pending.clear();tasks.clear();auto tasks_ns=ns(start);
   start=Clock::now();workers.reset();auto workers_ns=ns(start);
@@ -117,23 +109,23 @@ struct Feed {
    (unsigned long long)select_ns,(unsigned long long)identity_ns,(unsigned long long)cached_ns,(unsigned long long)install_ns);
  }
 #endif
- PredictionPtr get(const ContextPtr& key) {
+ PredictionPtr get(const Key& key) {
   auto found=cache.find(key);if(found==cache.end())return {};
   recency.splice(recency.begin(),recency,found->second.recency);return found->second.prediction;
  }
- void root_value(void* tree,const ContextPtr& key,const Prediction& p) {
-  if(auto root=roots.find(tree);root!=roots.end() && ContextEqual{}(root->second.key,key)){
+ void root_value(void* tree,const Key& key,const Prediction& p) {
+  if(auto root=roots.find(tree);root!=roots.end() && root->second.key==key){
    root->second.value=p.value;root->second.known=true;
   }
  }
- void fulfill(Subscriber subscriber,const ContextPtr& key,const PredictionPtr& p) {
+ void fulfill(Subscriber subscriber,const Key& key,const PredictionPtr& p) {
   gumbel::evaluate(subscriber.tree,subscriber.request,p);
   std::lock_guard lock(mutex);
   root_value(subscriber.tree,key,*p);++installed;
  }
  // Cache payloads are immutable; a producer keeps its snapshot through a
  // concurrent eviction without copying every legal action and prediction.
- void put(const ContextPtr& key,PredictionPtr p) {
+ void put(const Key& key,PredictionPtr p) {
   if(!capacity)return;
   if(auto found=cache.find(key);found!=cache.end()){
    found->second.prediction=std::move(p);recency.splice(recency.begin(),recency,found->second.recency);return;
@@ -143,7 +135,7 @@ struct Feed {
  }
  void begin(void* tree,const int64_t* history,int n) {
   if(!tree || n<0 || (n&&!history))throw std::runtime_error("Invalid feed root");
-  Root root{context(history,n)};
+  Root root{gumbel::context(history,n)};
   std::lock_guard lock(mutex);
   if(auto p=get(root.key)){root.value=p->value;root.known=true;}
   roots[tree]=std::move(root);
@@ -153,30 +145,29 @@ struct Feed {
   {std::lock_guard lock(mutex);if(!roots.contains(tree) || !out)throw std::runtime_error("Invalid feed gather");}
   int added=0,joined=0,cached_hits=0;bool progress=false;
   uint64_t selection=0,identity=0,cached_work=0;
-  int status=0;std::vector<int64_t> history;
+  int status=0;
   while(true){
    int request;
    {Timer clock(profile?&selection:nullptr);request=hxg_next(tree);}
    if(request==-2)throw std::runtime_error(gumbel::error);
    if(request==-1){progress=true;continue;}
    if(request<=0){status=request;break;}
-   ContextPtr key;PredictionPtr cached;
+   Key key;PredictionPtr cached;
    {Timer clock(profile?&identity:nullptr);
-    int n=hxg_history(tree,request,nullptr);history.resize(2*n);hxg_history(tree,request,history.data());
-    key=context(history.data(),n);
-    std::lock_guard lock(mutex);cached=get(key);
+    key=gumbel::context(tree,request);std::lock_guard lock(mutex);cached=get(key);
     if(!cached){
      if(auto existing=pending.find(key);existing!=pending.end()){
       tasks.at(existing->second).subscribers.push_back({tree,request});++joins;++joined;
      }else{
       if(next==0)throw std::runtime_error("Feed task identity exhausted");
       uint64_t id=next++;pending.emplace(key,id);
-      tasks.emplace(id,Task{std::move(key),{{tree,request}}});ready.push_back(id);
+      tasks.emplace(id,Task{key,{{tree,request}}});ready.push_back(id);
       ++added;++new_rows;++queued;
      }
     }else {++hits;++cached_hits;}
    }
    if(cached){Timer clock(profile?&cached_work:nullptr);fulfill({tree,request},key,cached);progress=true;}
+   else gumbel::waits(tree,request);
   }
   {std::lock_guard lock(mutex);select_ns+=selection;identity_ns+=identity;cached_ns+=cached_work;}
   out[0]=added;out[1]=cached_hits;out[2]=joined;out[3]=progress;
@@ -217,7 +208,7 @@ struct Feed {
   if(subscribers.empty())forget(found->second.key,id);
   return int(subscribers.size());
  }
- void forget(const ContextPtr& key,uint64_t id){auto it=pending.find(key);if(it!=pending.end() && it->second==id)pending.erase(it);}
+ void forget(const Key& key,uint64_t id){auto it=pending.find(key);if(it!=pending.end() && it->second==id)pending.erase(it);}
  // Completes submitted tasks and returns the trees whose rows have no evaluation, already detached.
  std::vector<void*> install(const uint64_t* ids,const PredictionPtr* predictions,int count) {
   Timer clock(profile?&install_ns:nullptr);
@@ -228,7 +219,7 @@ struct Feed {
    if(predictions[i]->logits.empty())for(auto s:found->second.subscribers)failures.insert(s.tree);
   }
   for(auto tree:failures)detach(tree);
-  struct Completion {Subscriber subscriber;const ContextPtr* key;const PredictionPtr* prediction;};
+  struct Completion {Subscriber subscriber;const Key* key;const PredictionPtr* prediction;};
   std::vector<std::vector<Completion>> groups;std::map<void*,size_t> by_game;
   for(int i=0;i<count;++i){
    auto& task=tasks.find(ids[i])->second;if(predictions[i]->logits.empty())continue;
@@ -271,7 +262,7 @@ struct Feed {
   }
  }
 };
-ContextPtr task_context(void* feed,uint64_t task) {return static_cast<Feed*>(feed)->tasks.at(task).key;}
+Key task_context(void* feed,uint64_t task) {return static_cast<Feed*>(feed)->tasks.at(task).key;}
 std::vector<void*> install(void* feed,const std::vector<uint64_t>& tasks,const std::vector<PredictionPtr>& predictions) {
  if(tasks.empty() || tasks.size()!=predictions.size())throw std::runtime_error("Invalid feed result buffers");
  return static_cast<Feed*>(feed)->install(tasks.data(),predictions.data(),int(tasks.size()));

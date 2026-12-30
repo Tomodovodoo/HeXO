@@ -59,7 +59,6 @@ class ActorSettings:
     native_feed: bool = False    # compiled selection, context cache and batch installation
     native_packing: bool = False # native crop packing/output decoding; requires native_feed
     hybrid_scheduler: bool = True # persistent native owners, one model-keyed inference queue; False: neural_search trees
-    hybrid_round_barrier: bool = False # explicit root sets, drain only before halving
     # Threads that search, and how many of them split one model's games. 0 chooses (producers): half the logical processors,
     # and half of those threads, so that a new network's games start while the last games of the old one finish. With
     # historical games it is a quarter, which leaves room for two opponents.
@@ -68,17 +67,12 @@ class ActorSettings:
     hybrid_quantum: int = 128
     hybrid_views: int = 1
     hybrid_depth: int = 8
-    hybrid_proof_workers: int = 12 # most CPU proof workers shared by every producer's live games
-    hybrid_proof_floor: int = 2 # fewest serving proof workers when the GPU waits for rows (hybrid_selfplay.ProofSizer); at or above hybrid_proof_workers fixes the count
-    hybrid_proof_slice_ms: int = 8
-    hybrid_proof_budget: float = .1 # share of each graph owner's time proof steps may take before it stops admitting jobs (docs/search-scheduler-design.md)
-    hybrid_proof_stamps: bool = True # proof loops reuse the solver's stamp library of earlier certificates (tactical_proof stamps)
     full_sims: int = 64          # recorded policy targets come from these searches
     cheap_sims: int = 12         # value-only positions; no policy row
     full_fraction: float = .25   # KataGo playout-cap randomization share
     full_turns: bool = False     # a turn's second stone repeats its first stone's full or cheap draw
     search_budget_jitter: float = 0. # uniform fractional band around each full/cheap budget; keeps its mean
-    solver_free_fraction: float = 0. # per-game hybrid cohort without threat solver, frontier proofs or certificate reuse
+    solver_free_fraction: float = 0. # per-game hybrid cohort without the threat solver, played out past a proven root
     # Deep-side self-play cohort: in a game drawn with probability deep_fraction (own-model games only), one random
     # side makes every search full, at deep_multiplier times full_sims (same jitter band) with deep_root_samples
     # (0 = root_samples). It plays the attacks the other side misjudges; both sides train.
@@ -94,7 +88,7 @@ class ActorSettings:
     q_range_floor: float = .3    # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
     puct: float = 1.8            # > 0: PUCT with this constant selects below the root (neural_search)
     urgency: float = .7          # PUCT's first-play reduction (neural_search)
-    threat_nodes: int = 64       # with tactics, what the threat solver may spend on a new position (neural_search); 0 = no solver
+    threat_nodes: int = 64       # with tactics, what the threat solver may spend on a position (neural_search); 0 = no solver
     root_noise: float = 0.       # full searches' noise share of root sampling, [0, 1) (neural_search); 0 = prior
     root_noise_concentration: float = 0.  # 0: uniform noise; > 0: shaped Dirichlet noise of this total concentration
     # Full searches' root sampling temperature (dense_selfplay.root_temperature): root_temperature_early at ply 0,
@@ -184,6 +178,11 @@ class ActorSettings:
     fork_early_choices: int = 12
     fork_anywhere_choices: int = 36
     fork_min_choices: int = 3
+    # Positions beside the games (dense_selfplay.Branches): this share of the games in flight are single searches of
+    # branch_sims simulations, with search_budget_jitter, of positions that the full searches have asked the network about.
+    # Only the hybrid scheduler has them; 0 = none.
+    branch_fraction: float = .33
+    branch_sims: int = 192
     net_kernels: str = 'reference'  # opt-in Triton features, normalization and inference LineConv
     cuda_graphs: bool = False  # reuse bounded CUDA graphs for frozen fused actor models
 
@@ -206,17 +205,12 @@ class ActorSettings:
             center = round(self.full_sims*self.deep_multiplier)  # as SelfPlayGame.plan draws the deep budget
             if max(center+int(center*self.search_budget_jitter), int(self.graph_nodes*self.deep_multiplier)) >= 2**31:
                 raise ValueError('deep_multiplier makes the deep search budget or graph cap overflow a native int')
-        if self.hybrid_round_barrier and not self.hybrid_scheduler:
-            raise ValueError('hybrid_round_barrier requires hybrid_scheduler')
         if not 0 <= self.hybrid_producers <= 16 or not 4 <= self.hybrid_quantum <= 128 or not 1 <= self.hybrid_views <= 64 or not 1 <= self.hybrid_depth <= 32:
             raise ValueError('Invalid hybrid scheduler producer, quantum, view or depth setting')
-        if (not 0 <= self.hybrid_proof_workers <= 16 or not 1 <= self.hybrid_proof_floor <= 16
-                or not 0 < self.hybrid_proof_slice_ms <= 1000 or not 0 < self.hybrid_proof_budget <= 1):
-            raise ValueError('Invalid hybrid proof worker, slice or budget setting')
         if self.hybrid_scheduler and (self.pv_check or self.proven_line_rows or
                 any((self.solver_root_nodes,self.solver_finalist_nodes,self.solver_threat_nodes,
                      self.solver_deep_nodes,self.solver_leaf_nodes))):
-            raise ValueError('hybrid_scheduler uses frontier slices instead of legacy solver budgets, PV checks or '
+            raise ValueError('hybrid_scheduler has the threat solver instead of legacy solver budgets, PV checks or '
                              'certificate line rows; set hybrid_scheduler to false for those')
         producers, share = self.producers
         if not 1 <= share <= producers:
@@ -247,6 +241,8 @@ class ActorSettings:
             raise ValueError('root temperatures and their half-life must be finite and positive')
         if self.game_graph < 0 or not 0 <= self.pv_check < .5 or self.pv_check and not self.game_graph:
             raise ValueError('game_graph must be nonnegative and pv_check in [0, 0.5) with a game graph')
+        if not 0 <= self.branch_fraction < 1 or self.branch_sims < 1:
+            raise ValueError('branch_fraction must lie in [0, 1) and branch_sims be positive')
         if self.cheap_root_samples < 1 or self.solver_leaf_nodes < 0:
             raise ValueError('cheap_root_samples must be positive and solver_leaf_nodes nonnegative')
         if self.net_kernels not in ('reference', 'fused'):
@@ -387,7 +383,7 @@ class EvaluationSettings:
     gumbel_scale: float = 1.
     puct: float = 1.8             # > 0: PUCT with this constant selects below the root (neural_search)
     urgency: float = .7           # PUCT's first-play reduction (neural_search)
-    threat_nodes: int = 64        # with tactics, what the threat solver may spend on a new position (neural_search); 0 = no solver
+    threat_nodes: int = 64        # with tactics, what the threat solver may spend on a position (neural_search); 0 = no solver
     anchor_every: int = 5         # the champion owes anchor_games more vs Seal per N checkpoints rated during its reign
     anchor_games: int = 100       # champion vs Seal, played before optional work; 0 = never
     anchor_session_games: int = 20  # most Seal anchor games before a pending trial gets its turn
@@ -485,11 +481,14 @@ class RunConfig:
 
 SECTIONS = dict(model=ModelSettings, actor=ActorSettings, learner=LearnerSettings, evaluation=EvaluationSettings)
 # Settings of earlier versions, ignored when a config or a checkpoint manifest is read.
-RETIRED = dict(actor=('flat_engine',), evaluation=('round_games', 'model_cache', 'uncertainty_parity'),
+RETIRED = dict(actor=('flat_engine', 'hybrid_proof_workers', 'hybrid_proof_floor', 'hybrid_proof_slice_ms',
+                      'hybrid_proof_budget', 'hybrid_proof_stamps', 'hybrid_round_barrier', 'native_proof_workers',
+                      'native_proof_slice_ms', 'native_proof_budget', 'native_round_barrier'),
+               evaluation=('round_games', 'model_cache', 'uncertainty_parity'),
                learner=('policy_cache_mb', 'protect_steps', 'replace_interval', 'replace_margin', 'perturb'))
 # Settings older configs and manifests store under another name, read as their current one.
-RENAMED = dict(actor={'native_'+key: 'hybrid_'+key for key in ('scheduler', 'round_barrier', 'producers', 'model_producers',
-               'quantum', 'views', 'depth', 'proof_workers', 'proof_slice_ms', 'proof_budget')})
+RENAMED = dict(actor={'native_'+key: 'hybrid_'+key for key in ('scheduler', 'producers', 'model_producers', 'quantum',
+               'views', 'depth')})
 
 
 def append_line(path, record):

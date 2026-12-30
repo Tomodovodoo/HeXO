@@ -43,7 +43,7 @@ for both model sides of ordinary matches, including runs whose saved configurati
 Fixed-budget and timed play use the same policy choice by default. Training actors retain Gumbel exploration.
 
 A new run searches 8 root candidates with PUCT below the root ([neural-search.md](neural-search.md)) and the threat
-solver at every new position ([threat-solver.md](threat-solver.md)). Its Gumbel draws stay on, although a search
+solver at every position it returns to ([threat-solver.md](threat-solver.md)). Its Gumbel draws stay on, although a search
 without them is stronger: a frozen suite has 50 openings, and two checkpoints that meet in the same one again would
 repeat their game. Reports count only under the search they were played with, so a run whose `config.json` does not
 name `puct`, `urgency`, `threat_nodes`, `search_choice` or another of these settings keeps the search from before it

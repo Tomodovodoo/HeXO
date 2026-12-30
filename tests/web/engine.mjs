@@ -466,13 +466,14 @@ if (job.kind === 'encode') {
   [third[1],third[9]] = [third[9],third[1]];[third[2],third[10]] = [third[10],third[2]];
   const bounded = new GameGraph(native, {history: original, seed: 7, limit: 1, archiveBytes: 65536});
   try {
-    // Other positions fill the archive; the verdicts on the third history's moves then also go to its two dormant peers.
+    // Other positions fill the archive; the verdicts on the third history's moves then also go to its two dormant peers. Each
+    // is another one, because moves of one verdict share their state.
     const fillers = [1,-1].flatMap(r => [4,5,6,7,8,9,10].map(q => [...original.slice(0,10),[q,r]]));
     for (const history of [...fillers,original,second,third]) {
       bounded.at(history);await drive(bounded, {simulations:1,rootSamples:1,batchSize:1,evaluate,cache});
     }
     bounded.at(third);const before = bounded.archive(), winner = 1-native.game(third).player;
-    await bounded.settle(new Map(native.legal(third).slice(0,200).map(action => [action.join(),{action,winner,distance:5}])),{evaluate,cache});
+    await bounded.settle(new Map(native.legal(third).slice(0,200).map((action,i) => [action.join(),{action,winner,distance:5+i}])),{evaluate,cache});
     bounded.proveLoss(winner,7);
     const after = bounded.archive();
     bounded.at(original);

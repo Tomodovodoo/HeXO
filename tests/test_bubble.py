@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import time
 import unittest
@@ -32,6 +33,13 @@ class FakeProcesses:
         self.killed.append(pid)
         if pid not in self.stubborn or force:
             self.live.discard(pid)
+
+
+class PackageTests(unittest.TestCase):
+    def test_the_package_lists_every_module(self):
+        root = Path(__file__).resolve().parents[1]
+        modules = (root / 'pyproject.toml').read_text(encoding='utf-8').split('py-modules = [')[1].split(']')[0]
+        self.assertEqual(sorted(re.findall(r'"(\w+)"', modules)), sorted(p.stem for p in (root / 'python').glob('*.py')))
 
 
 class CommandTests(unittest.TestCase):

@@ -300,9 +300,9 @@ back from the store.
 ### How Bubble searches
 
 Every Bubble search on the served page runs on the hybrid scheduler ([search-scheduler-design.md](search-scheduler-design.md)):
-analysis, Auto, deepening, refresh, review, engine turns and matches. Each stone of a turn is one search of
-the game graph at that position, in which a native graph owner completes the preset's simulations. Their number
-decides how they are spent (`FOCUSED` and `WIDE` in `python/play.py`).
+analysis, Auto, deepening, refresh, review, engine turns and matches. Except for an engine's large budgets, each stone of
+a turn is one search of the game graph at that position, in which a native graph owner completes the preset's
+simulations. Their number decides how they are spent (`FOCUSED` and `WIDE` in `python/play.py`).
 
 Up to 1,024 simulations a stone, every level but Dangerous, a search is focused. All its simulations go to the
 position itself, in slices of 128 that compare the network's eight best moves by sequential halving. One visit
@@ -310,13 +310,21 @@ layer ends before the next begins, so at most eight simulations are in flight an
 all before it. Nothing is drawn at random. On a CPU server, where a batch takes about as long as its rows, every search
 is focused.
 
-A larger search on a GPU, Dangerous or any under Time, has to keep the batches full, so it is wide. It spreads
-over up to eight views: the position itself and positions below it that its own evidence ranks, at most eight
-placements down. Each view searches in slices of 32 simulations, draws up to 16 root candidates anew for each,
-and has a whole halving round in flight at once. The simulations of a wide search are neural work spent around
-its position, not visits at the root alone. In both, PUCT selects below the root
-([neural-search.md](neural-search.md)) and the [threat solver](threat-solver.md) studies every new position
-before the network. When it proves the turn, the page draws the line to six in a row.
+An engine seat with more than 1,024 simulations a stone, or any under Time, lets whole turns compete on a GPU, as the
+[clocked engines](time-controls.md#a-clocked-turn) do (`whole_turn` in `python/play.py`). The simulations of the turn's
+stones go into one search of up to 72 turns, and both stones appear on the board together. The candidate stones show
+the best turn that each belongs to, and their shares are those of the simulations. This search has no proof frontier.
+Its threat solver works in every graph.
+
+A larger analysis on a GPU has to keep the batches full as well, so it is wide. It spreads over up to eight views:
+the position itself and positions below it that its own evidence ranks, at most eight placements down. Each view
+searches in slices of 32 simulations, draws up to 16 root candidates anew for each, and has a whole halving round in
+flight at once. The simulations of a wide search are neural work spent around its position, not visits at the root
+alone.
+
+In every search PUCT selects below the root ([neural-search.md](neural-search.md)) and the
+[threat solver](threat-solver.md) studies the root and every position the search returns to. When it proves the turn,
+the page draws the line to six in a row.
 
 Matches of a small network on the CPU, focused against wide with as many simulations (95 percent):
 

@@ -5,9 +5,9 @@ import sys
 
 
 class DensePlayer:
-    """An exported dense checkpoint on a batched inference evaluator, its tactical solver when built, and the
-    hybrid search graph `timed_engine.hybrid_turn` keeps across turns. The search's batches run on the flat engine
-    where it computes the network, else on CUDA graphs captured from the `fused` modules."""
+    """An exported dense checkpoint on a batched inference evaluator, its tactical solver when built, and the search
+    graphs that `timed_engine.whole_turn` and `hybrid_turn` keep across turns. The search's batches run on the flat
+    engine where it computes the network, else on CUDA graphs captured from the `fused` modules."""
 
     def __init__(self, run, device, tactical_package=None, model=None, net_kernels='fused'):
         self.run, self.device = run, device
@@ -93,6 +93,9 @@ class DensePlayer:
             pool.close()
             graph.close()
             self._timed_hybrid = None
+        if getattr(self, '_whole_turn', None):
+            self._whole_turn[1].close()
+            self._whole_turn = None
         self.cache = EvaluationCache(4096)
 
     def close(self):

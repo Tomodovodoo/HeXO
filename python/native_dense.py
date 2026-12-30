@@ -18,6 +18,7 @@ bind('hxgp_group', C.c_int, ptr, C.c_int, ptr)
 bind('hxgp_pack', C.c_int, ptr, C.c_int, ptr, C.c_int64)
 bind('hxgp_decode', C.c_int, ptr, C.c_int, C.c_int, C.c_int, ptr, C.c_int64)
 bind('hxgp_outputs', C.c_int, ptr, ptr)
+bind('hxgp_doubts', C.c_int, ptr, ptr)
 bind('hxgp_costs_new', ptr)
 bind('hxgp_costs_free', None, ptr)
 bind('hxgp_costs_learn', C.c_int, ptr, ptr, C.c_int)
@@ -119,6 +120,14 @@ class PackedRows:
             raise ValueError('Packed batch closed')
         result = (ptr*4)()
         checked(native.hxgp_outputs(self.ptr, result))
+        return result
+
+    def doubts(self):
+        """The squared error the network expects of each row's value as a win probability; 0 from one that does not say."""
+        if not self.ptr:
+            raise ValueError('Packed batch closed')
+        result = np.empty(self.count)
+        checked(native.hxgp_doubts(self.ptr, result.ctypes.data))
         return result
 
     def close(self):

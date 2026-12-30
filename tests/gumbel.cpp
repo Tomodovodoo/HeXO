@@ -25,11 +25,23 @@ static void fulfill(gumbel::Tree& t,int id,const std::function<double(int,Cell)>
   cells.push_back(c.q);cells.push_back(c.r);logits.push_back(logit?logit(i,c):0);values.push_back(value?value(i):0);}
  [[maybe_unused]] const int done=hxg_fulfill(&t,id,cells.data(),logits.data(),values.data(),int(logits.size()));assert(done);
 }
+// The keys of a position on the rules' board.
+namespace gumbel {
+static std::pair<Key,Key> keys(const Board& board){std::vector<Cell> history;for(const auto& u:board.history)history.push_back(u.c);return keys(history);}
+}
 // Moves the root to a position and expands it.
 static std::shared_ptr<gumbel::Node> visit(gumbel::Tree& t,const std::vector<Cell>& history){
  t.root_at(history);t.begin(1,1);const int id=t.request();assert(id>0);fulfill(t,id);return t.root;
 }
 int main(){
+ // An evaluation names its best moves, the first of equals first.
+ {std::mt19937_64 rng(5);
+  for(int count:{1,5,31,32,33,97,400})for(int kinds:{2,40,1<<20}){
+   std::vector<float> logits;for(int i=0;i<count;++i)logits.push_back(float(int(rng()%uint64_t(kinds)))/float(kinds)*-9);
+   std::vector<int> order(static_cast<size_t>(count));std::iota(order.begin(),order.end(),0);std::stable_sort(order.begin(),order.end(),[&](int a,int b){return logits[size_t(a)]>logits[size_t(b)];});
+   const auto p=evaluation(logits);assert(p->leaders==std::min(count,16));for(int k=0;k<p->leaders;++k)assert(p->leading[size_t(k)]==order[size_t(k)]);
+  }
+ }
  // Continuation identities include coloured stones, placement phase and the
  // network's last-turn inputs. Incremental keys must identify the actual board.
  {Board board;std::vector<Cell> history;std::mt19937_64 rng(31);
@@ -53,7 +65,7 @@ int main(){
   }
  }
  // A board moves between any two positions, and stays where it is when a line has an illegal placement.
- {std::mt19937_64 rng(41);Board board;std::vector<std::vector<Cell>> lines{{}};
+ {std::mt19937_64 rng(41);gumbel::TreeBoard board;std::vector<std::vector<Cell>> lines{{}};
   for(int game=0;game<24;++game){
    auto history=lines[rng()%lines.size()];history.resize(rng()%(history.size()+1));Board replay;for(auto c:history)replay.make(c);
    for(int stones=0;stones<20 && replay.winner<0;++stones){auto legal=replay.legal_moves();history.push_back(legal[rng()%legal.size()]);replay.make(history.back());}
@@ -63,8 +75,8 @@ int main(){
    lines.push_back(history);
   }
  }
- // A tree's board leaves out the evaluation and keeps the windows near the origin in a flat table. Its rules, threats and
- // legal moves stay those of a full board, across the table's edge and back.
+ // A tree's board has its stones on a torus as long as they fit. Its rules, threats and legal moves are those of the full
+ // board, also when the stones outgrow the torus and when they come back.
  {std::mt19937_64 rng(43);int threats=0,far=0;
   for(int game=0;game<30;++game){Board full;gumbel::TreeBoard plain;
    for(int step=0;step<150 && full.winner<0;++step){
@@ -73,9 +85,11 @@ int main(){
     auto near=full.legal_moves();if(!full.history.empty()){const Cell last=full.history.back().c;const int drift=game%3;
      std::erase_if(near,[&](Cell c){return std::max({std::abs(c.q-last.q),std::abs(c.r-last.r),std::abs(c.q+c.r-last.q-last.r)})>2 || (drift==1 && c.q<last.q) || (drift==2 && c.r>last.r);});}
     if(near.empty())break;
-    const Cell c=near[rng()%near.size()];full.make(c);plain.make(c);far+=std::max(std::abs(c.q),std::abs(c.r))>40;
+    const Cell c=near[rng()%near.size()];full.make(c);plain.make(c);
+    const auto& box=plain.history.back().box;far+=std::max(box[1]-box[0],box[3]-box[2])>hexo::threat::reach;
     assert(plain.winner==full.winner && plain.player==full.player && plain.remaining==full.remaining && plain.legal_moves()==full.legal_moves());
     for(int side:{0,1})for(int stones:{1,2}){const auto found=full.completions(side,stones);assert(plain.completions(side,stones)==found);threats+=!found.empty();}
+    for(int k=0;k<8;++k){const Cell x{c.q+int64_t(rng()%23)-11,c.r+int64_t(rng()%23)-11};assert(plain.at(x)==full.at(x) && plain.legal(x)==full.legal(x));}
    }
   }
   assert(threats>100 && far>100);
@@ -86,28 +100,25 @@ int main(){
   std::vector<Cell> history{{0,0},{0,5},{1,5},{1,0},{2,0},{3,5},{4,5},{3,0},{-1,1},{6,6},{7,7}};
   t.root_at(history);gumbel::Path path;t.capture(path);t.root->expand(path.legal);
   t.classify(path,*t.root);t.learn(*t.root);assert(t.root->exact_winner==0);
-  Cell first{-2,0},second{-1,0};Board half=t.board;half.make(first);
+  Cell first{-2,0},second{-1,0};auto half=t.board;half.make(first);
   auto key=gumbel::keys(half).first;
-  t.record(key,{0,0,1,int(half.cells.size()),false,{{second,0,1,false}}});
-  Board finished=half;finished.make(second);assert(finished.winner==0);
+  t.record(key,{0,0,1,int(half.history.size()),false,{{second,0,1,false}}});
+  auto finished=half;finished.make(second);assert(finished.winner==0);
   gumbel::Key orphan{11,12},orphan_half=gumbel::Continuations(orphan,history)(first).first;
   t.outcomes[orphan]={0,0,2,int(history.size()),false,{{first,0,2,false}}};
-  t.outcomes[orphan_half]={0,0,1,int(half.cells.size()),false,{{second,0,1,false}}};
+  t.outcomes[orphan_half]={0,0,1,int(half.history.size()),false,{{second,0,1,false}}};
   for(uint64_t i=100;i<132;++i)t.outcomes[{i,i+1234}]={};
   t.evict();assert(t.outcomes.contains(key) && !t.outcomes.contains(orphan) && !t.outcomes.contains(orphan_half));
   assert(t.outcomes.size()==2);t.advance(first);t.proof_root();
   assert(t.root->expanded && t.root->exact_winner==0);
   const int edge=t.root->find(second);assert(edge>=0 && t.root->state(edge).eligible && t.root->state(edge).exact_winner==0);
  }
- // A node released between evictions, as an archive discard does, still has
- // its expired index entries swept by the next evict within the store limit.
+ // A discarded node leaves every index at once, also outside an eviction as when the archive discards it.
  {gumbel::Tree t(29);assert(hxg_share(&t,64));t.root_at({{0,0},{1,0}});t.root_at({});
-  auto key=gumbel::keys(std::vector<Cell>{{0,0},{1,0}}).second;
-  auto expired=[&]{return std::count_if(t.nodes.begin(),t.nodes.end(),[](const auto& e){return e.second.expired();});};
-  {auto node=t.store.at(key);t.store.erase(key);t.discard(node);}
-  assert(expired()==1 && t.store.size()<=t.limit);
-  t.evict();assert(expired()==0 && !t.nodes.contains(key) && t.state->swept==t.state->released);
-  t.evict();assert(t.state->swept==t.state->released);
+  const auto [position,context]=gumbel::keys(std::vector<Cell>{{0,0},{1,0}});auto* node=t.state->find(context);
+  assert(node && t.state->holds(position) && t.store.size()==2 && t.state->memory->index.size()==5);   // the empty board has no predecessor
+  t.discard(t.state->release(*node));
+  assert(!t.state->find(context) && !t.state->holds(position) && t.store.size()==1 && t.state->memory->index.size()==2);
  }
  // Stored continuations reconnect through both legal orders of a turn, but
  // rule-position identity alone cannot alias different neural turn inputs.
@@ -143,7 +154,7 @@ int main(){
   assert(t.request()==0 && t.round.active==0 && t.started==8 && t.completed==0);
   fulfill(t,first[0]);int next=t.request();assert(next>0 && t.round.active==0 && t.started==9 && t.completed==1);
   // An in-flight refutation may replace its slot, but it never transfers credit.
-  int old=t.requests.at(first[1]).edges.front().second;uint64_t credits=t.root_edges[old].credits;
+  int old=t.requests.at(first[1]).edges.front().edge().action;uint64_t credits=t.root_edges[old].credits;
   t.mark(t.root->action(old),1-t.root->player,4);
   int replacement=t.request();assert(replacement>0 && t.round.active==0);
   assert(std::find(t.round.members.begin(),t.round.members.end(),old)==t.round.members.end());
@@ -236,7 +247,7 @@ int main(){
   t.root_at({{0,0}});assert(b->dormant && c->dormant);
   {gumbel::Tree view(11,t.state);view.shared=view.graph=true;view.root_at({{0,0},{1,0},{2,0}});view.begin(4,2);
    assert(!b->dormant && t.state->pinned(b.get()));t.evict();t.trim_archive();
-   assert(t.nodes.at(b->context).lock()==b && t.state->pinned(b.get()));
+   assert(t.state->find(b->context)==b.get() && t.state->pinned(b.get()));
   }
   t.evict();assert(b->dormant && c->dormant);
   c->exact_winner=1;c->distance=3;t.learn(*c);t.revise(*c);
@@ -275,7 +286,7 @@ int main(){
   }
   visit(t,{{0,0},{4,0},{5,0},{1,0}});t.evict();t.trim_archive();assert(!t.state->archive->contexts.contains(b->context));
   // New conflicts arriving from the active store are discarded on insertion.
-  assert(!t.store.contains(b->context) && !b->dormant);
+  assert(!t.state->find(b->context) && !b->dormant);
  }
  // Sparse selection maximizes the complete legal stable-softmax score. Cold
  // mass remains available after dominant priors are refuted, including weights
@@ -286,14 +297,16 @@ int main(){
   std::vector<float> logits;for(int i=0;i<97;++i)logits.push_back(i?float(gap+(i*17%23)*.01):0.f);expand(n,row(97),logits);
   auto played=[&](int i,int visits,double sum){auto& e=n.work(i);e.visits=visits;e.sum=sum;};
   played(1,7,-.7);n.verdict(2,{1,-1,false,false});
-  if(graph){auto child=std::make_shared<gumbel::Node>();child->player=1;child->n=11;child->q=.6;n.work(4).child=child;}
-  n.work(5).pending=3;n.work(5).child=std::make_shared<gumbel::Node>();n.state(5).child->pending=true;
+  auto shared=std::make_shared<gumbel::Node>(),waiting=std::make_shared<gumbel::Node>();shared->player=1;shared->n=11;shared->q=.6;waiting->pending=true;
+  if(graph)t.attach(n,4,shared);
+  t.attach(n,5,waiting);n.work(5).pending=3;
   played(10,100,70);n.verdict(31,{-1,-1,false,false});n.work(32).pending=2;
   for(int stage=0;stage<5;++stage){
    if(stage==1)n.verdict(0,{1,-1,false,false});
    if(stage==2){played(64,2,-1.);n.work(65).pending=1;}
-   if(stage==3){n.state(5).child->pending=false;n.work(5).pending=0;if(graph)n.state(4).child->q=-.8;}
+   if(stage==3){t.await(*waiting,false);n.work(5).pending=0;if(graph){shared->value=-.8;t.stale(*shared);}}
    if(stage==4)played(10,10000,-9999.);
+   if(graph)t.current(n);
    auto full=t.transformed(n);auto sparse=t.selection_q(n);
    for(int i=0;i<int(full.size());++i)assert(std::abs(full[i]-sparse[i])<=1e-12*std::max(1.,std::abs(full[i])));
    double maximum=-std::numeric_limits<double>::infinity(),mass=0;int visits=0;
@@ -311,7 +324,7 @@ int main(){
    }
    std::vector<double> scores(full.size(),-std::numeric_limits<double>::infinity());double best=-std::numeric_limits<double>::infinity();
    for(int i=0;i<int(full.size());++i){const auto& e=n.state(i);if(!e.eligible || (e.child && e.child->pending))continue;scores[i]=std::exp(full[i]+n.logit(i)-maximum)/mass-double(e.visits+e.pending)/(1+visits);best=std::max(best,scores[i]);}
-   int chosen=t.select_improved(n,sparse);assert(chosen>=0 && std::isfinite(scores[chosen]) && best-scores[chosen]<=1e-6);   // the cold mass is summed in single precision
+   int chosen=t.select_improved(n,sparse).action;assert(chosen>=0 && std::isfinite(scores[chosen]) && best-scores[chosen]<=1e-6);   // the cold mass is summed in single precision
    for(double urgency:{0.,.7}){
     t.puct=1.5;t.urgency=urgency;double seen=0,total=n.value;int backed=1;visits=1;best=-std::numeric_limits<double>::infinity();
     for(int i=0;i<int(full.size());++i){const auto& e=n.state(i);const int k=e.visits+e.pending;visits+=k;if(k && e.eligible)seen+=n.prior(i);
@@ -320,7 +333,7 @@ int main(){
     auto worth=[&](int i){const auto& e=n.state(i);if(!e.eligible || (e.child && e.child->pending))return -std::numeric_limits<double>::infinity();
      return (t.known(e)?t.value(n,e):total/backed-urgency*std::sqrt(seen))+1.5*n.prior(i)*std::sqrt(double(visits))/(1+e.visits+e.pending);};
     for(int i=0;i<int(full.size());++i)best=std::max(best,worth(i));
-    chosen=t.select_interior(n);assert(chosen>=0 && std::abs(best-worth(chosen))<=1e-9);
+    chosen=t.select_interior(n).action;assert(chosen>=0 && std::abs(best-worth(chosen))<=1e-9);
    }
    t.puct=0;
    assert(n.cold_best>=0 && n.state(n.cold_best).cold() && n.cold_mass>=1 && std::isfinite(n.cold_mass));
@@ -342,10 +355,10 @@ int main(){
   int leaves=1<<depth,states=1;for(int i=0;i<leaves;++i)states*=3;
   const auto moves=listed(row(2));
   for(int assignment=0;assignment<states;++assignment){
-   gumbel::Tree t(0);std::vector<gumbel::Node*> level{t.root.get()};std::vector<std::vector<std::pair<gumbel::Node*,int>>> paths(1);
-   for(int d=0;d<depth;++d){std::vector<gumbel::Node*> next;std::vector<std::vector<std::pair<gumbel::Node*,int>>> next_paths;
+   gumbel::Tree t(0);std::vector<gumbel::Node*> level{t.root.get()};std::vector<std::vector<gumbel::Parent>> paths(1);
+   for(int d=0;d<depth;++d){std::vector<gumbel::Node*> next;std::vector<std::vector<gumbel::Parent>> next_paths;
     for(int i=0;i<int(level.size());++i){auto* node=level[i];node->player=(players>>d)&1;node->expand(moves);
-     for(int j=0;j<2;++j){auto child=std::make_shared<gumbel::Node>(node->memory);next.push_back(child.get());node->work(j).child=std::move(child);auto p=paths[i];p.emplace_back(node,j);next_paths.push_back(std::move(p));}
+     for(int j=0;j<2;++j){auto child=std::make_shared<gumbel::Node>(node->memory);next.push_back(child.get());auto p=paths[i];p.push_back({node,t.attach(*node,j,child)});next_paths.push_back(std::move(p));}
     }level=std::move(next);paths=std::move(next_paths);
    }
    std::vector<int> observed(leaves,-1);int encoded=assignment;
@@ -358,9 +371,9 @@ int main(){
     return {-1,-1};
    };
    for(int i=0;i<leaves;++i){int verdict=encoded%3-1;encoded/=3;observed[i]=verdict;level[i]->player=(players>>depth)&1;level[i]->exact_winner=verdict;level[i]->distance=verdict<0?-1:i%3;
-    gumbel::Path p;p.leaf=level[i];p.edges=paths[i];for(auto [node,index]:p.edges)++node->work(index).pending;
+    gumbel::Path p;p.leaf=level[i];p.edges=paths[i];for(const auto& way:p.edges)++way.edge().pending;
     t.backup(p,i%2?1:-1);auto want=expected(0,0);assert(t.root->exact_winner==want.first);if(want.first>=0)assert(t.root->distance==want.second);
-    for(auto [node,index]:p.edges){const auto& e=node->state(index);assert(e.pending==0);assert(e.exact_winner==e.child->exact_winner);if(e.exact_winner>=0)assert(e.sum==(e.exact_winner==node->player?e.visits:-e.visits));}
+    for(const auto& way:p.edges){const auto& e=way.edge();assert(e.pending==0);assert(e.exact_winner==e.child->exact_winner);if(e.exact_winner>=0)assert(e.sum==(e.exact_winner==way.node->player?e.visits:-e.visits));}
    }
   }
  }
@@ -435,7 +448,7 @@ int main(){
   t.settle(*peer);t.learn(*peer);assert(peer->exact_winner==1 && peer->distance==9 && !peer->bound);
   // With the peer alive, and after it is gone (the shared outcome keeps the per-move resistances).
   for(bool alive:{true,false}){
-   gumbel::Tree u(0);u.graph=true;u.outcomes=t.outcomes;if(alive)u.positions=t.positions;
+   gumbel::Tree u(0,alive?t.state:std::make_shared<gumbel::GameStore>());u.graph=true;if(!alive)u.outcomes=t.outcomes;
    for(auto c:std::vector<Cell>{{0,0},{1,0},{3,0},{0,1},{0,2},{2,0},{4,0}})u.advance(c);
    assert(u.root->exact_winner==1 && !u.root->expanded);
    u.begin(4,2);fulfill(u,u.request());
@@ -443,27 +456,26 @@ int main(){
   }}
  // A longer proof from a shared child never loosens a tighter proof already on an incoming edge.
  {gumbel::Tree t(0);t.graph=true;auto p=std::make_shared<gumbel::Node>(),c=std::make_shared<gumbel::Node>();
-  p->player=0;c->player=1;c->expanded=true;expand(*p,row(1));p->work(0).child=c;p->verdict(0,{0,3,true});c->parents.push_back(p);
+  p->player=0;c->player=1;c->expanded=true;expand(*p,row(1));t.attach(*p,0,c);p->verdict(0,{0,3,true});
   c->exact_winner=0;c->distance=9;t.propagate(*c,nullptr);
   assert(p->state(0).distance==3 && p->state(0).bound);}
  // MCGS backup: a node's value is recomputed from its edges' visits and its children's current values; a playout
  // reusing a transposed child's value leaves that child unchanged.
  {gumbel::Tree t(0);t.graph=true;gumbel::Node r;r.player=0;r.value=.2;expand(r,row(2));
   auto child=std::make_shared<gumbel::Node>();child->player=1;child->expanded=true;child->n=3;child->q=.5;
-  for(int i=0;i<2;++i)r.work(i).child=child;
-  gumbel::Path p;p.leaf=child.get();p.edges={{&r,0}};++r.work(0).pending;t.backup(p,.5,false);
+  for(int i=0;i<2;++i)t.attach(r,i,child);
+  gumbel::Path p;p.leaf=child.get();p.edges={{&r,0}};++r.work(0).pending;t.backup(p,.5,false);t.renew(r);
   assert(r.state(0).visits==1 && std::abs(r.q-(.2-.5)/2)<1e-12 && child->n==3 && r.n==1);
   assert(std::abs(t.value(r,r.state(1))+.5)<1e-12);}
  // A backup through one parent of a shared child also brings the child's other parents up to date, verdicts included.
  {gumbel::Tree t(0);t.graph=true;
   auto r=std::make_shared<gumbel::Node>(),a=std::make_shared<gumbel::Node>(),b=std::make_shared<gumbel::Node>(),c=std::make_shared<gumbel::Node>();
   r->player=0;a->player=b->player=1;c->player=0;c->expanded=true;c->n=1;c->q=.2;
-  expand(*r,row(2));r->work(0).child=a;r->work(1).child=b;
-  for(auto x:{a,b}){expand(*x,row(1));auto& e=x->work(0);e.child=c;e.visits=1;c->parents.push_back(x);t.refresh(*x);}
-  a->parents.push_back(r);b->parents.push_back(r);
+  expand(*r,row(2));t.attach(*r,0,a);t.attach(*r,1,b);
+  for(auto x:{a,b}){expand(*x,row(1));t.attach(*x,0,c);x->work(0).visits=1;t.renew(*x);}
   assert(std::abs(b->q+.1)<1e-12);
   c->exact_winner=0;c->distance=1;
-  gumbel::Path p;p.leaf=c.get();p.edges={{r.get(),0},{a.get(),0}};for(auto [n,i]:p.edges)++n->work(i).pending;t.backup(p,1);
+  gumbel::Path p;p.leaf=c.get();p.edges={{r.get(),0},{a.get(),0}};for(const auto& way:p.edges)++way.edge().pending;t.backup(p,1);t.renew(*r);
   // b's only edge leads to the proven win for player 0, so b is proven lost like a.
   assert(c->q==1 && a->q==-1 && b->q==-1 && b->exact_winner==0 && b->state(0).exact_winner==0 && b->state(0).distance==2);}
  // A rarely selected legal edge keeps its weight after eviction, restarts when
@@ -471,12 +483,12 @@ int main(){
  {gumbel::Tree t(3);t.graph=true;t.board.make({0,0});auto p=t.root;p->player=t.board.player;p->value=.25;
   expand(*p,t.board.legal_moves());const int last=p->size()-1;
   auto child=std::make_shared<gumbel::Node>(p->memory);child->player=p->player;child->n=3;child->q=.5;
-  t.attach(*p,last,child);auto& edge=p->work(last);edge.visits=2;edge.sum=1;t.refresh(*p);
+  const int place=t.attach(*p,last,child);auto& edge=p->work(last);edge.visits=2;edge.sum=1;t.renew(*p);
   assert(std::abs(p->q-1.25/3)<1e-12);
-  edge.child.reset();t.refresh(*p);assert(std::abs(p->q-1.25/3)<1e-12);
-  child=std::make_shared<gumbel::Node>(p->memory);child->player=p->player;t.attach(*p,last,child);t.refresh(*p);
+  t.discard(child);t.renew(*p);assert(!edge.child && std::abs(p->q-1.25/3)<1e-12);
+  child=std::make_shared<gumbel::Node>(p->memory);child->player=p->player;t.attach(*p,last,child);t.renew(*p);
   assert(edge.visits==0 && edge.sum==0 && p->q==.25);
-  gumbel::Path path;path.leaf=child.get();path.edges={{p.get(),last}};edge.pending=1;child->value=.8;t.backup(path,child->value);
+  gumbel::Path path;path.leaf=child.get();path.edges={{p.get(),place}};edge.pending=1;child->value=.8;t.backup(path,child->value);t.renew(*p);
   assert(edge.visits==1 && edge.pending==0 && std::abs(p->q-.525)<1e-12);
   child->exact_winner=1-p->player;child->distance=3;t.propagate(*child,nullptr);
   assert(edge.exact_winner==child->exact_winner && edge.distance==4 && !edge.eligible && p->exact_winner==-1);
@@ -512,10 +524,11 @@ int main(){
   std::vector<Cell> passed,line;std::set<const gumbel::Node*> seen;
   std::function<void(const gumbel::Node&)> walk=[&](const gumbel::Node& node){
    if(!node.expanded || node.exact_winner>=0 || !seen.insert(&node).second)return;
-   if(mode && !node.dirty)assert(std::abs(std::abs(node.q)-.5)<1e-9);
+   if(mode)assert(!node.dirty && std::abs(std::abs(node.q)-.5)<1e-9);
    if(node.blind){assert(&node!=t.root.get() && !node.prediction);passed=line;}
-   for(const auto* e:node.worked)if(e->child){line.push_back(node.action(e->action));walk(*e->child);line.pop_back();}
+   for(const auto& e:node.states)if(e.child){line.push_back(node.action(e.action));walk(*e.child);line.pop_back();}
   };
+  if(mode)t.renew(*t.root);
   walk(*t.root);assert(!passed.empty());
   for(auto c:passed)t.advance(c);
   assert(t.root->blind);t.begin(16,2);const int id=t.request();
@@ -535,6 +548,7 @@ int main(){
    ++asked;assert(gumbel::crop(t.requests.at(id)));const double value=t.requests.at(id).player==t.root->player?.5:-.5;
    fulfill(t,id,[](int,Cell c){return c==Cell{248,0}?9.:0.;},[&](int){return value;});}
   const int widest=t.root->find({248,0});assert(widest>=0 && t.completed==64 && asked<64);
+  if(mode)t.current(*t.root);
   const auto& e=t.root->state(widest);assert(e.visits>1 && !e.child->expanded && std::abs(t.value(*t.root,e)-.5)<1e-9);
  }
  gumbel::Tree tree(1);tree.advance({0,0});tree.begin(16,4);
@@ -546,6 +560,18 @@ int main(){
   for(int i=0;i<3;++i){auto& e=m.work(i);e.visits=i<2?2:9;e.sum=i==0?1.:-1.;}
   m.verdict(2,{1,-1,false,false});
   auto r=tree.transformed(m);assert(std::abs(r[0]-5.2)<1e-10 && std::abs(r[1])<1e-12);}
+ // The search's own exp and log follow the library's over the ranges it uses.
+ {std::mt19937_64 rng(3);std::uniform_real_distribution<float> power(-80,80);
+  for(int i=0;i<20000;++i){const float x=power(rng),y=std::exp(x);
+   const auto e=fastmath::exp(fastmath::Floats{x,x/9,0,-x/90}),l=fastmath::log(fastmath::Floats{y,1+x/1e6f,1,1-std::ldexp(1.f,-24)});
+   assert(std::abs(e[0]/y-1)<1e-5 && std::abs(e[1]/std::exp(x/9)-1)<1e-6 && e[2]==1);
+   assert(std::abs(l[0]-std::log(y))<=2e-7*std::max(1.f,std::abs(x)) && std::abs(l[1]-std::log1p(double(1+x/1e6f)-1))<1e-11+2e-7*std::abs(x/1e6) && l[2]==0 && l[3]<0);}}
+ // The root's Gumbel noise: its mean, its variance and its tails, drawn anew for every search.
+ {gumbel::Tree t(11);t.gumbel_scale=2;t.root_edges.assign(200001,{});t.draw_gumbels();
+  double mean=0,square=0;int below=0,above=0;for(const auto& e:t.root_edges){const double x=e.gumbel/2;mean+=x;square+=x*x;below+=x<0;above+=x>4;}
+  const double n=double(t.root_edges.size());mean/=n;
+  assert(std::abs(mean-.5772)<.012 && std::abs(square/n-mean*mean-1.6449)<.04 && std::abs(below/n-.3679)<.005 && std::abs(above/n-.01815)<.0015);
+  const auto first=t.root_edges;t.draw_gumbels();int same=0;for(size_t i=0;i<first.size();++i)same+=first[i].gumbel==t.root_edges[i].gumbel;assert(same<100);}
  // Final selection excludes eliminated actions despite a larger stale score.
  tree.root->value=0;expand(*tree.root,{{0,1},{1,1}},{100,0});
  tree.prepare_root();tree.root_edges[0].epoch=1;tree.root_edges[1].epoch=4;
@@ -555,7 +581,7 @@ int main(){
  // Reused estimates must not change the initial policy Gumbel sample.
  tree.root->prediction=evaluation({1,0});
  for(int i=0;i<2;++i){auto& e=tree.root->work(i);e.visits=10000;e.sum=i?10000:-10000;tree.root_edges[size_t(i)].gumbel=0;tree.root_edges[size_t(i)].epoch=0;}
- int request=tree.request();assert(request>0 && tree.requests.at(request).edges.front().second==0);tree.cancel();
+ int request=tree.request();assert(request>0 && tree.requests.at(request).edges.front().edge().action==0);tree.cancel();
  // Returning after advance resumes the source comparison's priority, bonuses and hold as well as its credits.
  {gumbel::Tree view(3);assert(hxg_share(&view,32));view.root_at({{0,0}});view.begin(8,4);
   fulfill(view,view.request());Cell action=view.root->action(0);view.priority={action};view.defence[action]=2.;view.hold=true;

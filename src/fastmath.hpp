@@ -45,6 +45,18 @@ inline Floats exp(Floats x){
  const Ints scale=(__builtin_convertvector(k,Ints)+127)<<23;
  return (Floats)((Ints)(p*(Floats)scale)&normal);
 }
+// The natural logarithm of normal positive x within about 1e-7 relative or absolute, by Cephes' logf.
+inline Floats log(Floats x){
+ const Ints bits=(Ints)x;Floats m=(Floats)((bits&0x007fffff)|0x3f000000);   // in [1/2, 1), then around 1
+ const Ints small=m<.707106781186547524f;
+ const Floats e=__builtin_convertvector((bits>>23)-126+small,Floats);
+ m=m+(Floats)((Ints)m&small)-1.f;
+ Floats p=m*7.0376836292e-2f-1.1514610310e-1f;
+ p=p*m+1.1676998740e-1f;p=p*m-1.2420140846e-1f;p=p*m+1.4249322787e-1f;p=p*m-1.6668057665e-1f;
+ p=p*m+2.0000714765e-1f;p=p*m-2.4999993993e-1f;p=p*m+3.3333331174e-1f;
+ const Floats square=m*m;
+ return m+(p*square*m-e*2.12194440e-4f-square*.5f)+e*.693359375f;
+}
 // The sum of e^(x[i]-top) over n values.
 inline double exp_sum(const float* x,int n,float top){
  Floats total{};int i=0;for(;i+4<=n;i+=4)total+=exp(load(x+i)-top);

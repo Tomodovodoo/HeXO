@@ -50,16 +50,15 @@ inline uint64_t thread_cpu_ns(){
  timespec t{};clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);return uint64_t(t.tv_sec)*1000000000ULL+uint64_t(t.tv_nsec);
 #endif
 }
-using feeding::ContextPtr;using feeding::Prediction;using feeding::PredictionPtr;
+using feeding::Prediction;using feeding::PredictionPtr;
 // A position of one model. Equal positions of different models never share a forward.
-struct RowKey {int model;ContextPtr context;};
-struct RowHash {size_t operator()(const RowKey& k)const noexcept {return size_t(k.context->hash+uint64_t(k.model)*0x9e3779b97f4a7c15ULL);}};
-struct RowEqual {bool operator()(const RowKey& a,const RowKey& b)const noexcept {return a.model==b.model && feeding::ContextEqual{}(a.context,b.context);}};
+struct RowKey {int model;gumbel::Key context;bool operator==(const RowKey&)const=default;};
+struct RowHash {size_t operator()(const RowKey& k)const noexcept {return size_t(k.context.a+uint64_t(k.model)*0x9e3779b97f4a7c15ULL);}};
 struct SnapshotDeleter {void operator()(void* p)const{if(p)hxgp_free(p);}};
 struct Producer;
 struct Job {
  std::shared_ptr<Producer> owner;std::unique_ptr<void,SnapshotDeleter> snapshot;
- std::vector<uint64_t> ids;std::vector<ContextPtr> keys;
+ std::vector<uint64_t> ids;std::vector<gumbel::Key> keys;
  std::vector<PredictionPtr> results;
  std::vector<bool> installed;
  int remaining=0;bool completion_queued=false;Clock::time_point published{};
@@ -80,7 +79,8 @@ struct RootEvent {
   void timing(const char* name,double ms){text.pop_back();text+=",\""+std::string(name)+"\":"+std::to_string(ms)+'}';}
 };
 struct Command {int game,samples,views;uint64_t token,work;double ms,noise,concentration,temperature;std::vector<int64_t> cells;
- int kind=0;std::shared_ptr<gumbel::GameStore> replacement;gumbel::Settings settings;bool proof_enabled=true;uint64_t seed=0;Clock::time_point queued{};};
+ int kind=0;std::shared_ptr<gumbel::GameStore> replacement;gumbel::Settings settings;uint64_t seed=0;Clock::time_point queued{};
+ int in_flight=-1,keep=-1;};   // the root's limit of pending evaluations from now on, and the graph's of nodes for this move; below 0 what they have
 struct Producer:std::enable_shared_from_this<Producer> {
  Broker& broker;owner::Pool& pool;int model,index,worker_request=0;
  std::atomic<bool> retiring=false;
@@ -102,7 +102,7 @@ struct Broker {
  // Stable registry slots; old immutable jobs can retain a joined producer.
  // Model IDs never change identity, even after its last producer retires.
  std::vector<std::shared_ptr<Producer>> producers{16};std::map<int,std::string> models;
- std::unordered_map<RowKey,std::shared_ptr<Task>,RowHash,RowEqual> tasks;
+ std::unordered_map<RowKey,std::shared_ptr<Task>,RowHash> tasks;
  // Rows waiting for a device batch by model, oldest first. A withdrawn row stays, dead, until it reaches the front.
  struct Queue {std::deque<std::shared_ptr<Task>> rows;int live=0;};
  std::map<int,Queue> ready;
@@ -136,7 +136,7 @@ struct Broker {
  struct Event {Producer* producer;int game;RootEvent data;};
  std::deque<Event> events;RootEvent last_data,last_progress;std::string last_event;
  Broker(int q,int p,int merge,double latency):quantum(q),pending(p),merge_cells(merge),latency_ms(latency){
-  if(q<1 || q>128 || p<1 || p>4 || merge<0 || !std::isfinite(latency) || latency<0 || latency>20)
+  if(q<1 || q>128 || p<1 || p>64 || merge<0 || !std::isfinite(latency) || latency<0 || latency>20)
    throw std::runtime_error("Invalid native inference service limits");
   garbage.reserve(2);
  }
@@ -232,8 +232,9 @@ struct Broker {
   if(started){pool.ready_limit=ready_row_limit?ready_row_limit:2*quantum;pool.stop();if(pool.proof_owner)hxp_resume(pool.proof_owner);}
   models[model]=pool.model;*vacant=producer;pool.inference_owner=this;
   if(pool.proof_listen)pool.proof_listen(pool.proof_owner,signal);
+  pool.listen(signal);
   try{if(started)producer->thread=std::thread([producer]{producer->run();});}
-  catch(...){if(pool.proof_listen)pool.proof_listen(pool.proof_owner,{});vacant->reset();pool.inference_owner=nullptr;throw;}
+  catch(...){if(pool.proof_listen)pool.proof_listen(pool.proof_owner,{});pool.listen({});vacant->reset();pool.inference_owner=nullptr;throw;}
   wake.notify_all();return index;
  }
  void detach(int index){
@@ -253,7 +254,7 @@ struct Broker {
    producer->retiring=true;wake.notify_all();
   }
   producer->thread.join();
-  std::lock_guard lock(mutex);if(producer->pool.proof_listen)producer->pool.proof_listen(producer->pool.proof_owner,{});producers[index].reset();producer->pool.inference_owner=nullptr;
+  std::lock_guard lock(mutex);if(producer->pool.proof_listen)producer->pool.proof_listen(producer->pool.proof_owner,{});producer->pool.listen({});producers[index].reset();producer->pool.inference_owner=nullptr;
  }
  bool model_pending(int model){
   std::lock_guard lock(mutex);
@@ -344,7 +345,7 @@ struct Broker {
    for(auto& p:producers)if(p)p->thread=std::thread([source=p]{source->run();});
   }catch(...){lock.unlock();cancel();for(auto& p:producers)if(p && p->thread.joinable())p->thread.join();throw;}
  }
- void retarget(int producer,int game,uint64_t expected,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,gumbel::Tree* source=nullptr,const char* version=nullptr,uint64_t seed=0,bool proof_enabled=true){
+ void retarget(int producer,int game,uint64_t expected,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,gumbel::Tree* source=nullptr,const char* version=nullptr,uint64_t seed=0,int in_flight=-1,int keep=-1){
   auto queued=Clock::now();
   if(!continuous || !started || cancelled || producer<0 || producer>=int(producers.size()) || count<0 || (count && !cells) ||
      (!work && !(ms>0) && !source) || !std::isfinite(ms) || ms<0 || samples<1 || samples>1024 || views<1 || views>64 || !std::isfinite(noise) || noise<0 || noise>1 || !std::isfinite(concentration) || concentration<0 || !std::isfinite(temperature) || !(temperature>0))
@@ -353,7 +354,7 @@ struct Broker {
   if(game<0 || game>=int(p.epochs.size()) || p.done || p.retiring || p.requested[game] || expected!=p.epochs[game] || !p.reported[game])
    throw std::runtime_error("Consume the matching game completion before retargeting");
   if(p.released[game]!=(source!=nullptr))throw std::runtime_error("Release the previous game before replacing its slot");
-  Command command{game,samples,views,expected+1,work,ms,noise,concentration,temperature,{}};command.queued=queued;if(count)command.cells.assign(cells,cells+2*count);
+  Command command{game,samples,views,expected+1,work,ms,noise,concentration,temperature,{}};command.queued=queued;command.in_flight=in_flight;command.keep=keep;if(count)command.cells.assign(cells,cells+2*count);
   if(source){
    auto& old=*p.pool.games[game];
    if(std::any_of(old.game->pins.begin(),old.game->pins.end(),[&](const auto& pin){
@@ -362,8 +363,8 @@ struct Broker {
    if(!version || p.pool.model!=version || !source->shared || source->state->scheduler_owner || !source->requests.empty() || count!=int(source->board.history.size()) ||
       std::any_of(source->state->pins.begin(),source->state->pins.end(),[&](const auto& pin){return pin.first!=source;}))
     throw std::runtime_error("Replacement requires a fresh graph of the slot's frozen model");
-   for(int i=0;i<count;++i)if(source->board.history[i].c!=Cell{cells[2*i],cells[2*i+1]})throw std::runtime_error("Replacement history mismatch");
-   command.kind=2;command.replacement=source->state;command.settings=*source;command.seed=seed;command.proof_enabled=proof_enabled;
+   for(int i=0;i<count;++i)if(source->board.cells[i]!=Cell{cells[2*i],cells[2*i+1]})throw std::runtime_error("Replacement history mismatch");
+   command.kind=2;command.replacement=source->state;command.settings=*source;command.seed=seed;
   }
   p.commands.push_back(std::move(command));p.requested[game]=true;p.progress[game]={};
   // A successful replacement transfers the source Tree. Destroy its caller
@@ -507,7 +508,7 @@ struct Broker {
   if(!out.empty())producer.pause_ack=0;return out;
  }
  void wait(Producer& producer){
-  std::unique_lock lock(mutex);wake.wait_for(lock,std::chrono::milliseconds(1),[&]{return cancelled || producer.worker_request || !producer.completed.empty() || commands_ready(producer) || (producer.pool.proof_ready && producer.pool.proof_ready(producer.pool.proof_owner));});
+  std::unique_lock lock(mutex);wake.wait_for(lock,std::chrono::milliseconds(1),[&]{return cancelled || producer.worker_request || !producer.completed.empty() || commands_ready(producer) || producer.pool.answered->exchange(false) || (producer.pool.proof_ready && producer.pool.proof_ready(producer.pool.proof_owner));});
  }
  bool done_locked()const{return started && std::all_of(producers.begin(),producers.end(),[](const auto& p){return !p || p->done;}) && flights.empty();}
  // The rows of the next device batch, packed; 0 after `wait_ms`, or earlier while root events wait for a caller that
@@ -639,7 +640,7 @@ inline void Producer::run()noexcept{
     if(command.kind==2){
      gumbel::Tree source(command.seed,command.replacement);source.shared=source.graph=true;source.configure(command.settings);
      std::vector<Cell> history;for(size_t i=0;i<command.cells.size();i+=2)history.push_back({command.cells[i],command.cells[i+1]});source.root_at(history);
-     auto retired=pool.replace(command.game,source,command.samples,command.views,command.work,command.ms,command.noise,command.concentration,command.temperature,command.seed,command.proof_enabled);
+     auto retired=pool.replace(command.game,source,command.samples,command.views,command.work,command.ms,command.noise,command.concentration,command.temperature,command.seed);
      broker.reclaim_owner(*this,std::move(retired));
      auto& o=*pool.games[command.game];
      if(command.ms){o.started=command.queued;if(o.expired()){o.deadline=true;o.stop();}}
@@ -650,8 +651,10 @@ inline void Producer::run()noexcept{
      continue;
     }
     auto& o=*pool.games[command.game];o.sample_limit=command.samples;o.max_views=command.views;
+    if(command.in_flight>=0)o.views[0].tree->in_flight=command.in_flight;
+    auto& limit=o.views[0].tree->limit;const size_t standing=limit;if(command.keep>=0)limit=size_t(std::max(1,command.keep));
     o.views[0].tree->root_noise=command.noise;o.views[0].tree->root_concentration=command.concentration;o.views[0].tree->root_temperature=command.temperature;
-    pool.retarget(command.game,command.cells.data(),int(command.cells.size()/2),command.work,command.ms);
+    pool.retarget(command.game,command.cells.data(),int(command.cells.size()/2),command.work,command.ms);limit=standing;
     // Queueing and root preparation consume this command's clock. An expired
     // prepared root is stopped before either proof or neural frontier admission.
     if(command.ms){o.started=command.queued;if(o.expired()){o.deadline=true;o.stop();}}
@@ -797,7 +800,7 @@ inline RootEvent Producer::result(int index,uint64_t token,uint64_t sequence){
  int producer=this->index;
  std::ostringstream out;out<<std::setprecision(17);
  auto cells=[&](const std::vector<Cell>& h){out<<'[';for(size_t j=0;j<h.size();++j){if(j)out<<',';out<<'['<<h[j].q<<','<<h[j].r<<']';}out<<']';};
-  out<<"{\"producer\":"<<producer<<",\"model\":"<<model<<",\"game\":"<<index<<",\"token\":"<<token<<",\"proof_enabled\":"<<(o.proof_enabled?"true":"false")<<",\"history\":";cells(o.focus);
+  out<<"{\"producer\":"<<producer<<",\"model\":"<<model<<",\"game\":"<<index<<",\"token\":"<<token<<",\"history\":";cells(o.focus);
  if(sequence)out<<",\"kind\":\"progress\",\"snapshot_sequence\":"<<sequence<<",\"comparison_passes\":"<<o.views[0].passes<<",\"credit_source\":\"completed_comparisons\"";
  out<<",\"action\":["<<action[0]<<','<<action[1]<<"],\"exact_winner\":"<<n.exact_winner<<",\"proof_plies\":"<<n.distance<<",\"completed\":"<<o.completed<<",\"issued\":"<<o.issued<<",\"root_completed\":"<<o.views[0].completed<<",\"elapsed_ms\":"<<o.elapsed()<<",\"node_value\":"<<n.evaluation()<<",\"mean_value\":"<<n.q<<",\"network_value\":";
  if(raw_known)out<<raw;else out<<"null";
@@ -809,6 +812,12 @@ inline RootEvent Producer::result(int index,uint64_t token,uint64_t sequence){
  for(size_t ply=0;ply<o.focus.size();++ply){auto fact=o.game->outcomes.find(prefixes[ply].first);if(fact!=o.game->outcomes.end()){
   if(count++)out<<',';out<<'['<<ply<<','<<fact->second.winner<<','<<fact->second.distance<<",[";size_t actions=0;
   for(auto& edge:fact->second.edges)if(edge.winner==fact->second.winner && edge.distance==fact->second.distance){if(actions++)out<<',';out<<'['<<edge.action.q<<','<<edge.action.r<<']';}out<<"]]";}}
+ // Two positions from within a search of some size, which self-play searches by themselves (dense_selfplay.Branches).
+ out<<"],\"drawn\":[";
+ if(!sequence && n.exact_winner<0 && o.views[0].completed>=64){
+  std::mt19937_64 from(key.a^token);size_t listed=0;
+  for(int i=0;i<2;++i)if(const auto [way,winner]=t.draw(from);!way.empty()){if(listed++)out<<',';out<<'['<<winner<<',';cells(way);out<<']';}
+ }
  out<<"]}";result.text=out.str();
  return finish(std::move(result));
 }
@@ -842,10 +851,9 @@ HX_API void hxb_owner_reclaim_stats(void* p,uint64_t* out){auto& b=*static_cast<
  std::array<uint64_t,6> values{uint64_t(std::count_if(b.garbage.begin(),b.garbage.end(),[](const auto& r){return bool(r.game);})),uint64_t(b.reclaiming_owner),b.reclaimed_owners,b.owner_reclaim_ns,uint64_t(b.retirement_reserved),b.retirement_deferred};std::copy(values.begin(),values.end(),out);}
 HX_API int hxb_start(void* p,double ms){try{static_cast<inference::Broker*>(p)->start(ms);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_continuous(void* p){auto& b=*static_cast<inference::Broker*>(p);if(b.started){gumbel::error="Configure continuous mode before starting";return 0;}b.continuous=true;return 1;}
-HX_API int hxb_retarget(void* p,int producer,int game,uint64_t expected,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature){try{static_cast<inference::Broker*>(p)->retarget(producer,game,expected,cells,count,work,ms,samples,views,noise,concentration,temperature);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
+HX_API int hxb_retarget(void* p,int producer,int game,uint64_t expected,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,int in_flight,int keep){try{static_cast<inference::Broker*>(p)->retarget(producer,game,expected,cells,count,work,ms,samples,views,noise,concentration,temperature,nullptr,nullptr,0,in_flight,keep);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_release(void* p,int producer,int game,uint64_t expected){try{static_cast<inference::Broker*>(p)->release(producer,game,expected);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_replace(void* p,int producer,int game,uint64_t expected,void* source,const char* version,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,uint64_t seed){try{if(!source)throw std::runtime_error("Missing replacement graph");static_cast<inference::Broker*>(p)->retarget(producer,game,expected,cells,count,work,ms,samples,views,noise,concentration,temperature,static_cast<gumbel::Tree*>(source),version,seed);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
-HX_API int hxb_replace_proofs(void* p,int producer,int game,uint64_t expected,void* source,const char* version,const int64_t* cells,int count,uint64_t work,double ms,int samples,int views,double noise,double concentration,double temperature,uint64_t seed,int enabled){try{if(!source || (enabled!=0 && enabled!=1))throw std::runtime_error("Invalid replacement proof mode");static_cast<inference::Broker*>(p)->retarget(producer,game,expected,cells,count,work,ms,samples,views,noise,concentration,temperature,static_cast<gumbel::Tree*>(source),version,seed,enabled!=0);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_wait_event(void* p,double ms){return static_cast<inference::Broker*>(p)->wait_event(ms);}
 HX_API const char* hxb_event(void* p){try{return static_cast<inference::Broker*>(p)->event();}catch(const std::exception& e){gumbel::error=e.what();return nullptr;}}
 // Borrowed immutable storage lasts until the next event or service destruction.
@@ -872,7 +880,7 @@ HX_API int hxb_complete(void* p,uint64_t token,const int64_t* offsets,const int6
 HX_API int hxb_abort(void* p,uint64_t token){try{static_cast<inference::Broker*>(p)->abort(token);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxb_done(void* p){auto& b=*static_cast<inference::Broker*>(p);std::lock_guard lock(b.mutex);if(!b.error.empty()){gumbel::error=b.error;return -1;}return b.done_locked();}
 HX_API int hxb_join(void* p){try{static_cast<inference::Broker*>(p)->join();return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
-HX_API int hxb_free(void* p){auto& b=*static_cast<inference::Broker*>(p);if(b.started && !b.joined){gumbel::error="Join the native inference service before freeing it";return 0;}for(auto& producer:b.producers)if(producer){auto& pool=producer->pool;if(pool.proof_listen)pool.proof_listen(pool.proof_owner,{});pool.inference_owner=nullptr;}delete &b;return 1;}
+HX_API int hxb_free(void* p){auto& b=*static_cast<inference::Broker*>(p);if(b.started && !b.joined){gumbel::error="Join the native inference service before freeing it";return 0;}for(auto& producer:b.producers)if(producer){auto& pool=producer->pool;if(pool.proof_listen)pool.proof_listen(pool.proof_owner,{});pool.listen({});pool.inference_owner=nullptr;}delete &b;return 1;}
 HX_API void hxb_stats(void* p,uint64_t* out){auto& b=*static_cast<inference::Broker*>(p);std::lock_guard lock(b.mutex);
  std::array<uint64_t,10> v{b.created,b.coalesced,b.launched,b.delivered,b.withdrawn,b.batches,b.high_water,uint64_t(b.tasks.size()),uint64_t(b.flights.size()),uint64_t(std::count_if(b.producers.begin(),b.producers.end(),[](const auto& p){return p && !p->done;}))};std::copy(v.begin(),v.end(),out);
 }

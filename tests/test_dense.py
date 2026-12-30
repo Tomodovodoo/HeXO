@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import copy
 import dataclasses
+import functools
 import gc
 from dataclasses import asdict, replace
 import hashlib
@@ -326,6 +327,7 @@ class HexcropTests(unittest.TestCase):
                               cells//sample.size*canvases[row]+cells%sample.size)
             np.testing.assert_allclose(logits[offsets[row]:offsets[row+1]],expected,rtol=1e-7)
             np.testing.assert_allclose(values[offsets[row]:offsets[row+1]],np.tanh(.2),atol=1e-8)
+        self.assertFalse(rows.doubts().any())
 
     def test_crops_hold_the_planes_and_decode_without_a_canvas(self):
         import ctypes as C
@@ -1212,8 +1214,38 @@ def pointwise_model(config):
 
 
 class FlatEngineTests(unittest.TestCase):
+    def test_settled_bytes_make_up_for_each_others_errors(self):
+        import hexnet_solo
+        rng = np.random.default_rng(5)
+        weight, reach = rng.normal(size=(48, 7, 32)), rng.uniform(1, 4, 32)
+        # Inputs that move together, as activations do, most of them with a mean far from zero.
+        inputs = np.maximum(0, rng.normal(size=(4000, 8)) @ rng.normal(size=(8, 224))+rng.normal(1, 1, 224))
+        inputs = np.minimum(inputs/inputs.max(0)*np.tile(reach, 7), np.tile(reach, 7))
+        matrix, gain = hexnet_solo.settle(weight, reach, inputs.T @ inputs/len(inputs))
+        self.assertEqual((matrix.dtype, matrix.shape, gain.shape), (np.int8, (224, 48), (48,)))
+        wanted, scaled = inputs @ weight.reshape(48, 224).T, inputs*np.tile(255/reach, 7)
+        nearest = np.rint(weight.reshape(48, 224).T*np.tile(reach/255, 7)[:, None]/gain)
+        errors = [np.sqrt(((scaled @ m*gain-wanted)**2).mean()) for m in (matrix.astype(float), nearest)]
+        self.assertLess(errors[0], errors[1]/3)
+        self.assertLess(255*np.abs(np.minimum(matrix.astype(int), 0)).sum(0).max(), hexnet_solo.LIMIT)
+        # Small weights beside a large one keep their sums within the limit.
+        matrix, gain = hexnet_solo.settle(np.full((8, 7, 96), .9), np.ones(96), np.eye(672))
+        self.assertLess(255*int(matrix.astype(int).sum(0).max()), hexnet_solo.LIMIT)
+        np.testing.assert_allclose(matrix.astype(int).sum(0)*gain*255, 672*.9, rtol=.01)
+
+    def test_byte_fragments_follow_the_tensor_cores_layout(self):
+        import hexnet_solo
+        matrix = np.random.default_rng(6).integers(-127, 128, (64, 96)).astype(np.int8)
+        fragments = hexnet_solo.byte_fragments(matrix)
+        self.assertEqual(fragments.shape, (2, 2, 3, 32, 2, 8))
+        for half, k, pair, lane, tile, i in np.random.default_rng(7).integers(0, fragments.shape, (200, 6)):
+            # PTX ISA, matrix fragments of mma.m16n8k32: B's row and column of the i-th byte that a lane holds.
+            row, column = lane % 4*4+i % 4+16*(i >= 4), lane//4
+            self.assertEqual(fragments[half, k, pair, lane, tile, i], matrix[32*k+row, 48*half+16*pair+8*tile+column])
+
     def test_networks_and_devices_without_its_kernels_use_the_modules(self):
         import hexnet_flat
+        import hexnet_solo
         wide, narrow = hexnet.HexNet(hexnet.HexNetConfig(blocks=1)), hexnet.HexNet(TINY)
         self.assertEqual((hexnet_flat.supports(wide), hexnet_flat.supports(narrow)), (True, False))
         self.assertIsNone(hexnet.DenseEvaluator(wide, 'cpu', flat=True).flat)
@@ -1221,8 +1253,9 @@ class FlatEngineTests(unittest.TestCase):
              unittest.mock.patch.object(torch.cuda, 'get_device_capability', return_value=(8, 6)):
             self.assertFalse(hexnet_flat.available(narrow, 'cuda'))
             kernels.assert_not_called()
-            with self.assertWarnsRegex(RuntimeWarning, 'no compiler'):
-                self.assertFalse(hexnet_flat.available(wide, 'cuda'))
+            for engine in (hexnet_flat, hexnet_solo):
+                with self.assertWarnsRegex(RuntimeWarning, 'no compiler'):
+                    self.assertFalse(engine.available(wide, 'cuda'))
 
 
 @unittest.skipUnless(os.environ.get('HEXO_TEST_CUDA') == '1', 'explicit, bounded GPU run only')
@@ -1257,32 +1290,44 @@ class FusedCudaTests(unittest.TestCase):
             torch.testing.assert_close(actual, expected, atol=.005, rtol=.005)
             self.assertEqual(float(actual[0].abs().max()), 0.)
 
-    def test_flat_engine_evaluates_mixed_crops_like_the_network(self):
+    def test_engines_evaluate_mixed_crops_like_the_network(self):
+        import hexnet_flat
+        import hexnet_solo
         import native_dense
         torch.manual_seed(3072)
         model = hexnet.HexNet(hexnet.HexNetConfig(blocks=3, pool_every=2)).eval()
         exact = hexnet.DenseEvaluator(model, 'cpu', 'exact')
-        evaluator = hexnet.DenseEvaluator(model, 'cuda', 'flat', flat=True)
-        self.addCleanup(evaluator.flat.close)
+        evaluator = hexnet.DenseEvaluator(model, 'cuda', 'engine')
+
         def check(histories, flight, tolerance):
             rows = flight.collect()
             for (logits, values), wanted in zip(packed_outputs(rows), exact.evaluate(histories)):
                 np.testing.assert_allclose(logits, wanted['logits'], atol=tolerance)
                 np.testing.assert_allclose(values, wanted['q'], atol=tolerance)
+            self.assertFalse(rows.doubts().any())    # HexNet does not give one
         # Crops of one cell, a few hundred and several thousand cells share a pass.
         mixed = [[], [(0, 0)], line_history(9, 4), [], line_history(3), *POSITIONS[4:40]]
-        flights = [evaluator.flat.submit(packed_rows(self, h)) for h in (mixed, mixed[:1], mixed[::-1])]
-        self.assertNotIn(None, flights)
-        flights.pop(1).close()                      # abandoned: its slot is free again
-        for histories, flight in zip((mixed, mixed[::-1]), flights):
-            check(histories, flight, .01)
-        self.assertGreater(evaluator.flat.stats()['cells'], 0)
-        # A crop too wide for the kernels' shared memory sends its batch to the network's own modules.
         wide = [line_history(26), *mixed[:3]]
-        self.assertIsNone(evaluator.flat.submit(packed_rows(self, wide)))
-        flight = native_dense.submit(evaluator, packed_rows(self, wide))
-        self.assertIsInstance(flight, native_dense.Forward)
-        check(wide, flight, .1)
+        for name, make, tolerance in (('flat', hexnet_flat.Engine, .01), ('solo', functools.partial(hexnet_solo.Engine, few=0), .1),
+                                      ('both', functools.partial(hexnet_solo.Engine, few=1), .1)):    # the batch of one is the flat one's
+            with self.subTest(name):
+                engine = make(evaluator.model, 'cuda')
+                self.addCleanup(engine.close)
+                flights = [engine.submit(packed_rows(self, h)) for h in (mixed, mixed[:1], mixed[::-1])]
+                self.assertNotIn(None, flights)
+                flights.pop(1).close()                      # abandoned: its slot is free again
+                for histories, flight in zip((mixed, mixed[::-1]), flights):
+                    check(histories, flight, tolerance)
+                check(mixed[3:4], engine.submit(packed_rows(self, mixed[3:4])), tolerance)
+                self.assertEqual(engine.stats()['rows'], 2*len(mixed)+2)
+                if name == 'both':
+                    self.assertEqual(engine.few.stats()['rows'], 2)
+                # A crop too wide for the kernels' shared memory sends its batch to the network's own modules.
+                evaluator.flat = engine
+                self.assertIsNone(engine.submit(packed_rows(self, wide)))
+                flight = native_dense.submit(evaluator, packed_rows(self, wide))
+                self.assertIsInstance(flight, native_dense.Forward)
+                check(wide, flight, .1)
 
     def test_native_launcher_runs_until_pause_and_leaves_wide_boards_to_the_modules(self):
         from hybrid_scheduler import InferenceService, _NativeLauncher
@@ -1741,21 +1786,13 @@ class DenseConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'per-leaf'):
             dense_config.ActorSettings(hybrid_scheduler=False, native_feed=True, solver_leaf_nodes=32)
 
-    def test_hybrid_proof_budget_parses_and_rejects_shares_outside_zero_to_one(self):
-        parser = argparse.ArgumentParser()
-        dense_config.add_arguments(parser, dense_config.ActorSettings)
-        actor = dense_config.override(dense_config.ActorSettings(), parser.parse_args(['--hybrid-proof-budget', '0.3']))
-        self.assertEqual(actor.hybrid_proof_budget, .3)
-        for budget in (0., 1.5):
-            with self.assertRaisesRegex(ValueError, 'hybrid proof'):
-                dense_config.ActorSettings(hybrid_proof_budget=budget)
-        hybrid = dense_config.ActorSettings(hybrid_scheduler=True, hybrid_producers=6, hybrid_model_producers=2,
-                                            hybrid_proof_workers=4, hybrid_proof_budget=.25, hybrid_views=4)
-        config = dense_config.RunConfig(actor=hybrid)
-        saved = dataclasses.asdict(config)
-        self.assertEqual(dense_config.from_dict(json.loads(json.dumps(saved))), config)
+    def test_hybrid_settings_load_under_their_older_names_and_without_retired_ones(self):
+        config = dense_config.RunConfig(actor=dense_config.ActorSettings(hybrid_producers=6, hybrid_model_producers=2, hybrid_views=4))
+        saved = json.loads(json.dumps(dataclasses.asdict(config)))
+        self.assertEqual(dense_config.from_dict(saved), config)
         older = {new: old for old, new in dense_config.RENAMED['actor'].items()}
         saved['actor'] = {older.get(key, key): value for key, value in saved['actor'].items()}
+        saved['actor'] |= dict(native_proof_workers=4, hybrid_proof_floor=2, hybrid_proof_stamps=True)
         self.assertEqual(dense_config.from_dict(saved), config)
 
     def test_actor_exploration_bands_and_solver_free_share_reach_workers(self):
@@ -1770,14 +1807,6 @@ class DenseConfigTests(unittest.TestCase):
         for values in (dict(search_budget_jitter=1.),dict(search_budget_jitter=-.1),
                        dict(solver_free_fraction=1.1),dict(solver_free_fraction=.05,hybrid_scheduler=False)):
             with self.assertRaises(ValueError):dense_config.ActorSettings(**values)
-
-    def test_hybrid_actors_drop_proof_workers_without_the_solver_build(self):
-        hybrid, legacy = dense_config.ActorSettings(), dense_config.ActorSettings(hybrid_scheduler=False)
-        with unittest.mock.patch('tactical_proof.NativeTactics', side_effect=OSError('not built')):
-            self.assertEqual(dense_selfplay.without_missing_proofs(hybrid).hybrid_proof_workers, 0)
-            self.assertEqual(dense_selfplay.without_missing_proofs(legacy), legacy)
-        with unittest.mock.patch('tactical_proof.NativeTactics'):
-            self.assertEqual(dense_selfplay.without_missing_proofs(hybrid), hybrid)
 
     def test_fused_actor_cache_warms_before_workers_and_isolates_compiles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2130,7 +2159,7 @@ class DenseConfigTests(unittest.TestCase):
         for bad in (dict(pv_check=.25), dict(game_graph=512, pv_check=.5), dict(game_graph=-1)):
             with self.assertRaisesRegex(ValueError, 'game_graph must be nonnegative'):
                 dense_config.ActorSettings(hybrid_scheduler=False, **bad)
-        with self.assertRaisesRegex(ValueError, 'frontier slices'):
+        with self.assertRaisesRegex(ValueError, 'legacy solver'):
             dense_config.override(base, graph_args)
         # Hybrid actors (the default) bound each game's graph; legacy actors keep one tree per model,
         # also when a hybrid configuration is switched off.
@@ -5227,8 +5256,7 @@ class EngineTests(unittest.TestCase):
         torch.set_num_threads(2)
         model = dense_selfplay.Model(hexnet.HexNet(TINY),'returned','fixed','cpu',64,128)
         settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_producers=2,game_graph=64,hybrid_quantum=8,
-            hybrid_views=2,full_sims=8,cheap_sims=4,leaf_batch=64,max_plies=12,opening_random_plies=0.,
-            hybrid_proof_workers=0)
+            hybrid_views=2,full_sims=8,cheap_sims=4,leaf_batch=64,max_plies=12,opening_random_plies=0.)
         before = edge_bytes()
         engine = ActorEngine(settings)
         self.addCleanup(engine.close)
@@ -5248,8 +5276,7 @@ class EngineTests(unittest.TestCase):
         torch.set_num_threads(2)
         model = dense_selfplay.Model(hexnet.HexNet(TINY),'flat','fixed','cpu',64,128)
         settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_producers=2,game_graph=256,hybrid_quantum=8,
-            hybrid_views=2,full_sims=16,cheap_sims=4,leaf_batch=64,max_plies=24,opening_random_plies=0.,
-            hybrid_proof_workers=0)
+            hybrid_views=2,full_sims=16,cheap_sims=4,leaf_batch=64,max_plies=24,opening_random_plies=0.)
         before = edge_bytes()
         engine = ActorEngine(settings)
         self.addCleanup(engine.close)
@@ -5329,7 +5356,7 @@ class EngineTests(unittest.TestCase):
         from hybrid_selfplay import ActorEngine
         torch.set_num_threads(2)
         models = [dense_selfplay.Model(hexnet.HexNet(TINY),f'rotate-{k}',f'fixed-{k}','cpu',64,128) for k in range(3)]
-        settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_round_barrier=True,hybrid_producers=2,hybrid_views=4,
+        settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_producers=2,hybrid_views=4,
             hybrid_quantum=8,game_graph=192,full_sims=16,cheap_sims=4,full_fraction=.5,
             max_plies=9,leaf_batch=64,opening_random_plies=0.)
         engine = ActorEngine(settings)
@@ -5371,44 +5398,11 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(engine.engine.receipt['inference']['pending_rows'],0)
         self.assertGreater(engine.evals,0)
 
-    def test_hybrid_actor_status_reports_its_serving_proof_workers_and_their_signal(self):
-        from hybrid_selfplay import ActorEngine, ProofSizer
-        from tactical_proof import library
-        if not library().is_file():
-            self.skipTest('Build the tactical library first')
-        torch.set_num_threads(2)
-        model = dense_selfplay.Model(hexnet.HexNet(TINY),'sized','fixed','cpu',64,128)
-        settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_producers=2,hybrid_views=4,hybrid_quantum=8,
-            game_graph=192,full_sims=16,cheap_sims=4,full_fraction=.5,max_plies=8,leaf_batch=64,opening_random_plies=0.,
-            hybrid_proof_workers=3,hybrid_proof_floor=1)
-        engine = ActorEngine(settings)
-        self.addCleanup(engine.close)
-        for i in range(2):
-            engine.add(dense_selfplay.SelfPlayGame([model]*2,settings,70+i,hybrid=True))
-        windows = []
-        with unittest.mock.patch.dict(ProofSizer.__init__.__kwdefaults__, window=.02, dwell=.02):
-            end = time.monotonic()+PATIENCE
-            while engine.slots and time.monotonic()<end:
-                engine.step()
-                summary = engine.summary()['proof_workers']
-                self.assertEqual((summary['floor'],summary['ceiling']),(1,3))
-                self.assertTrue(1<=summary['serving']<=3)
-                self.assertEqual(summary['serving'],engine.engine.proof_workers.stats()['serving'])
-                if summary['window']:
-                    windows.append(summary['window'])
-        self.assertFalse(engine.slots)
-        self.assertTrue(windows)
-        for window in windows:
-            self.assertTrue(0<=window['starved']<=1+1e-6 and 0<=window['backlog']<=1+1e-6, window)
-            self.assertGreaterEqual(window['proof_busy'],0)
-        engine.drain()
-        self.assertIsNone(engine.summary()['proof_workers'])
-
     def test_hybrid_actor_splits_model_slots_over_producers_within_the_host_allocation(self):
         from hybrid_selfplay import ActorEngine
         torch.set_num_threads(2)
         models = [dense_selfplay.Model(hexnet.HexNet(TINY),f'split-{k}',f'fixed-{k}','cpu',64,128) for k in range(3)]
-        settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_round_barrier=True,hybrid_producers=4,
+        settings = dense_config.ActorSettings(hybrid_scheduler=True,hybrid_producers=4,
             hybrid_model_producers=2,hybrid_views=4,hybrid_quantum=8,game_graph=192,full_sims=16,cheap_sims=4,
             full_fraction=.5,max_plies=5,leaf_batch=64,opening_random_plies=0.)
         engine = ActorEngine(settings)
@@ -5575,7 +5569,6 @@ class EngineTests(unittest.TestCase):
                 source = row['search']
                 self.assertEqual(source['model'],models[row['player']].sha)
                 self.assertEqual(source['root_completed'],source['comparison_credits'])
-                self.assertEqual(source['fresh_nodes'],0)
                 self.assertEqual(source['root_estimate'],episode['root_values'][row['ply']])
                 if row['player']==0:
                     self.assertIsNone(row['policy'])
@@ -5591,44 +5584,6 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(samples)
             self.assertTrue(all(np.isfinite(t['value']) for t in targets))
             self.assertTrue(all(r.row['search']['source']=='native-root' for r in refs))
-
-    def test_hybrid_stream_closes_each_solver_ledger_before_refilling(self):
-        from hybrid_selfplay import play_stream
-        from tests.test_neural_search import NativeProofs
-        from tactical_proof import library, independent_verify
-        if not library().is_file():
-            self.skipTest('Build the tactical library first')
-        torch.set_num_threads(2)
-        model = dense_selfplay.Model(hexnet.HexNet(TINY),'stream-proof','fixed','cpu',64,64)
-        settings = dense_config.ActorSettings(full_fraction=1.,full_sims=4096,game_graph=512,
-                                             max_plies=128,tactics=False,adjudicate_proven=True,
-                                             opening_random_plies=0.)
-        history = NativeProofs.opening
-        games = [dense_selfplay.SelfPlayGame([model,model],settings,230+i,hybrid=True,
-                 book=(dict(suite='test',key=str(i),ply=len(history)),history)) for i in range(2)]
-        counts = [1,1]
-        def refill(slot, finished):
-            if counts[slot]==3:
-                return None
-            counts[slot] += 1
-            next_settings = replace(settings,solver_free_fraction=1.,full_sims=256,max_plies=len(history)+2) if counts[slot]==2 else settings
-            return dense_selfplay.SelfPlayGame([model,model],next_settings,240+slot+counts[slot],hybrid=True,
-                    book=(dict(suite='test',key=f'new-{slot}',ply=len(history)),history))
-        episodes,rows,receipt = play_stream(games,refill,producers=1,proof_workers=1,slice_ms=25,views=4)
-        self.assertEqual(len(episodes),6)
-        self.assertEqual(sum(e['solver_free'] for e in episodes),2)
-        self.assertTrue(all(e['reason']=='cap' if e['solver_free'] else e['winner']==0 and e['reason']=='proven' for e in episodes))
-        self.assertTrue(all(r.get('proven',0)==0 and r['search']['queries']==0 if r['search']['solver_free'] else r['proven']==1 and r['proof_plies']>0 for r in rows))
-        self.assertTrue(all(r['search']['missing_fresh']==0 for r in rows))
-        self.assertEqual(sum(r['solver_nodes'] for r in rows),sum(s['fresh_nodes'] for s in receipt['proof_stats']))
-        self.assertGreater(sum(r['solver_nodes'] for r in rows),0)
-        self.assertGreater(len({r['search']['solver_generation'] for r in rows}),1)
-        for proof in receipt['proofs']:
-            self.assertIn('generation',proof)
-            self.assertEqual(independent_verify(proof['result']['certificate'],proof['request']['history'],
-                             attacker=proof['result']['attacker'],known=proof['request']['known']),proof['result']['status'])
-        self.assertTrue(all(s['active']==0 and s['queued']==0 and s['ready']==0 and s['tasks']==0
-                            and s['facts']==0 for s in receipt['proof_stats']))
 
     def test_continuous_pause_installs_a_partial_native_job_without_launching_the_rest(self):
         from hybrid_scheduler import InferenceService
@@ -5957,9 +5912,9 @@ class EngineTests(unittest.TestCase):
         settings = dense_config.ActorSettings(full_fraction=1., full_sims=16, root_samples=4,
                                              game_graph=128, max_plies=6, tactics=False,
                                              opening_random_plies=0.)
-        with self.assertRaisesRegex(ValueError,'frontier slice'):
+        with self.assertRaisesRegex(ValueError,'legacy solver'):
             dense_selfplay.SelfPlayGame([model,model],replace(settings,solver_root_nodes=32),1,hybrid=True)
-        with self.assertRaisesRegex(ValueError,'frontier slice'):
+        with self.assertRaisesRegex(ValueError,'legacy solver'):
             dense_selfplay.SelfPlayGame([model,model],replace(settings,solver_leaf_nodes=32),1,hybrid=True)
         wide = line_history(34)
         games = [dense_selfplay.SelfPlayGame([model,model],settings,1,hybrid=True,
@@ -5976,47 +5931,6 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(any(index==0 and event.get('error')=='span' for index,event in events))
         self.assertEqual((receipt['inference']['pending_rows'],receipt['inference']['inflight_batches'],
                           receipt['inference']['active_producers']), (0,0,0))
-
-    def test_continuous_hybrid_proofs_reach_played_rows_with_fresh_effort(self):
-        from hybrid_selfplay import play_cohort
-        from tests.test_neural_search import NativeProofs
-        from tactical_proof import library, independent_verify
-        if not library().is_file():
-            self.skipTest('Build the tactical library first')
-        torch.set_num_threads(2)
-        model = dense_selfplay.Model(hexnet.HexNet(TINY), 'native-proof', 'fixed', 'cpu', 64, 64)
-        settings = dense_config.ActorSettings(full_fraction=1., full_sims=4096, game_graph=512,
-                                             max_plies=128, tactics=False, adjudicate_proven=True,
-                                             opening_random_plies=0.)
-        history = NativeProofs.opening
-        from hybrid_scheduler import SearchPool
-        for stamps in (False, True):
-            with self.subTest(stamps=stamps):
-                games = [dense_selfplay.SelfPlayGame([model,model], settings, 230+i, hybrid=True,
-                            book=(dict(suite='test', key=str(i), ply=len(history)), history)) for i in range(2)]
-                loops, enable = [], SearchPool.enable_proofs
-                def recorded(pool, package=None, **options):
-                    loops.append(options['stamps'])
-                    return enable(pool, package, **options)
-                with unittest.mock.patch.object(SearchPool, 'enable_proofs', recorded):
-                    episodes, rows, receipt = play_cohort(games, producers=2, proof_workers=1, slice_ms=25, views=4,
-                                                          proof_stamps=stamps)
-                self.assertEqual(set(loops), {stamps})
-                self.proven_cohort(episodes, rows, receipt)
-
-    def proven_cohort(self, episodes, rows, receipt):
-        """Every game ends proven, every played row carries its proof and fresh effort, every proof verifies."""
-        from tactical_proof import independent_verify
-        self.assertTrue(all(e['winner']==0 and e['reason']=='proven' for e in episodes))
-        self.assertTrue(all(r['proven']==1 and r['proof_plies']>0 for r in rows))
-        self.assertTrue(all(r['search']['missing_fresh']==0 for r in rows))
-        self.assertGreater(sum(r['solver_nodes'] for r in rows),0)
-        self.assertEqual(sum(r['solver_nodes'] for r in rows), sum(s['fresh_nodes'] for s in receipt['proof_stats']))
-        self.assertTrue(receipt['proofs'])
-        for proof in receipt['proofs']:
-            self.assertEqual(independent_verify(proof['result']['certificate'],proof['request']['history'],
-                             attacker=proof['result']['attacker'],known=proof['request']['known']),proof['result']['status'])
-        self.assertTrue(all(s['active']==0 and s['queued']==0 and s['ready']==0 for s in receipt['proof_stats']))
 
     def test_continuous_service_can_retarget_while_expired_batch_remains_in_flight(self):
         from hybrid_scheduler import InferenceService
@@ -6101,7 +6015,6 @@ class EngineTests(unittest.TestCase):
                     self.assertEqual(source['root_completed'], source['comparison_credits'])
                     self.assertLessEqual(source['comparison_credits'], source['completed'])
                     self.assertEqual(source['root_estimate'], episode['root_values'][row['ply']])
-                    self.assertEqual(source['fresh_nodes'], 0)
                     if i==2 and row['player']==0:
                         self.assertIsNone(row['policy'])
                         self.assertIsNone(episode['root_values'][row['ply']])
@@ -6987,7 +6900,7 @@ class EngineTests(unittest.TestCase):
         torch.set_num_threads(2)
         model = dense_selfplay.Model(hexnet.HexNet(TINY), 'tiny', 'test', 'cpu', 8, 64)
         settings = dense_config.ActorSettings(full_fraction=1., full_sims=4, root_samples=2,
-            tactics=False, max_plies=5, hybrid_proof_workers=0, hybrid_quantum=4)
+            tactics=False, max_plies=5, hybrid_quantum=4)
         history = [[0, 0], [7, 0], [8, 0]]
         source = dict(suite='training-starts', key='test', digest='x', ply=3, off_policy=True,
                       training_start=dict(source=dict(game=1, prefix_ply=3), pool_sha256='pool'))
@@ -7181,32 +7094,6 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(all(32<=b<=96 for b in budgets))
         self.assertTrue(all(a==b for a,b in zip(budgets[::2],budgets[1::2])))
         self.assertGreater(len(set(budgets)),8)
-
-    def test_solver_free_hybrid_games_do_not_query_or_adjudicate_frontier_proofs(self):
-        from hybrid_selfplay import play_cohort
-        from tests.test_neural_search import NativeProofs
-        from tactical_proof import library
-        if not library().is_file():self.skipTest('Build the tactical library first')
-        torch.set_num_threads(2)
-        model = dense_selfplay.Model(hexnet.HexNet(TINY),'proof-cohort','fixed','cpu',32,128)
-        settings = dense_config.ActorSettings(full_fraction=1.,full_sims=256,game_graph=192,tactics=False,
-            opening_random_plies=0.,max_plies=len(NativeProofs.opening)+2,adjudicate_proven=True)
-        games = [dense_selfplay.SelfPlayGame([model,model],replace(settings,solver_free_fraction=share),250+i,
-            hybrid=True,book=(dict(suite='test',key=str(i),ply=len(NativeProofs.opening)),NativeProofs.opening))
-            for i,share in enumerate((0.,1.))]
-        events=[]
-        episodes,rows,receipt = play_cohort(games,producers=1,quantum=32,views=4,proof_workers=1,
-            proof_stamps=True,progress=lambda index,event:events.append((index,event)))
-        self.assertEqual([e['solver_free'] for e in episodes],[False,True])
-        self.assertNotIn('adjudicated',episodes[1])
-        self.assertEqual(len(episodes[1]['moves']),settings.max_plies)
-        unassisted=[r for r in rows if r['game']==1]
-        self.assertTrue(unassisted)
-        self.assertTrue(all(r['search']['solver_free'] and r['search']['queries']==0 and
-                            r['search']['fresh_nodes']==0 and not r.get('proven',0) for r in unassisted))
-        self.assertTrue(all(e['proof_enabled']==(index==0) for index,e in events if 'error' not in e))
-        self.assertGreater(sum(r['search']['queries'] for r in rows if r['game']==0),0)
-        self.assertEqual(receipt['inference']['pending_rows'],0)
 
     def test_root_noise_reaches_only_full_searches(self):
         draws, calls = iter([.1, .9, .1, .1]), []
@@ -8717,154 +8604,6 @@ class ActorModelTests(unittest.TestCase):
         self.assertEqual(final['phase_ack'],{})
         self.assertGreater(final['paused_seconds'],0)
 
-
-
-class ProofSizerTests(unittest.TestCase):
-    """The proof pool shrinks while inference waits for rows and grows only when inference is fed."""
-    class Service:
-        def __init__(self):
-            self.clock = dict(now=0., starved=0., unflown=0., backlog=0., ready_rows=0, oldest_ready_s=0., flights=0,
-                              producer_wall=0., producer_wait=0., producer_cpu=0.)
-
-        def supply(self):
-            return dict(self.clock)
-
-    class Workers:
-        def __init__(self, count):
-            self.count, self.serving, self.calls = count, count, []
-
-        def stats(self):
-            return dict(workers=self.count, serving=self.serving, worker_service_ms=0.)
-
-        def serve(self, count):
-            if not 1 <= count <= self.count:
-                raise ValueError('Serving proof workers must lie between one and the pool size')
-            self.serving = count
-            self.calls.append(count)
-
-    def sizer(self, workers=12, floor=2):
-        from hybrid_selfplay import ProofSizer
-        self.service, self.workers, self.times = self.Service(), self.Workers(workers), [0., 0.]
-        return ProofSizer(self.service, self.workers, floor, processors=lambda: tuple(self.times))
-
-    def advance(self, seconds, starved=0., backlog=0., machine=.5, rows=0):
-        clock = self.service.clock
-        clock['ready_rows'] = rows
-        clock['now'] += seconds
-        clock['starved'] += starved*seconds
-        clock['backlog'] += backlog*seconds
-        clock['producer_wall'] += seconds
-        self.times[0] += machine*24*seconds
-        self.times[1] += 24*seconds
-
-    def windows(self, sizer, count, **window):
-        """Serving counts after each of `count` five-second windows."""
-        seen = []
-        for _ in range(count):
-            self.advance(5., **window)
-            sizer.observe()
-            seen.append(sizer.serving)
-        return seen
-
-    def test_starved_inference_parks_workers_down_to_the_floor_whatever_the_machine_reads(self):
-        for machine in (.3, .7, .99):
-            with self.subTest(machine=machine):
-                sizer = self.sizer()
-                seen = self.windows(sizer, 30, starved=.5, machine=machine)
-                self.assertEqual(seen[-1], 2)
-                self.assertEqual(seen, sorted(seen, reverse=True))
-                # One change per window at most, and none within the ten-second dwell after one.
-                times = [t for t, _ in sizer.summary()['history']]
-                self.assertTrue(all(b-a >= 10 for a, b in zip(times, times[1:])))
-                self.assertEqual(self.workers.calls, [n for _, n in sizer.summary()['history']])
-
-    def test_only_fed_inference_with_queued_rows_wakes_workers_up_to_the_pool(self):
-        for window in (dict(backlog=.8), dict(rows=300)):
-            with self.subTest(**window):
-                sizer = self.sizer()
-                self.windows(sizer, 30, starved=.5)
-                self.assertEqual(sizer.serving, 2)
-                seen = self.windows(sizer, 40, starved=.01, machine=.95, **window)
-                self.assertEqual(seen[-1], 12)
-                self.assertEqual(seen, sorted(seen))
-
-    def test_starvation_never_raises_even_on_an_idle_machine(self):
-        sizer = self.sizer()
-        self.windows(sizer, 30, starved=.5)
-        for window in (dict(starved=.5, machine=.1, backlog=.8, rows=300), dict(starved=.1, machine=.1, backlog=.8)):
-            self.windows(sizer, 10, **window)
-            self.assertEqual(sizer.serving, 2, window)
-
-    def test_inside_the_thresholds_the_count_holds(self):
-        sizer = self.sizer()
-        for window in (dict(starved=.1, machine=.95),                 # starvation between fed and starved
-                       dict(starved=.01, backlog=.2, rows=10, machine=.5)):  # fed, but rows barely queue
-            self.windows(sizer, 4, **window)
-            self.assertEqual(sizer.serving, 12, window)
-        self.assertEqual(self.workers.calls, [])
-
-    def test_quick_reversals_double_the_hold_and_a_steady_change_resets_it(self):
-        sizer = self.sizer()
-        holds, times = [], []
-        for _ in range(12):
-            # Alternate between starved and fed until each opposite window has changed the count once.
-            for window in (dict(starved=.5), dict(starved=.01, backlog=.8)):
-                changes = sizer.changes
-                while sizer.changes == changes:
-                    self.windows(sizer, 1, **window)
-                holds.append(sizer.summary()['hold'])
-        self.assertEqual(holds[:5], [10, 20, 40, 80, 160])
-        self.assertEqual(max(holds), 160)
-        times = [t for t, _ in sizer.summary()['history']]
-        self.assertTrue(all(b-a >= h for a, b, h in zip(times, times[1:], holds)))
-        # A change in the same direction as the last one goes back to the plain dwell.
-        changes = sizer.changes
-        while sizer.changes < changes+2:
-            self.windows(sizer, 1, starved=.01, backlog=.8)
-        self.assertEqual(sizer.summary()['hold'], 10)
-
-    def test_partial_windows_and_a_reset_discard_the_span_in_progress(self):
-        sizer = self.sizer()
-        self.advance(4., starved=1., machine=1.)
-        sizer.observe()
-        self.assertEqual((sizer.serving, sizer.summary()['window']), (12, {}))
-        # A pause resets the window, so its starvation never counts.
-        sizer.reset()
-        self.advance(5., machine=.85)
-        sizer.observe()
-        self.assertEqual(sizer.serving, 12)
-        self.assertEqual(sizer.summary()['window']['starved'], 0.)
-
-    def test_a_floor_at_the_pool_size_fixes_the_count_and_still_reports_the_signal(self):
-        sizer = self.sizer(workers=6, floor=6)
-        self.windows(sizer, 10, starved=.9, machine=1.)
-        summary = sizer.summary()
-        self.assertEqual((summary['serving'], summary['floor'], summary['ceiling'], summary['changes']), (6, 6, 6, 0))
-        self.assertAlmostEqual(summary['window']['starved'], .9)
-        self.assertAlmostEqual(summary['window']['machine'], 1.)
-        self.assertEqual(self.workers.calls, [])
-
-    def test_without_processor_times_the_rule_is_unchanged(self):
-        from hybrid_selfplay import ProofSizer
-        self.service, self.workers = self.Service(), self.Workers(4)
-        sizer = ProofSizer(self.service, self.workers, 1, processors=lambda: None)
-        self.times = [0., 0.]
-        self.windows(sizer, 10, starved=.5)
-        self.assertEqual(sizer.serving, 1)
-        self.assertIsNone(sizer.summary()['window']['machine'])
-        self.windows(sizer, 20, starved=0., backlog=.8)
-        self.assertEqual(sizer.serving, 4)
-
-    def test_a_failed_processor_reading_leaves_that_window_without_a_machine_share(self):
-        sizer = self.sizer()
-        readings = [None, (0., 0.)]
-        sizer.processors = lambda: readings.pop(0) if readings else tuple(self.times)
-        sizer.reset()
-        self.times[:] = [0., 0.]
-        self.windows(sizer, 1, machine=.95)
-        self.assertIsNone(sizer.summary()['window']['machine'])
-        self.windows(sizer, 1, machine=.95)
-        self.assertAlmostEqual(sizer.summary()['window']['machine'], .95)
 
 
 class PacerTests(unittest.TestCase):
@@ -11792,19 +11531,18 @@ class DenseTimedWorker(unittest.TestCase):
             model = hexnet.HexNet(hexnet.HexNetConfig(blocks=1, channels=8, pool_every=1,
                                 line_length=5, value_hidden=8, head_channels=4))
             hexnet.save_model(path, model)
-            for searched, solver in ((False, False), (True, False), (True, True)):
+            for searched in (False, True):
                 # The simulation cap ends each turn; the 30 s clock only bounds a broken search, however loaded the machine.
                 search = dict(enabled=searched, max_simulations=64)
-                with self.subTest(search=searched, solver=solver), TimedEngine(dict(kind='bubble', model=str(path), device='cpu',
-                        search=search, solver=dict(enabled=solver))) as engine:
+                with self.subTest(search=searched), TimedEngine(dict(kind='bubble', model=str(path), device='cpu',
+                        search=search, solver=dict(enabled=False))) as engine:
                     game = Game([[0, 0]])
                     try:
                         for turn in range(2):
                             history = [list(cell[:2]) for cell in game.cells]
                             result = engine.turn(game, 30000)
                             self.assertEqual(legal_turn(history, result['moves']), result['moves'])
-                            if turn == 0 or not solver:
-                                self.assertGreater(result.get('evaluated', 0), 0)
+                            self.assertGreater(result['evaluated'], 0)
                             self.assertEqual(result['backend'], 'dense')
                             self.assertEqual(result['model_sha256'], engine.model_sha256)
                             self.assertEqual([list(cell[:2]) for cell in game.cells], history)
@@ -11816,13 +11554,9 @@ class DenseTimedWorker(unittest.TestCase):
                                 self.assertTrue(all(s['root_completed'] > 0 for s in result['stones']))
                                 self.assertEqual(result['completed'], sum(s['root_completed'] for s in result['stones']))
                                 self.assertGreaterEqual(result['scheduler_completed'], result['completed'])
-                                if solver:
-                                    self.assertLessEqual(result['scheduler_completed'], 64)
-                                    if turn == 0:
-                                        self.assertGreater(result['proof_work']['finished'], 0)
-                                    self.assertEqual(result['solver_nodes'], result['proof_work']['fresh_nodes'])
-                                    self.assertEqual([result['inference'][key] for key in
-                                        ('pending_rows', 'inflight_batches', 'active_producers')], [0, 0, 0])
+                                self.assertLessEqual(result['scheduler_completed'], 64)
+                                self.assertEqual([result['inference'][key] for key in
+                                    ('pending_rows', 'inflight_batches', 'active_producers')], [0, 0, 0])
                             engine.wait_idle()
                             for action in result['moves']:
                                 game.play(*action)
@@ -11835,7 +11569,7 @@ class DenseTimedWorker(unittest.TestCase):
                         engine.wait_idle()
                     finally:
                         game.close()
-                    if searched and solver:
+                    if searched:
                         history = [(0, 0), (0, 5), (1, 5), (1, 0), (2, 0), (3, 5), (4, 5),
                                    (3, 0), (-1, 1), (6, 6), (7, 7)]
                         engine.reset(history)

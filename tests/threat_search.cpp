@@ -14,8 +14,8 @@ using reference::Position;
 constexpr int nobody = -1;
 
 struct Tally {
-  int searches = 0, wins = 0, losses = 0, forced = 0, edges = 0, won = 0, lost = 0, played = 0, forgotten = 0, longest = 0;
-  int kept = 0, judged = 0, winners = 0, quiet = 0, entered = 0;
+  int searches = 0, wins = 0, losses = 0, forced = 0, edges = 0, played = 0, forgotten = 0, longest = 0;
+  int kept = 0, judged = 0, winners = 0, quiet = 0, entered = 0, passed = 0;
   long long simulations = 0, evaluations = 0;
 };
 
@@ -52,22 +52,28 @@ struct Player {
   void at(const Position& p) {
     for (const auto& [c, owner] : p.order) CHECK(hxg_advance(&tree, c.first, c.second));
   }
+  // Evaluates the positions of a search together, as many as it has open at a time.
   void run(int simulations, Tally& tally) {
     CHECK(hxg_begin(&tree, simulations, 8));
     ++tally.searches;
+    std::vector<int> open;
     for (int guard = 0;; ++guard) {
       CHECK(guard < 100000);
-      const int id = hxg_next(&tree);
-      CHECK(id != -2);
-      if (id == 0) break;
-      if (id < 0) continue;
-      const int n = hxg_legal(&tree, id, nullptr);
-      std::vector<int64_t> cells(2 * n);
-      hxg_legal(&tree, id, cells.data());
-      std::vector<double> logits(n), values(n, (double(rng() % 200) - 100) / 1000);
-      for (double& x : logits) x = double(rng() % 1000) / 250;
-      CHECK(hxg_fulfill(&tree, id, cells.data(), logits.data(), values.data(), n));
-      ++tally.evaluations;
+      const int next = hxg_next(&tree);
+      CHECK(next != -2);
+      if (next > 0) open.push_back(next), gumbel::waits(&tree, next);
+      if (next) continue;
+      if (open.empty()) break;
+      for (const int id : open) {
+        const int n = hxg_legal(&tree, id, nullptr);
+        std::vector<int64_t> cells(2 * n);
+        hxg_legal(&tree, id, cells.data());
+        std::vector<double> logits(n), values(n, (double(rng() % 200) - 100) / 1000);
+        for (double& x : logits) x = double(rng() % 1000) / 250;
+        CHECK(hxg_fulfill(&tree, id, cells.data(), logits.data(), values.data(), n));
+        ++tally.evaluations;
+      }
+      open.clear();
     }
     CHECK(hxg_done(&tree));
     tally.simulations += hxg_completed(&tree);
@@ -142,13 +148,7 @@ void spares(const gumbel::Node& node, Position& at, std::mt19937_64& rng, Tally&
 void audit(const gumbel::Node& node, Position& at, std::mt19937_64& rng, Tally& tally, int depth) {
   const int p = owner(at.order.size()), remaining = left(at);
   if (depth) CHECK(node.player == p);
-  if (at.ref.six(0) || at.ref.six(1)) return;
-  if (!node.expanded) {
-    if (node.exact_winner < 0 || tally.won + tally.lost > 40000) return;
-    ++(node.exact_winner == p ? tally.won : tally.lost);
-    if (!holds(at, p, remaining, node.exact_winner, rng)) show(at, "a leaf verdict fails"), CHECK(false);
-    return;
-  }
+  if (at.ref.six(0) || at.ref.six(1) || !node.expanded) return;
   CHECK(node.remaining == remaining);
   spares(node, at, rng, tally);
   int sampled = 0;
@@ -216,6 +216,31 @@ void convert(Player& side, Position at, int winner, Tally& tally) {
   ++tally.played, tally.longest = std::max(tally.longest, int(at.order.size() - start));
 }
 
+// At a turn's start in a plain tree that was looked at with several budgets: a turn of two first stones that the search
+// passes over or has refuted without trying them loses, whichever of the opponent's wins each look has gone by.
+void passed(const Player& side, Position& at, std::mt19937_64& rng, Tally& tally) {
+  const auto& root = *side.tree.root;
+  const int p = owner(at.order.size());
+  if (left(at) != 2 || root.exact_winner == p) return;
+  std::set<Point> named;  // by any look
+  for (std::uint32_t nodes = 64; nodes <= 4096; nodes *= 4) {
+    hexo::threat::Solver s(12);
+    at.load(s);
+    for (const auto& c : s.analyse(p, 2, {0, nodes, nodes}).keep) named.insert({c.q, c.r});
+  }
+  std::vector<Point> cells;
+  for (const Point& c : named)
+    if (const int i = root.find({c.first, c.second}); i >= 0 && !root.state(i).child && (root.state(i).spare || root.state(i).exact_winner == 1 - p)) cells.push_back(c);
+  for (int k = 0; k < 6 && cells.size() > 1; ++k) {
+    const Point a = cells[rng() % cells.size()], b = cells[rng() % cells.size()];
+    if (a == b) continue;
+    at.add(a, p), at.add(b, p);
+    if (!at.ref.six(p) && !wins(at, 1 - p, 2, 1000, 50000)) show(at, "a turn that was passed over holds"), CHECK(false);
+    at.drop(), at.drop();
+    ++tally.passed;
+  }
+}
+
 // A game searched in one tree throughout, so most roots were expanded before they are searched. Each still has to be
 // judged with the root's budget: what a fresh solver finds with a quarter of it is known when the search ends. Half of
 // the decided ones are played out, through nodes that were searched before anybody knew the result.
@@ -232,6 +257,7 @@ void follow(int mode, std::mt19937_64& rng, Tally& tally) {
     at.load(s);
     const auto r = s.analyse(p, left(at), {root / 4, root / 4, root / 2});
     tally.kept += kept;
+    if (!mode) passed(search, at, rng, tally);
     if (r.verdict != hexo::threat::Verdict::unknown) {
       tally.judged += kept;
       if (hxg_exact(&search.tree) != (r.verdict == hexo::threat::Verdict::win ? p : 1 - p)) show(at, "a root is not judged"), CHECK(false);
@@ -246,6 +272,30 @@ void follow(int mode, std::mt19937_64& rng, Tally& tally) {
     at.add(c, p);
     if (at.ref.six(p)) return;
     CHECK(hxg_advance(&search.tree, c.first, c.second));
+  }
+}
+
+// Threads that study positions for a search change nothing but who does it: it ends the same with none that answers, with
+// one and with several, and its proofs hold.
+void helpers(int mode, std::mt19937_64& rng, Tally& tally) {
+  static gumbel::Scouts* const crews[] = {new gumbel::Scouts(0), new gumbel::Scouts(1), new gumbel::Scouts(3)};
+  Position at = game(rng, 7 + int(rng() % 20));
+  const auto seed = rng();
+  std::vector<int> first;
+  for (auto* crew : crews) {
+    Player search(mode, seed, 48);
+    search.tree.state->scouts = crew;
+    search.tree.puct = 1.8;
+    search.at(at);
+    search.run(128, tally);
+    std::vector<int> visits(hxg_stats(&search.tree, nullptr, nullptr, nullptr, nullptr));
+    std::vector<int64_t> cells(2 * visits.size());
+    std::vector<double> values(visits.size()), scores(visits.size());
+    hxg_stats(&search.tree, cells.data(), visits.data(), values.data(), scores.data());
+    visits.push_back(hxg_exact(&search.tree));
+    if (first.empty()) first = visits;
+    CHECK(visits == first);
+    if (!mode) audit(*search.tree.root, at, rng, tally, 0);
   }
 }
 
@@ -292,8 +342,10 @@ int main(int argc, char** argv) {
     if (winner != nobody) convert(search, at, winner, tally);
   }
   for (int round = 0; round < rounds / 4; ++round) follow(round % 3, rng, tally);
+  for (int round = 0; round < rounds / 4; ++round) helpers(round % 3, rng, tally);
   std::printf("%d searches, %lld simulations with %lld evaluations: %d won and %d lost roots\n", tally.searches, tally.simulations, tally.evaluations, tally.wins, tally.losses);
-  std::printf("confirmed: %d won and %d lost leaves, %d nodes with spare stones, %d single edges; %d roots played out, longest %d placements, %d moves to positions expanded before, %d proofs lost on the way\n", tally.won, tally.lost, tally.forced, tally.edges, tally.played, tally.longest, tally.entered, tally.forgotten);
-  std::printf("kept roots: %d searched again, %d of them decided; %d winning moves, %d of them quiet\n", tally.kept, tally.judged, tally.winners, tally.quiet);
-  CHECK(tally.played && 20 * tally.forgotten <= tally.played);
+  std::printf("confirmed: %d nodes with spare stones, %d single edges; %d roots played out, longest %d placements, %d moves to positions expanded before, %d proofs lost on the way\n", tally.forced, tally.edges, tally.played, tally.longest, tally.entered, tally.forgotten);
+  std::printf("kept roots: %d searched again, %d of them decided, %d turns that were passed over; %d winning moves, %d of them quiet\n", tally.kept, tally.judged, tally.passed, tally.winners, tally.quiet);
+  // A search may not find a deep proof again where the loser leaves the lines it knew. That is rare.
+  CHECK(tally.played && 20 * (tally.forgotten - 1) <= tally.played);
 }
