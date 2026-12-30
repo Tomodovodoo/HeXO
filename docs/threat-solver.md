@@ -172,11 +172,25 @@ The search of whole turns does so for its position and for the turns that get on
 
 All matches use paired openings and play the games out. The intervals are 95 percent.
 
-With the six-block [strip network](strip-networks.md) the solver gains 115 ± 28 Elo at equal time (276 pairs). An RTX
+With the six-block [strip network](strip-networks.md) the solver gained 115 ± 28 Elo at equal time (276 pairs). An RTX
 3070 Ti and eight search threads played 2.4 times as many self-play placements a second without the solver, so the side
 with it got 256 simulations and the other 616. The solver's side needed 0.41 times the evaluations. At equal simulations
 128 nodes instead of 64 were worth +22 ± 27 Elo (226 pairs) and 32 instead of 64 +3 ± 32 (130 pairs). In all these matches
 the solver saw every position at the first visit, which takes more time than asking at the second.
+
+That was the solver before it gave the defender [all answers at once](#all-answers-at-once). The present one finds more with
+the same nodes and takes less time. This is a tournament of 2,049 pairs with the strip network, on openings of all kinds and
+with 128 simulations a stone. The time is the processor's, for the whole search:
+
+| Solver and nodes for a leaf | Elo (95 percent) | Thousand cycles an evaluation |
+| --- | ---: | ---: |
+| Before, 64 | 0 | 347 |
+| Present, 16 | -12 ± 17 | 113 |
+| Present, 32 | +10 ± 17 | 157 |
+| Present, 64, the default | +41 ± 17 | 232 |
+
+In 1,005 more pairs 256 nodes gained 41 ± 19 Elo over 64 and took 646 thousand cycles, and 1,024 nodes gained 65 ± 20 and
+took 1,977 thousand. Root looks and last looks grew with the budget of a leaf here, so part of these gains may be theirs.
 
 A small network that runs on the CPU and is weak at tactics gains more. These matches are at equal simulations, and a leaf
 got 64 nodes for each side's win and 128 for defences.

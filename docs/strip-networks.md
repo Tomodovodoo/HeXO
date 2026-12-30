@@ -57,8 +57,9 @@ The openings decide how large a gain looks. These are matches with 264 simulatio
 | 628,000 | 600,000 | all kinds | +50 | +17 to +84 | 200 |
 | 634,000: 6,000 more steps with 40% older games | 600,000 | all kinds | +24 | -8 to +57 | 200 |
 | 634,000 | 628,000 | all kinds | +13 | -18 to +44 | 200 |
+| 634,000 | 628,000 | own games | +21 | -13 to +55 | 200 |
 
-So a network is much better in the openings that its loop plays than elsewhere, and only the rows with all kinds say how much stronger it is. Older games in the batches changed nothing that these matches can tell. `--training-start-pool FILE` with `--book-fraction .3` starts that share of the self-play games from positions in a file, which makes the games differ more; what it brings is not measured.
+So a network is much better in the openings that its loop plays than elsewhere, and only the rows with all kinds say how much stronger it is. Older games in the batches changed nothing that these matches can tell. Step 628,000 is the [released](https://github.com/Tomodovodoo/HeXO/releases/tag/bubble-628000) one. `--training-start-pool FILE` with `--book-fraction .3` starts that share of the self-play games from positions in a file, which makes the games differ more; what it brings is not measured.
 
 ### Where the network errs
 
