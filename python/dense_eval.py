@@ -73,6 +73,7 @@ CHAMPION = 'champion'  # the symbolic base of a variant, bound to the champion w
 SIDE = ('sims', 'root_samples', 'tactics', 'search_graph', 'search_choice', *dense_config.SEARCH, 'solver_root_nodes', 'solver_finalists', 'solver_finalist_nodes',
         'solver_threat_nodes', 'solver_defence', 'solver_defence_candidates')
 REMATCH_SPRT_LIMIT = 2    # a continued champion SPRT stops at this many times sprt_max_games
+SETTLE_GAMES = 64         # direct games a settlement needs to promote; a smaller sprt_min_games applies instead
 CALIBRATION_LATER = 3     # later comparisons of a decided checkpoint before `calibration` counts its verdict
 RATING_NOTE = ('Bradley-Terry over paired comparisons (caps count half a point to each side); each opening pair is one '
                'observation, with counts pooled across reports and uncertainty adjusted for pair correlation; weak '
@@ -378,6 +379,11 @@ def judge(settings, games, disagree, leader, p_better):
         return None
     return 'promote' if leader and p_better >= settings.promote_confidence else \
         'reject' if p_better <= 1-settings.promote_confidence else None
+
+
+def settles(settings, games, p_better):
+    """Require enough direct play before confidence can settle a trial cut short by an export or request."""
+    return games >= min(SETTLE_GAMES, settings.sprt_min_games) and p_better >= settings.promote_confidence
 
 
 def oriented(games, candidate, side):
@@ -1577,7 +1583,7 @@ class Evaluator:
         finish and count (play resumes when they leave the verdict undecided), or until a newer checkpoint of
         cid's variant exists or a settle request names cid, which abandons the games in flight (`session`).
         The final verdict settles it: superseded, cid is
-        promoted when p_better >= promote_confidence (settled true), readiness aside. Returns ({opponent: report of
+        promoted when it `settles` (settled true), readiness otherwise aside. Returns ({opponent: report of
         cid against it}, verdict with decision 'promote', 'reject', 'max-games' or 'superseded'), or ({}, None)
         without a game in its report against the champion. The verdict (`public`) is published as status decision, stored as the direct
         report's metrics.posterior and logged as a 'decision' event."""
@@ -1607,7 +1613,7 @@ class Evaluator:
             return {}, None
         requested, superseded = self.requested(cid), self.newer(cid)
         verdict = dict(public(verdict), candidate=cid, **self.snapshot(cid, champion))
-        if not verdict['decision'] and (superseded or requested) and verdict['p_better'] >= s.promote_confidence:
+        if not verdict['decision'] and (superseded or requested) and settles(s, verdict['direct']['games'], verdict['p_better']):
             verdict.update(decision='promote', settled=True)
         verdict['decision'] = verdict['decision'] or ('superseded' if superseded or requested else 'max-games')
         path = report_path(self.run, cid, champion)
@@ -1777,8 +1783,8 @@ class Evaluator:
         until a newer checkpoint of cid's variant exists or a settle request names cid, which abandons the games
         in flight (`session`). Returns ({champion:
         report}, metrics.sprt) with decision 'H1', 'H0', 'max-games' or 'superseded', settled as the module
-        contract states ('settle' event: promoted when the posterior p_better of `verdict` is at least
-        promote_confidence), or ({}, None) without a game. The status decision is the posterior `verdict` of
+        contract states ('settle' event: promoted when it `settles` on the posterior p_better of `verdict`),
+        or ({}, None) without a game. The status decision is the posterior `verdict` of
         the direct games with the SPRT's decision (None while pending), published after every completed colour
         pair and at the end."""
         s, decided = self.settings, []
@@ -1813,11 +1819,12 @@ class Evaluator:
         summary_ = report['summary']
         if test['decision'] == 'superseded':
             p_better = final['p_better']
+            direct_games = final['direct']['games']
             settled = test['settled'] = dict(pair_score=summary_['pair_score'], p_better=p_better,
-                                             promote=p_better >= s.promote_confidence)
+                                             direct_games=direct_games, promote=settles(s, direct_games, p_better))
             log_event(self.run, 'evaluator', 'settle', f'{cid} vs {champion} settled on {"request" if requested else "supersession"} after {n} games: '
                       f'+{summary_["wins"]} -{summary_["losses"]} ={summary_["capped"]}, pair score {summary_["pair_score"]:.3f}, '
-                      f'P(delta > {s.sprt_elo0:g}) {p_better:.3f}, LLR {test["llr"]:.2f}: '
+                      f'P(delta > {s.sprt_elo0:g}) {p_better:.3f} over {direct_games} direct games, LLR {test["llr"]:.2f}: '
                       + ('promoted' if settled['promote'] else 'not promoted'),
                       candidate=cid, opponent=champion, games=n, llr=test['llr'], rule=final['rule'],
                       threshold=final['threshold'], **settled)
