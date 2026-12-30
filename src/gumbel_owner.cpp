@@ -5,6 +5,7 @@
 #include <deque>
 #include <condition_variable>
 #include <mutex>
+#include <functional>
 extern "C" int hxgf_begin(void*,void*,const int64_t*,int);
 extern "C" void* hxgf_new(int);
 extern "C" void hxgf_free(void*);
@@ -66,6 +67,9 @@ struct Owner {
  std::vector<Cell> focus;std::mt19937_64 rng;uint64_t next_id=1,ticks=0,allocations=0,reclaimed=0,completed=0,issued=0,cancelled=0,created=0,retired=0,step_ns=0,discover_ns=0;
  int quantum,max_views,max_depth,sample_limit=16;size_t view_cursor=0;uint64_t work_limit;double time_limit_ms;std::chrono::steady_clock::time_point started;
  bool stopped=false,deadline=false,root_raw_known=false;double exploration=.2,root_raw=0;
+ // Of the last look (confirm): the threads that take it when others share this game's thread, and what they call when they
+ // are done; the question they have now, and its action; how many actions have lost by it, and which have not.
+ gumbel::Scouts* helpers=nullptr;std::function<void()> told;std::shared_ptr<gumbel::Study> look;int looked=-1,refuted=0;std::vector<int> sound;
  Owner(Tree& source,int capacity,int q,int count,int depth,uint64_t work,double ms,uint64_t seed,void* common=nullptr,int samples=16):owned_feed(common?nullptr:hxgf_new(capacity)),feed(common?common:owned_feed.get()),game(source.state),rng(seed),quantum(q),max_views(count),max_depth(depth),sample_limit(samples),work_limit(work),time_limit_ms(ms),started(std::chrono::steady_clock::now()){
   if(!source.shared || !feed || q<4 || count<1 || count>64 || depth<1 || depth>32 || !std::isfinite(ms) || ms<0 || (!work && !ms))throw std::runtime_error("Invalid native owner limits");
   if(game->scheduler_owner)throw std::runtime_error("Game already has a native owner");
@@ -256,12 +260,13 @@ struct Owner {
    int slot=allocate();if(slot<0)break;gather(views[slot]);
   }
   bool active=false;for(auto& v:views)active|=v.active;
-  if(!active){confirm(4.*double(work_limit));stop();}
+  if(!active && confirm(4.*double(work_limit)))stop();
   views[0].tree->trim_archive(false,false);
   step_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();return progress;
  }
  void stop(){
   if(stopped)return;stopped=true;
+  if(look){look->take();look.reset();}looked=-1;
   for(auto& v:views){bool active=v.active;if(active){
     auto& t=*v.tree;if(t.root->expanded)t.renew(*t.root);completed+=t.completed;issued+=t.issued;v.completed+=t.completed;v.issued+=t.issued;
     if(!v.depth)save_credits(t);
@@ -278,16 +283,30 @@ struct Owner {
   std::vector<void*> failures(views.size());int stopped_count=hxgf_install(feed,ids,count,offsets,actions,logits,values,failures.data(),int(failures.size()));
   if(stopped_count<0)throw std::runtime_error(gumbel::error);if(stopped_count){stop();throw std::runtime_error("Inference failed for native owner view");}return 1;
  }
- // Gives the threat solver a last look at the stones a caller may play, with up to 1,024 times its usual budget, or 256 times
- // for a game that shares its thread with others, which wait meanwhile: the best of the improved policy, and the choice among
- // the last round's. One that loses leaves its place to the next best (Tree::stands).
- void confirm(double budget){
-  auto& t=*views[0].tree;auto& root=*t.root;const int times=int(std::min(budget,game->scouts?1024.:256.));if(times<1 || !t.solves() || root.remaining!=1)return;
-  for(int tries=0;tries<8 && root.expanded && root.exact_winner<0;++tries){
-   const auto weights=policy();int64_t cell[2];
+ // Gives the threat solver a last look at the stones a caller may play: the best of the improved policy, and the choice among
+ // the last round's. One that loses leaves its place to the next best (Tree::stands). A game with a thread to itself looks
+ // with up to 1,024 times the solver's usual budget. One that shares its thread hands each question to a helper and gets half
+ // of that; false says that it has to come back for the answer. Without helpers the other games wait, for a quarter.
+ bool confirm(double budget){
+  if(look && !look->answered())return false;
+  auto& t=*views[0].tree;auto& root=*t.root;const int times=int(std::min(budget,game->scouts?1024.:helpers?512.:256.));
+  if(times<1 || !t.solves() || root.remaining!=1)return true;
+  while(refuted<8 && root.expanded && root.exact_winner<0){
+   const auto weights=policy();int64_t cell[2];bool lost=false;
    const int best=weights.empty()?-1:int(std::max_element(weights.begin(),weights.end())-weights.begin()),other=choice(cell)?root.find({cell[0],cell[1]}):-1;
-   if((best<0 || t.stands(best,times)) && (other<0 || other==best || t.stands(other,times)))return;
+   for(const int i:{best,other}){
+    if(i<0 || std::find(sound.begin(),sound.end(),i)!=sound.end())continue;
+    auto study=looked==i?std::exchange(look,{}):t.doubt(i,times);
+    if(study && !study->answered()){
+     if(helpers){study->told=told;look=study;looked=i;helpers->ask(std::move(study));return false;}
+     study->answer(t.solver());
+    }
+    looked=-1;if(study && !t.stands(i,*study)){++refuted;lost=true;break;}
+    sound.push_back(i);
+   }
+   if(!lost)break;
   }
+  return true;
  }
  int choice(int64_t* action){
   auto& t=*views[0].tree;t.proof_root();auto& n=*t.root;if(!n.expanded)return 0;t.current(n);auto q=t.transformed(n,double(direct_max()));t.trim_archive(false,false);
@@ -350,6 +369,9 @@ struct Pool {
  void (*proof_bind)(void*,int)=nullptr;
  bool (*proof_ready)(void*)=nullptr;void (*proof_listen)(void*,std::shared_ptr<Signal>)=nullptr;
  void* inference_owner=nullptr;
+ // For the last look of games that share the pool's thread (Owner::confirm), once that thread belongs to a broker: helpers, and
+ // what one calls when it has an answer. `answered` says so to the thread, which may sleep.
+ gumbel::Scouts* helpers=nullptr;std::function<void()> told;std::shared_ptr<std::atomic<bool>> answered=std::make_shared<std::atomic<bool>>(false);
  Pool(void** sources,int count,int capacity,int quantum,int views,int depth,uint64_t work,const char* version,uint64_t seed,int samples):owned_feed(hxgf_new(capacity)),feed(owned_feed.get()),model(version?version:""){
   if(!sources || count<1 || count>1024 || !feed || model.empty())throw std::runtime_error("Invalid multi-game pool");
   games.reserve(count);failed.resize(count);
@@ -360,7 +382,13 @@ struct Pool {
   lend(*games[0]);
  }
  // A single game has a thread to itself, and the other processors would do nothing for it.
- void lend(Owner& game)const {if(games.size()==1)game.game->scouts=gumbel::Scouts::common();}
+ void lend(Owner& game)const {if(games.size()==1)game.game->scouts=gumbel::Scouts::common();else {game.helpers=helpers;game.told=told;}}
+ // The broker's signal, or null once the pool leaves it.
+ void listen(const std::shared_ptr<Signal>& signal){
+  helpers=signal?gumbel::Scouts::common():nullptr;told={};
+  if(helpers)told=[signal,flag=answered]{flag->store(true);signal->notify();};
+  for(auto& game:games)lend(*game);
+ }
  ~Pool(){stop();
 #ifdef HEXO_RECLAIM_PROFILE
   using Clock=std::chrono::steady_clock;
@@ -432,7 +460,7 @@ struct Pool {
   root.tree->root_at(history);root.history=history;root.key=gumbel::keys(history).second;
   root.completed=root.issued=root.cancelled=0;root.passes=0;root.line=-1;root.active=root.discovered=false;root.policy_credits.clear();
   o.focus=std::move(history);o.candidates.clear();o.lines.clear();o.last_root.clear();o.last_members.clear();o.direct_root_credits.clear();
-  o.root_raw_known=false;o.root_raw=0;
+  o.root_raw_known=false;o.root_raw=0;o.refuted=0;o.sound.clear();
   o.completed=o.issued=o.cancelled=o.ticks=o.allocations=o.reclaimed=o.retired=o.step_ns=o.discover_ns=0;o.created=1;o.view_cursor=0;
   o.work_limit=work;o.time_limit_ms=ms;o.started=std::chrono::steady_clock::now();o.stopped=o.deadline=false;
   failed[index]=false;stopped=false;++retargets;o.start(root);

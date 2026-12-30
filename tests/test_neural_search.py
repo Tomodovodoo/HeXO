@@ -2903,6 +2903,48 @@ class ThreatSolver(unittest.TestCase):
                     self.assertNotEqual(chosen, list(stone))
                     self.assertEqual(eligible, [False])
 
+    def test_helpers_take_the_last_look_for_games_that_share_a_thread(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import native_dense
+        from hybrid_scheduler import InferenceService, SearchPool
+        from tests.test_turn_search import Answer
+        evaluator = SimpleNamespace(model_version='made up', max_batch=64, flat=None)
+        histories = [[*before, *turn][:-1] for before, turn in REFUTED]*3
+
+        def play(nodes, together):
+            """(chosen stone, exact winner, simulations) of each history, searched in one pool or each in its own."""
+            graphs = [GameGraph(evaluator, 'made up', h, tactics=True, limit=256, puct=1.8, gumbel_scale=0., threat_nodes=nodes)
+                      for h in histories]
+            pools = [SearchPool(group, quantum=16, views=1, work=32) for group in ([graphs] if together else [[g] for g in graphs])]
+            service, found = InferenceService(pools, [evaluator], batch_size=64), {}
+            try:
+                service.start(continuous=True)
+                service.launch()
+                places = [(0, i) if together else (i, 0) for i in range(len(histories))]
+                for place, history in zip(places, histories):
+                    service.retarget(*place, history, work=32, samples=16, views=1, in_flight=1)
+                end = time.monotonic()+60
+                while len(found) < len(places) and time.monotonic() < end:
+                    service.wait(50.)
+                    while (event := service.event()) is not None:
+                        found[event['producer'], event['game']] = event['action'], event['exact_winner'], event['completed']
+            finally:
+                service.close()
+                for item in (*pools, *graphs):
+                    item.close()
+            return [found[place] for place in places]
+
+        def lose(results):
+            return [threats([*history, action], attack=1 << 16).winner == (len(history)//2+1) % 2
+                    for history, (action, _, _) in zip(histories, results)]
+        with patch.object(native_dense, 'submit', lambda evaluator, rows: Answer(rows)):
+            self.assertTrue(all(lose(play(0, True))))
+            shared = play(64, True)
+            self.assertFalse(any(lose(shared)))
+            self.assertEqual(shared, play(64, False))
+
     def test_a_question_of_its_own_finds_wins_and_what_stops_them(self):
         for before, turn in REFUTED:
             history = [*before, *turn]

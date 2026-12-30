@@ -152,10 +152,11 @@ A turn is worth what the opponent's search after it expects of its best reply. A
 the next in line, and one that wins by force ends the search. When every turn that was tried loses, the longest defence
 is played. The graphs stay for the game and forget the position at the next turn.
 
-Four more threads ask the [threat solver](threat-solver.md) with far larger budgets than a graph has for a position. For
+Six more threads ask the [threat solver](threat-solver.md) with far larger budgets than a graph has for a position. For
 the position itself it looks for a win by force and for a threat of the opponent's, which a turn then has to meet. After
 each turn that goes on to the second rung it looks for a win of the opponent's, with 65,536 nodes and eight times as many
-for a finalist. Most answers take a few milliseconds.
+for a finalist. Most answers take a few milliseconds. The turns that have come furthest go first, so in turns of 1,000 ms
+the solver has finished with 89% of the turns that are played. In order of arrival, on four threads, it was 83%.
 
 ## Allocation and interruption
 
