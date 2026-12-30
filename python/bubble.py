@@ -39,8 +39,8 @@ def resolve_device(device):
 def commands(run, actors=4, dashboard_port=8766, seal=False, kernels=None, proof=True):
     """The command line of every service for `run`, as argument lists starting with the interpreter; the proof pass
     only when `proof`, since it needs the tactical solver build. `kernels` overrides the run's configured network
-    kernels only when given. A run with a strip network (strip_live.py) gets its learner, which takes the GPU in turns
-    with the actors."""
+    kernels only when given. A run with a strip network (strip_live.py) gets its learner, which shares the GPU with the
+    actors; they never wait for it."""
     python = [sys.executable, '-u']
     net = ['--net-kernels', kernels] if kernels else []
     graphs = ['--no-cuda-graphs'] if kernels == 'reference' else []   # CUDA graphs exist only for fused kernels
@@ -48,11 +48,11 @@ def commands(run, actors=4, dashboard_port=8766, seal=False, kernels=None, proof
     if not seal:
         evaluator += ['--eval-anchor-games', '0', '--no-eval-anchor-on-promotion', '--eval-anchor-target-halfwidth', '0']
     strip = strip_run(run)
-    learner = ['strip_live.py', '--run', str(run), '--actors', str(actors)] if strip else ['dense_learn.py', '--run', str(run), *net]
+    learner = ['strip_live.py', '--run', str(run)] if strip else ['dense_learn.py', '--run', str(run), *net]
     plan = dict(
         learner=[*python, str(PYTHON / learner[0]), *learner[1:]],
         actors=[*python, str(PYTHON / 'dense_selfplay.py'), '--run', str(run), '--processes', str(actors), *net, *graphs,
-                *(['--phase-follow'] if strip else [])],
+                *(['--no-phase-follow', '--yield-below', '0'] if strip else [])],
         evaluator=evaluator,
         proof=[*python, str(PYTHON / 'dense_solve.py'), '--run', str(run)],
         dashboard=[*python, str(PYTHON / 'dashboard.py'), '--run', str(run), '--port', str(dashboard_port)])
