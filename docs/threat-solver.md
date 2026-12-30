@@ -124,9 +124,9 @@ time. At 256 simulations this takes 37% of the search thread's time off each eva
   to play.
 - **The stone that ends the turn** gets a last look before the search returns it (`Owner::confirm`). The solver asks whether
   the opponent wins by fours in the position after it, with eight times this budget for each simulation of the search, up to
-  2,048 times. If so, that stone is proven lost, and the next best one takes its place after the same look. A search with a
-  clock does this in its last tenth, as far as the time allows. When the other side then searches that position in the same
-  graph, the solver is not asked about its win again.
+  2,048 times, or 512 times where other games wait for the thread. If so, that stone is proven lost, and the next best one
+  takes its place after the same look. A search with a clock does this in its last tenth, as far as the time allows. When the
+  other side then searches that position in the same graph, the solver is not asked about its win again.
 
 A game's solver keeps a table of 512 positions, 32 KB with its lists of attacks. In self-play many games take turns on a
 thread, and larger tables push each other out of the processor's cache: 4,096 positions found no more wins and cost 12% more
@@ -187,6 +187,10 @@ many of them a look finds, and its nodes on average over all turns of these game
 So the last look gets the large budget. With the small network at 256 simulations 65,536 nodes for it gained 61 ± 14 Elo and
 changed one stone in 35 (800 pairs). On top of that, a root look of 32,768 nodes for the opponent's win instead of 2,048
 gained 5 ± 9, and 262,144 nodes for the last look 9 ± 9 (800 pairs).
+
+In self-play a thread serves many games, and the others wait while it looks. An actor of 192 games with the strip network on
+an RTX 3070 Ti made 540 to 575 placements a second without the last look, 406 to 423 with up to 131,072 nodes and 430 to 489
+with up to 32,768. So a game that shares its thread gets the smaller budget.
 
 A budget that grows with the visits of a position finds more, but takes more time than that is worth. With the same small
 network at 1,024 simulations a turn, 16 nodes for each visit gained 70 Elo [18, 127] over the one look of 64 nodes, and 63
