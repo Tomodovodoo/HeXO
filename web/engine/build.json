@@ -9,7 +9,7 @@
   "src/gumbel_proof.cpp": "4e4cb59764cedcc4ac4e22b85eb13654b34523225f97a9c542611c1ff0446c60",
   "src/gumbel_feed.cpp": "d18b469a5619964134f97c691a23d47e9348abad46a5d91bdc0e18fed67974cb",
   "src/gumbel_batch.cpp": "3c978d2a05e0ae95e3c6f94dac873970a2042e07feba3293aeae7f93d6bb5784",
-  "src/gumbel_simd.cpp": "856e157c3973947f6945bc803255c7cf8248de2bc6712ef1f6d33123e2df4594",
+  "src/gumbel_simd.cpp": "d3553020c8c5dd452cd751d5c8536c6404980b973c34e77365347b11a32c9fd2",
   "src/gumbel_feed.hpp": "c22a6a00f0d6c459d13da566d103570e552e19a9dca3a678d5f3046a09ea7bc1",
   "src/gumbel_parallel.hpp": "123bee0c1cecbd53fc4bed49e3f9d574f40530dcd34579afc34578378e975e4a",
   "src/gumbel_broker.hpp": "287eda380da80331c316872e0578fc94f3500581a33502fcf20374ba4fe947c7",
@@ -98,7 +98,7 @@
  },
  "artefacts": {
   "gumbel.mjs": "fc54699c34684576d8b56f20e9457f34866990066ccb4700bf9384f8372df414",
-  "gumbel.wasm": "59efd81e79a488167f61e09c50d45c3f9f438cabeed0c23ad59081e45d1dacba",
+  "gumbel.wasm": "e532b06cac2e0306a4c6c29dcd0cf583dcedd20a7a337207ee71e9ba6a3d44cb",
   "tactical.wasm": "8701ab6f52ce7b9ca8c07e29ea030facbf532849b163a0e747a09aa4aff336b2",
   "native/native.mjs": "4459d105e370c980e92e60d7f6588534d2187ecedd61e7ff5c63d5ef633195f7",
   "native/native.wasm": "81179d49fc4170d394d4d3d880a85d9d00bc42b01b8647914191890c1365d8fe",

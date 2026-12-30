@@ -149,10 +149,10 @@ class Network(unittest.TestCase):
         if torch.cuda.is_available():
             import hexnet_flat
             import hexnet_solo
-            wide = [grow(96, policy_hidden=p, value_hidden=v) for p, v in ((32, 128), (64, 256))]
+            wide = [grow(96, policy_hidden=p, value_hidden=v, near=False) for p, v in ((32, 128), (64, 256))]
             cases += [(small, 'cuda', None, .03), (near, 'cuda', None, .03)]
             cases += [(net, 'cuda', engine, tolerance) for net in wide for engine, tolerance in ((hexnet_flat, .03), (hexnet_solo, .15))]
-            cases += [(grow(96, policy_hidden=32, value_hidden=128, near=True), 'cuda', hexnet_solo, .15)]    # 8-bit convolutions
+            cases += [(grow(96, policy_hidden=32, value_hidden=128), 'cuda', hexnet_solo, .15)]    # 8-bit convolutions
         for net, device, engine, tolerance in cases:
             evaluator = hexnet.DenseEvaluator(net.set_kernels('fused' if device == 'cuda' else 'reference'), device)
             if engine:
@@ -386,9 +386,10 @@ class Data(unittest.TestCase):
                 p /= p.sum()
                 target, h = boards.targets[j], boards.heights[j]-1
                 x, y = (np.asarray(view.actions) @ hexcrop.SYMMETRIES[symmetry[i]]-(target['x'], target['y'])).T
-                inside = (x >= 0) & (x < target['cells']//h) & (y >= 0) & (y < h)
+                inside = (x >= 0) & (x < boards.width) & (y >= 0) & (y < h)
                 want = torch.zeros(boards.heights[j], boards.width)
                 want[y[inside], x[inside]] = p[torch.from_numpy(inside)]
+                want *= (b.strip.codes[top[j]*boards.width:top[j+1]*boards.width] & hexstrip.LEGAL).view_as(want) > 0    # the cells that are drawn
                 torch.testing.assert_close(got[top[j]:top[j+1]], want, atol=1e-4, rtol=2e-3)
                 self.assertAlmostEqual(float(rest[j]), 1-float(want.sum()), places=3)
                 self.assertAlmostEqual(float(value[j]), float(chance), places=4)

@@ -223,7 +223,7 @@ the choice on their script URL.
 | File | Role |
 |---|---|
 | `python/export_web.py` | HexNet or HexNet2 ([strip networks](strip-networks.md)) to packed SIMD weights and ONNX (opset 17, dynamic batch and crop size, fp32 and fp16) with a parity report |
-| `src/gumbel_simd.cpp`, `web/engine/simd.mjs`, `simd-worker.mjs` | CPU inference, packing of independent leaves onto workers and graph prediction handoff |
+| `src/gumbel_simd.cpp`, `web/engine/simd.mjs`, `simd-worker.mjs` | CPU inference on the cells that the network draws, packing of independent leaves onto workers and graph prediction handoff |
 | `web/engine/engine-worker.mjs` | `EngineWorker`: a browser engine's worker from the page, with loading, cancellable calls, the stage watchdogs and the fallback chain |
 | `web/engine/stages.mjs` | Loading stages: the worker's reports, the words the page shows, the limits and the `?stall=` test hook |
 | `web/engine/bubble.mjs` | Page API: `BubbleEngine.load/turn/evaluate/bench`, `PRESETS`, `PROOF_WORKERS`, `isolate()` |

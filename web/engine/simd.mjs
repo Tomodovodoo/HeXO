@@ -3,6 +3,8 @@
 import {compact} from './encode.mjs';
 import {nextTask} from './tasks.mjs';
 
+const UNSEEN = Math.fround(-1e30);  // the policy of a cell that the network does not draw (gumbel_feed.hpp)
+
 /** A network in one instance of gumbel.wasm. The weight buffer is borrowed
  * by C++, and the output buffer belongs to the network until its next call. */
 export class Kernel {
@@ -94,8 +96,9 @@ export class SimdNetwork {
     return leaves.map(({history, actions}) => {
       const board = compact(history, actions, kernel.inset);
       const output = kernel.output(board, kernel.forward(board));
-      const far = output[0] - Math.log(board.far || 1);
-      const logits = Float64Array.from(board.cells, i => i < 0 ? far : output[i + 2]);
+      const policy = Array.from(board.cells, i => i < 0 ? UNSEEN : output[i + 2]);
+      const share = output[0] - Math.log(policy.filter(v => v === UNSEEN).length || 1);
+      const logits = Float64Array.from(policy, v => v === UNSEEN ? share : v);
       return {logits, q: new Float64Array(logits.length).fill(Math.tanh(output[1] / 2))};
     });
   }
@@ -143,7 +146,9 @@ export class SimdNetwork {
     return true;
   }
   async time(count, size, repeats) {
-    const board = {height: size, width: size, remaining: 2, crop: new Uint8Array(size * size).fill(4)};
+    // Stones four cells apart, so that a network which draws only the cells near them draws them all.
+    const crop = Uint8Array.from({length: size * size}, (_, i) => i % size % 4 || (i / size | 0) % 4 ? 4 : 1);
+    const board = {height: size, width: size, remaining: 2, crop};
     const run = async () => {
       for (let first = 0; first < count; first += this.threads) {
         const others = this.helpers.slice(0, count - first - 1).map(h => h.send(board));

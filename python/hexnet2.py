@@ -44,7 +44,7 @@ class Config:
     policy_hidden: int = 32
     value_hidden: int = 128
     margin: int = 4               # cells drawn around the stones; hexnet's boards have 8
-    near: bool = False            # only the cells within `margin` steps of a stone, not their whole box
+    near: bool = True             # only the cells within `margin` steps of a stone, not their whole box
 
     def __post_init__(self):
         if self.channels % 32 or not self.pooled <= set(range(self.blocks)):
@@ -245,7 +245,7 @@ def convert(source):
         raise ValueError(f'No conversion for {c}')
     taps = tuple(torch.tensor(TAPS).T+1)
     model = HexNet2(Config(c.channels, c.blocks, ','.join(str(i) for i in range(c.blocks) if (i+1) % c.pool_every == 0),
-                           policy_hidden=c.head_channels, value_hidden=c.value_hidden, margin=HALO))
+                           policy_hidden=c.head_channels, value_hidden=c.value_hidden, margin=HALO, near=False))
 
     def norm(target, prefix):
         inverse = (state[prefix+'running_var']+source.norm.eps).rsqrt()
@@ -289,7 +289,7 @@ def convert(source):
 
 
 @torch.no_grad()
-def keep(source, blocks, margin, near=False):
+def keep(source, blocks, margin, near=True):
     """`source` with only these of its blocks, on boards with `margin` cells around the stones, or only those `near` them.
     Training has to repair what is lost; of a network of ten blocks the last four did little."""
     c, blocks, old = source.config, list(blocks), source.state_dict()
@@ -303,7 +303,7 @@ def keep(source, blocks, margin, near=False):
 
 
 @torch.no_grad()
-def grow(source, strip, channels, blocks, pools=(), policy_hidden=64, value_hidden=256, margin=5, near=False, seed=0):
+def grow(source, strip, channels, blocks, pools=(), policy_hidden=64, value_hidden=256, margin=5, near=True, seed=0):
     """A larger HexNet2 with the outputs of `source` on the same boards; evaluators and learners will draw `margin` cells
     around the stones. Its blocks spread evenly among the new ones; `pools` names blocks to pool besides source's. New
     channels and blocks read random features and write nothing yet; their norms take the statistics of `strip`, a batch of
@@ -365,7 +365,7 @@ def calibrate(model, strip, kept, final):
 
 def checkpoint(model):
     config = asdict(model.config)
-    if not model.config.near:    # versions before this choice read the others
+    if not model.config.near:    # versions before this choice read those networks
         del config['near']
     return dict(schema=SCHEMA, config=config, state=model.state_dict())
 
@@ -376,7 +376,7 @@ def save_model(path, model):
 
 
 def from_checkpoint(data, device='cpu', net_kernels='reference'):
-    config = dict(data['config'])
+    config = {'near': False} | data['config']    # checkpoint() leaves it out where it does not hold
     if config.get('attention') == '':  # early strip checkpoints recorded an unused, empty block list
         del config['attention']
     model = HexNet2(Config(**config), net_kernels)
