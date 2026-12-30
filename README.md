@@ -2,7 +2,7 @@
 
 Connect six on an infinite hex board against Bubble, a self-play engine trained on one RTX 3070 Ti.
 
-**[Play live in your browser (WebGPU)](https://tomodovodoo.github.io/HeXO/)** · [Bubble 628000 release](https://github.com/Tomodovodoo/HeXO/releases/tag/bubble-628000)
+**[Play live in your browser (WebGPU)](https://tomodovodoo.github.io/HeXO/)** · [Bubble 663000 release](https://github.com/Tomodovodoo/HeXO/releases/tag/bubble-663000)
 
 [![Bubble with its Elo curve, which passes Six 1.3.3 in December 2026, over an analysed HeXO game](web/banner.png)](https://tomodovodoo.github.io/HeXO/)
 
@@ -10,9 +10,9 @@ Connect six on an infinite hex board against Bubble, a self-play engine trained 
 
 | Engine | Result |
 | --- | --- |
-| [Bubble 628000](docs/strip-networks.md#all-games-of-all-kinds) | **+50 Elo** (+17 to +84, 200 opening pairs) over 600000 at equal simulations. 600000 scored **+145 Elo** (264 vs. 64 simulations per stone) and **+69 Elo** (1,220 vs. 256) at equal GPU time against 565000 with its October 2026 search. |
+| [Bubble 663000](docs/strip-networks.md#the-last-network) | **+45 Elo** (+23 to +68, 400 opening pairs) over 628000 at equal simulations, which had **+50 Elo** (+17 to +84, 200 pairs) over 600000. 600000 scored **+145 Elo** (264 vs. 64 simulations per stone) and **+69 Elo** (1,220 vs. 256) at equal GPU time against 565000 with its October 2026 search. |
 | [Against Six 1.3.3](docs/strip-networks.md#after-a-night-of-self-play) | **33-15** for step 616000 and **23-8** for 600000, with 1,000 ms a turn on the same GPU. |
-| [Elo history](docs/elo-history.md) | From **13-77** against Six 1.3.3 at equal time in October 2026 to **56-23** in December. The banner draws 25 networks of the run on that scale. |
+| [Elo history](docs/elo-history.md) | From **13-77** against Six 1.3.3 at equal time in October 2026 to **56-23** in December. The banner draws 26 networks of the run on that scale. |
 | [Flat CUDA engine](docs/gpu-kernels.md#flat-engine) | Packs boards of different sizes into one batch without padding. |
 | [C++ threat solver](docs/threat-solver.md#strength) | Proves forced wins during search. **+115 ± 28 Elo** at equal time across 276 opening pairs, and **+41 ± 17 Elo** more at equal simulations with its present search. |
 | [Browser GPU](docs/web-engine.md#webgpu-play-on-2026-12-30) | **≈6× faster** in Chrome with our own WebGPU shaders, and four times the simulations in that time (median Standard turn, 3,546 → 623 ms). At Quick this search gains **+219 Elo** (+157 to +298, 60 opening pairs). |

@@ -59,7 +59,7 @@ The openings decide how large a gain looks. These are matches with 264 simulatio
 | 634,000 | 628,000 | all kinds | +13 | -18 to +44 | 200 |
 | 634,000 | 628,000 | own games | +21 | -13 to +55 | 200 |
 
-So a network is much better in the openings that its loop plays than elsewhere, and only the rows with all kinds say how much stronger it is. Older games in the batches changed nothing that these matches can tell. Step 628,000 is the [released](https://github.com/Tomodovodoo/HeXO/releases/tag/bubble-628000) one. `--training-start-pool FILE` with `--book-fraction .3` starts that share of the self-play games from positions in a file, which makes the games differ more; what it brings is not measured.
+So a network is much better in the openings that its loop plays than elsewhere, and only the rows with all kinds say how much stronger it is. Older games in the batches changed nothing that these matches can tell. `--training-start-pool FILE` with `--book-fraction .3` starts that share of the self-play games from positions in a file, which makes the games differ more; what it brings is not measured.
 
 ### Where the network errs
 
@@ -90,6 +90,21 @@ Validation logs it for every part as `left_error`, on the scale of a win probabi
 Since 30 December 2026 self-play searches some of these positions itself. Every full search of a game names two of the positions that it asked the network about, each as likely as any other. A third of an actor's slots (`branch_fraction`) search them, with 192 simulations on average, and one that has been proven by then needs no search. That makes about 30 positions a game. `strip_live.py` draws 35% of its batches from them. They have no game and no result, so they teach the value of their own search and its policy.
 
 The values of positions that the solver decides count a quarter (`settled`), in every part. Value heads that were fitted to the leaves above on the frozen blocks of three networks, and judged on other openings, left 0.002 to 0.003 less behind 64 nodes that way than with equal weights, though their whole error was larger. Twice the weight for the decided positions that the solver misses left more.
+
+### The last network
+
+For the rest of 30 December the loop went on from step 634,000, with 65,000 more games, 3.4 million searched positions in them and a million positions from inside their trees. The learning rate stayed at its peak for two thirds of these steps and then fell along half a cosine. Step 663,000 is the end of that cycle and the [released](https://github.com/Tomodovodoo/HeXO/releases/tag/bubble-663000) network. The training stopped there.
+
+It met 628,000 with 264 simulations a stone on both sides, on openings that no network had played. The network, the openings and the number of pairs were fixed before the first game.
+
+| Openings | Elo | 95% interval | Pairs |
+|---|---:|---|---:|
+| all kinds | +45 | +23 to +68 | 400 |
+| own games | +62 | +38 to +87 | 400 |
+
+On 4,106 leaves of other trees it leaves 0.052 behind 64 solver nodes and 0.038 behind 1,024, where 628,000 left 0.055 and 0.042.
+
+Until step 639,000 40% of every batch came from older games: 32% from Bubble's and 8% from games that Six 1.3.3 had played against itself. After that the loop learned from Bubble's games only.
 
 ## The network
 
