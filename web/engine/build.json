@@ -10,7 +10,7 @@
   "src/gumbel_proof.cpp": "c2efdba2306591fca714195a8be186e27b1d5dd3dfc1b9354014cee937a3aeaa",
   "src/gumbel_feed.cpp": "a2c84e7f2e81b419c715a47fc78e252f17b60f53ffe8519ee4fff91629b5990b",
   "src/gumbel_batch.cpp": "50da77c8cc4e7737303078fb700a22cd32b29d6f6a70c2c457f1bec3fc3f2500",
-  "src/gumbel_simd.cpp": "d3553020c8c5dd452cd751d5c8536c6404980b973c34e77365347b11a32c9fd2",
+  "src/gumbel_simd.cpp": "cf8730cc5302b6c82771976923cd1f0e0969e7593727b5737c12a26077554fdf",
   "src/gumbel_feed.hpp": "a20aa8825f74622ae507909341da95fce368c40b0db0395a39dad9aabada0a3f",
   "src/gumbel_parallel.hpp": "123bee0c1cecbd53fc4bed49e3f9d574f40530dcd34579afc34578378e975e4a",
   "src/gumbel_broker.hpp": "4708dc4edc5b3a90b7d94d52bd6f5803d0d496d647ea9183f7520916cb5aef12",
@@ -98,8 +98,8 @@
   "tools/strix_web/src/lib.rs": "40e36d710556f8e17362e15404a3caa7981936cc91c26383d1bde61ca8c0ecf4"
  },
  "artefacts": {
-  "gumbel.mjs": "fc54699c34684576d8b56f20e9457f34866990066ccb4700bf9384f8372df414",
-  "gumbel.wasm": "c9bc9bf4aa82c56f3a65764932c79077c735665e4477e4345c0b9b5249f813fd",
+  "gumbel.mjs": "27cd42bc09407227ef8253c76ac3d4f8f6a6c79dd6cdeba70c9772de9e88bf43",
+  "gumbel.wasm": "ac23ba849bb9f4b0f61ec28329b101476943960445d2f952ed484539ec10d36f",
   "tactical.wasm": "8701ab6f52ce7b9ca8c07e29ea030facbf532849b163a0e747a09aa4aff336b2",
   "native/native.mjs": "4459d105e370c980e92e60d7f6588534d2187ecedd61e7ff5c63d5ef633195f7",
   "native/native.wasm": "81179d49fc4170d394d4d3d880a85d9d00bc42b01b8647914191890c1365d8fe",

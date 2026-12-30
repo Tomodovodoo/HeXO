@@ -31,13 +31,19 @@ class Cancelled extends Error {}
 /** Rows per network batch when a turn names none: a WebGPU forward costs about the same at 16 rows as at 64, while
  * WebAssembly time grows with the rows, so a cancel there still lands within a short batch. */
 const BATCH = {webgpu: 64, wasm: 16};
+/** The least time between two progress messages of a search, in ms. Each takes the search half a millisecond. */
+const FRAME = 50;
 
-/** How a stone's simulations are spent, in slices of `quantum` (python/play.py FOCUSED and WIDE): they all compare the
- * position's best moves, and a visit knows nearly all before it. A large WebGPU budget searches `views` positions at once,
- * which keeps its batches full. */
+/** How a stone's simulations are spent, in slices of `quantum`, `most` a stone at the largest. In a FOCUSED search
+ * (python/play.py) they all compare the position's best moves, and a visit knows nearly all before it. That is best for
+ * each simulation, but it asks the network for few positions at a time, and a GPU answers 16 almost as fast as one. So
+ * there BATCHED keeps up to 16 evaluations under way, or 32 from 1,024 simulations on. In the same time it completes
+ * four times as many simulations, which is worth more than what each loses (docs/web-engine.md). A still larger budget
+ * is WIDE (python/play.py) and searches `views` positions at once. */
 const BELOW = {puct: 1.8, urgency: .7, threatNodes: 64};
-const FOCUSED = {quantum: 128, views: 1, samples: 8, tree: {...BELOW, roundBarrier: false, gumbelScale: 0}};
-const WIDE = {quantum: 32, views: 8, samples: 16, tree: {...BELOW, roundBarrier: true, gumbelScale: 1}};
+const FOCUSED = {quantum: 128, views: 1, samples: 8, tree: {...BELOW, roundBarrier: false, gumbelScale: 0, inFlight: 0}};
+const BATCHED = {most: 4096, quantum: 128, views: 1, samples: 8, tree: {...BELOW, roundBarrier: true, gumbelScale: 0, inFlight: 32}};
+const WIDE = {quantum: 32, views: 8, samples: 16, tree: {...BELOW, roundBarrier: true, gumbelScale: 1, inFlight: 0}};
 
 /** `promise`, or a Cancelled rejection as soon as job `id` is cancelled; the promise itself runs on. */
 function unlessCancelled(id, promise) {
@@ -336,7 +342,7 @@ async function turn(request) {
 }
 
 /** The search of `turn`: each stone searches a GameGraph with a NativeOwner (the hybrid scheduler) for `simulations`
- * completed simulations, spent as FOCUSED or WIDE says; a wide search's slices are at most half of them (4 at least).
+ * completed simulations, spent as FOCUSED, BATCHED or WIDE says.
  * `line` (a seat's or the analysis board's game, see GameGraphs) searches that game's graph; without it the
  * turn searches a graph of its own. With `solverNodes` the owner's proof frontier runs concurrently on
  * `solverWorkers` workers, at the actors' 0.1 owner-time share. Ordinary play has no preliminary root queries.
@@ -360,9 +366,9 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
     proofPool = await unlessCancelled(id, proofWorkers(solverWorkers).catch(error => { failure = error.message; return null; }));
   }
   let moves = [], top = [], value = null, proof = null, pv = [], threat = [], solved = true, completed = 0, solverUsed = 0, tree = null, touched = null;
-  let solverStats = null;
+  let solverStats = null, shown = -Infinity;
   const scheduler = [], graphOptions = {seed: 1740, tactics: true, qRangeFloor, model: network.version};
-  const shape = device.provider === 'webgpu' && simulations > 1024 ? WIDE : FOCUSED;
+  const shape = device.provider !== 'webgpu' || simulations < 64 ? FOCUSED : simulations > BATCHED.most ? WIDE : BATCHED;
   if (line != null) tree = games.graph(line, history, graphOptions);
   const merged = new Map((tree?.facts() || []).map(f => [proofKey(f.history), f]));
   for (const fact of table?.facts(history) || []) {
@@ -417,6 +423,7 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
     let firstRootCredits = null;
     for (let local = native.game(current); !given && local.player === player && local.winner < 0; local = native.game(current)) {
       let action, policy, actions, stoneValue, values = null;
+      shown = -Infinity;   // the first batch of every stone shows at once
       const stone = moves.length, stoneEnd = !timed || local.remaining === 1 || stone ? end : searchStart + .6 * (end - searchStart);
       const raw = async () => {
         actions = native.legal(current);
@@ -440,9 +447,9 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
         if (line != null && edges.size) touched = tree.id;
         check();
         let searchedResult;
-        tree.configure(shape.tree);
-        const owner = new NativeOwner(tree, {quantum: shape === WIDE ? Math.max(4, Math.min(WIDE.quantum, Math.floor(simulations / 2))) : FOCUSED.quantum,
-          views: shape.views, samples: shape.samples, work: simulations, ms: timed ? Math.max(1, stoneEnd - performance.now()) : 0});
+        tree.configure(shape === BATCHED && simulations < 1024 ? {...shape.tree, inFlight: 16} : shape.tree);
+        const owner = new NativeOwner(tree, {quantum: shape.quantum, views: shape.views, samples: shape.samples,
+          work: simulations, ms: timed ? Math.max(1, stoneEnd - performance.now()) : 0});
         try {
           searchedResult = await owner.search({network, batchSize, choice,
             proofs: proofPool && {budget: .1, workers: solverWorkers, slice: solverSlice, table: solverTable, stamps: proofStamps,
@@ -450,6 +457,8 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
               query: (worker, request, stopped) => proofPool.query(worker, request, stopped)},
             stop: () => cancelled.has(id), onBatch: stats => {
               if (line != null) touched = tree.id;
+              if (performance.now() < shown + FRAME) return;
+              shown = performance.now();
               postMessage({type: 'progress', id, fraction: timed ? Math.min(1, (performance.now() - start) / ms)
                 : Math.min(1, (stone + stats.completed / simulations) / state.remaining),
                 ...(stone && kind !== 'move' ? {} : {live: liveRows(rootRows(owner, choice), current.length)})});

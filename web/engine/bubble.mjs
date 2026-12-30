@@ -2,10 +2,11 @@
 
 import {WEBGPU} from './device.mjs';
 
-/** Work per stone and root query nodes per level on WebGPU, as the served page's GPU ladder (python/play.py PRESETS). */
-export const GPU_PRESETS = {lightning: {simulations: 16, solver_nodes: 1024}, quick: {simulations: 64, solver_nodes: 2048},
-  standard: {simulations: 256, solver_nodes: 4096}, strong: {simulations: 512, solver_nodes: 8192},
-  deep: {simulations: 1024, solver_nodes: 16384}, dangerous: {simulations: 65536, solver_nodes: 4000000}};
+/** Work per stone and root query nodes per level on WebGPU, from Quick to Deep four times the served page's
+ * (python/play.py PRESETS): the search there is batched (worker.mjs BATCHED). */
+export const GPU_PRESETS = {lightning: {simulations: 16, solver_nodes: 1024}, quick: {simulations: 256, solver_nodes: 2048},
+  standard: {simulations: 1024, solver_nodes: 4096}, strong: {simulations: 2048, solver_nodes: 8192},
+  deep: {simulations: 4096, solver_nodes: 16384}, dangerous: {simulations: 65536, solver_nodes: 4000000}};
 /** The same levels on WebAssembly, as the CPU server's ladder (python/play.py CPU_PRESETS). */
 export const CPU_PRESETS = {lightning: {simulations: 4, solver_nodes: 512}, quick: {simulations: 8, solver_nodes: 1024},
   standard: {simulations: 16, solver_nodes: 2048}, strong: {simulations: 32, solver_nodes: 4096},
@@ -13,9 +14,9 @@ export const CPU_PRESETS = {lightning: {simulations: 4, solver_nodes: 512}, quic
 /** The ladder of this device: GPU_PRESETS on WebGPU, CPU_PRESETS on WebAssembly. */
 export const PRESETS = WEBGPU ? GPU_PRESETS : CPU_PRESETS;
 /** Initial milliseconds per two-stone turn until notePace has measured this
- * device. See docs/web-engine.md for the 6x96 SIMD and older ONNX timings. */
+ * device. See docs/web-engine.md for the timings of the 6x96 network, and of ONNX on a CPU without its kernels. */
 export function turnTimes(presets) {
-  return presets === GPU_PRESETS ? {lightning: 340, quick: 1000, standard: 2600, strong: 4100, deep: 4900}
+  return presets === GPU_PRESETS ? {lightning: 50, quick: 170, standard: 620, strong: 1150, deep: 2200}
     : FAST_CPU ? {lightning: 40, quick: 40, standard: 120, strong: 210, deep: 460}
     : {lightning: 270, quick: 500, standard: 1100, strong: 1900, deep: 3400};
 }
@@ -51,16 +52,15 @@ import {deviceThreads, loadFiles, modelFiles, probe} from './network.mjs';
 
 const BUNDLED = 'strip/manifest.json';
 
-/** Prefer a released six-block strip on CPU. The bundled strip also works in a
- * checkout with no exported models. A saved checkpoint always wins in the UI. */
+/** A released six-block strip comes first, since our own kernels run it. The bundled one also works in a checkout with no
+ * exported models. A saved checkpoint always wins in the UI. */
 async function networks() {
   const released = await json('model/networks.json').then(found => found.data.networks, () => []);
-  if (WEBGPU) return released;
   // Keep the original single-manifest layout working for local exports.
   if (!released.length && await json('model/manifest.json').then(() => true, () => false)) return released;
-  const strip = released.find(n => n.strip?.blocks === 6 && n.strip.channels === 96 && n.strip.margin === 4);
+  const strip = released.find(n => n.strip?.blocks === 6 && n.strip.channels === 96 && n.strip.margin === 4 && (n.strip.near || !WEBGPU));
   if (strip) return [strip, ...released.filter(n => n !== strip)];
-  if (released.some(n => n.name === '6x96')) return released;
+  if (released.length && WEBGPU || released.some(n => n.name === '6x96')) return released;
   const bundled = await json(BUNDLED).then(found => found.data, () => null);
   if (!bundled?.strip) return released;
   const first = {name: '6x96', path: BUNDLED, model_version: bundled.model_version, strip: bundled.strip};
@@ -80,7 +80,7 @@ export function networkManifest(name = null) {
 export class BubbleEngine extends EngineWorker {
   /** `model` is the default manifest's path under web/engine; `prefer` 'wasm', 'webgpu-fp32' or 'webgpu-fp16' narrows the device choice. */
   constructor({model = networkManifest(), prefer = null, threads = null} = {}) {
-    super(workerUrl('worker.mjs'), 'Bubble (browser)', {model, prefer: model === BUNDLED ? 'wasm' : prefer, threads});
+    super(workerUrl('worker.mjs'), 'Bubble (browser)', {model, prefer, threads});
   }
 
   /** A static play session already compiled the search binary for its game rules. */
@@ -94,9 +94,9 @@ export class BubbleEngine extends EngineWorker {
     const {provider, precisions} = await probe(this.options.prefer), {prefer} = this.options;
     const models = new Set([this.options.model, ...chosen.filter(name => NETWORKS.some(n => n.name === name)).map(networkManifest)]);
     const exports = await Promise.all([...models].map(model => modelFiles(precisions, model, provider, provider === 'webgpu' && !prefer)));
-    const files = exports.flatMap(m => m.files), needsCpuRuntime = exports.some(m => !m.simd);
-    if (provider === 'wasm' && !needsCpuRuntime) return files;
-    return [...await loadFiles(provider, prefer || !needsCpuRuntime), ...files];
+    const files = exports.flatMap(m => m.files);
+    if (exports.every(m => m.own)) return files;
+    return [...await loadFiles(provider, prefer || exports.every(m => m.simd)), ...files];
   }
 
   /**
