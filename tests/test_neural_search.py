@@ -27,6 +27,14 @@ class Uniform:
             game.close()
         return out
 
+class Keen(Uniform):
+    """All but certain of one stone."""
+    def __init__(self, stone):
+        self.stone = stone
+
+    def evaluate(self, histories):
+        return [dict(p, logits=np.where((p['actions'] == self.stone).all(1), 20., 0.)) for p in super().evaluate(histories)]
+
 class Spread(Uniform):
     """Uniform logits. Below the root [(0, 0)] every position values the root mover's first stone (q, r) at
     scale * sin(7.3q + 3.1r) for that mover, so the root's Q spread is about 2 * scale."""
@@ -2870,13 +2878,6 @@ class ThreatSolver(unittest.TestCase):
     def test_the_chosen_stone_gets_a_last_look(self):
         from hybrid_scheduler import SearchPool
 
-        class Keen(Uniform):  # all but certain of one stone
-            def __init__(self, stone):
-                self.stone = stone
-            def evaluate(self, histories):
-                return [dict(p, logits=np.where((p['actions'] == self.stone).all(1), 20., 0.))
-                        for p in super().evaluate(histories)]
-
         def play(history, stone, nodes, work=1, ms=0):
             network = Keen(stone)
             graph = GameGraph(network, 'keen', history, tactics=True, limit=256, puct=1.8, gumbel_scale=0.,
@@ -2961,6 +2962,24 @@ class ThreatSolver(unittest.TestCase):
         self.assertEqual((found.winner, found.turn), (-1, []))
         self.assertGreater(found.refuted, 0)
         self.assertLessEqual(set(map(tuple, found.keep)), {(-2, 0), (-1, 0), (4, 0), (5, 0)})
+
+    def test_a_turn_with_a_stone_from_each_of_two_looks_is_not_passed_over(self):
+        """The first look at this turn's start and the root's go by different wins of the opponent's. Every first stone that
+        both name loses. (-6, 6), which only the later one names, holds with (-4, 1), which only the earlier one does."""
+        history = [(0, 0), (-2, 3), (-3, 5), (-2, 4), (-1, 2), (-3, 6), (-4, 4), (-3, 3), (-4, 7), (-6, 5), (-7, 6), (-8, 7),
+                   (-5, 6), (-7, 5), (-7, 4), (-7, 3), (-5, 5), (-6, 3), (-6, 4), (-5, 4), (-5, 3), (-5, 2), (-5, 8)]
+        earlier, later = ({*map(tuple, threats(history, attack=4*n, threat=n, defence=n).keep)} for n in (64, 2048))
+        self.assertIn((-4, 1), earlier-later)
+        self.assertIn((-6, 6), later-earlier)
+        for stone in earlier & later:
+            self.assertEqual(threats([*history, stone], threat=4096, defence=1 << 15).winner, 1)
+        self.assertEqual(threats([*history, (-6, 6), (-4, 1)], attack=1 << 16).winner, -1)
+        graph = GameGraph(Keen(history[-1]), 'keen', history[:-1], tactics=True, limit=1024, gumbel_scale=0., threat_nodes=64)
+        self.addCleanup(graph.close)
+        graph.search(4, 4)
+        graph.advance(history[-1])
+        result = graph.search(256, 16)
+        self.assertEqual((result['proven'], result['action']), (0, [-6, 6]))
 
     def test_a_forced_line_plays_a_win_out(self):
         for before, turn in REFUTED:

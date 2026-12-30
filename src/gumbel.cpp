@@ -1406,7 +1406,9 @@ struct Tree : Settings {
   announce(node.position,turn);
  }
  // Installs the solver's report on an expanded node: the winning turn, a loss, or the actions left against a threat. With one
- // stone left every other action loses. With two each turn needs one of them, so the others are spare.
+ // stone left every other action loses. With two each turn needs one of them, so the others are spare. An earlier look may have
+ // gone by another win of the opponent's: a turn that stops both can have one stone for each, so what one look passes over
+ // counts again when a later look asks for it.
  void heed(const Path& path,Node& node){
   const auto& report=path.report;const int p=path.player;const bool lost=report.verdict==Found::loss;
   if(report.verdict==Found::win){for(int k=0;k<report.stones;++k)if(const int i=node.find({report.move[k].q,report.move[k].r});i>=0)node.prove(i,p,report.plies,true);}
@@ -1416,7 +1418,10 @@ struct Tree : Settings {
    if(node.states.empty() && node.untouched.exact_winner<0){node.presume(other);for(int i:kept)node.verdict(i,{});}
    else{
     std::sort(kept.begin(),kept.end());
-    for(int i=0;i<node.size();++i)if(node.state(i).exact_winner<0 && !std::binary_search(kept.begin(),kept.end(),i)){Verdict v=other;v.eligible=node.state(i).eligible;node.verdict(i,v);}
+    for(int i=0;i<node.size();++i)if(const auto& e=node.state(i);e.exact_winner<0){
+     if(!std::binary_search(kept.begin(),kept.end(),i)){Verdict v=other;v.eligible=e.eligible;node.verdict(i,v);}
+     else if(e.spare)node.verdict(i,{});
+    }
    }
   }else return;
   settle(node);

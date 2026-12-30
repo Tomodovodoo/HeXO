@@ -133,7 +133,9 @@ time.
   distance. With two left a turn needs one of those cells, its other stone may go anywhere, and the two stones may be
   placed in either order. So the stone that answers the threat goes first, and the other first stones are *spare*: search
   passes them over, because each turn they start either loses or is also started by a cell of `keep`. Once every cell of
-  `keep` is lost, the spare moves are too, and so is the position.
+  `keep` is lost, the spare moves are too, and so is the position. A later look with more nodes may go by another win of
+  the opponent's. Its `keep` then takes the place of the earlier one, because a turn that stops both wins can have one stone
+  for each.
 - **The root** gets this budget for every fourth simulation, up to 64 times and twice as much of it for the mover's own win,
   before the network sees it. A won root needs neither the network nor simulations. A lost one asks the network which move
   to play.
