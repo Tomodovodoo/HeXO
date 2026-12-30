@@ -10434,6 +10434,65 @@ class EvaluatorLoopTests(unittest.TestCase):
         fresh = dense_eval.public(evaluator.verdict('main/027500', 'main/025000'))   # no direct game yet: no numbers
         self.assertEqual((fresh['direct']['games'], fresh['delta'], fresh['p_better'], fresh['pooled']), (0, None, None, None))
 
+    def test_settlement_counts_reverse_games_only_under_the_active_protocol(self):
+        base, champion, candidate = self.run, 'main/000010', 'main/000020'
+        for mode in ('posterior', 'sprt'):
+            for current in (False, True):
+                with self.subTest(mode=mode, current=current):
+                    self.run = base/f'{mode}-{current}'
+                    settings = dict(decision=mode, sprt_min_games=128, sprt_max_games=200, promote_confidence=.8)
+                    self.start(**settings)
+                    self.export(10, 20, 30)
+                    self.report(candidate, champion, [1]*4)
+                    self.report(champion, candidate, [0]*60)
+                    if not current:
+                        path = dense_eval.report_path(self.run, champion, candidate)
+                        report = json.loads(path.read_text())
+                        report['settings']['sims'] += 1
+                        path.write_text(json.dumps(report))
+                    entry = dict(id=champion, variant='main', step=10, elo=0., elo_interval=None, matches=[])
+                    (self.run/'league.json').write_text(json.dumps(dict(champion=champion, checkpoints=[entry])))
+                    evaluator = self.start(**settings)
+                    with unittest.mock.patch.object(dense_eval, 'Pool', scripted()):
+                        self.assertTrue(evaluator.step())
+                    n = 64 if current else 4
+                    self.assertEqual(evaluator.status['decision']['direct']['games'], n)
+                    self.assertEqual(self.league()['champion'], candidate if current else champion)
+                    if mode == 'sprt':
+                        events = [json.loads(s) for s in (self.run/'events.jsonl').read_text().splitlines()]
+                        event = next(e for e in events if e['kind'] == 'settle')
+                        self.assertEqual((event['games'], event['direct_games']), (4, n))
+        self.run = base
+
+    def test_a_settlement_promotes_only_after_the_minimum_direct_games(self):
+        """Two swept pairs clear promote_confidence, but a newer export or a settle request promotes main/000020 only
+        after 64 direct games, or sprt_min_games when that is smaller. The stronger main/000005 holds the lead, so the
+        ordinary posterior verdict stays open and every promotion here is a settlement."""
+        root, leader, champion, candidate = self.run, 'main/000005', 'main/000010', 'main/000020'
+        entry = lambda step: dict(id=f'main/{step:06d}', variant='main', step=step, elo=0., elo_interval=None, matches=[])
+        for decision, minimum, pairs, requested, promoted in (
+                ('posterior', 64, 2, False, False), ('posterior', 64, 2, True, False), ('posterior', 6, 2, False, False),
+                ('posterior', 4, 2, False, True), ('posterior', 128, 31, False, False),
+                ('sprt', 64, 2, False, False), ('sprt', 4, 2, False, True)):
+            with self.subTest(decision=decision, minimum=minimum, games=2*pairs, requested=requested):
+                self.run = root/f'{decision}-{minimum}-{requested}'
+                settings = dict(decision=decision, promote_confidence=.8, sprt_min_games=minimum, sprt_max_games=200)
+                self.start(**settings)                                       # writes config.json
+                self.export(5, 10, 20, *([] if requested else [30]))
+                self.report(leader, champion, [1]*200)
+                self.report(candidate, champion, [1, 1]*pairs)
+                (self.run/'league.json').write_text(json.dumps(dict(champion=champion, checkpoints=[entry(5), entry(10)])))
+                if requested:
+                    dense_eval.request_settle(self.run, candidate)
+                evaluator = self.start(**settings)
+                with unittest.mock.patch.object(dense_eval, 'Pool', scripted()):
+                    self.assertTrue(evaluator.step())
+                shown = evaluator.status['decision']
+                self.assertEqual((shown['leader'], shown['direct']['games']), (leader, 2*pairs))
+                self.assertGreaterEqual(shown['p_better'], .8)
+                self.assertEqual(self.league()['champion'], candidate if promoted else champion)
+        self.run = root
+
     def test_starting_games_is_charged_to_the_pacer(self):
         """Seal plays its first turns while a game is built, so the time spent starting games counts as playing."""
         evaluator = self.start(sprt_max_games=4)
