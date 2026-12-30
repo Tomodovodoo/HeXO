@@ -7,7 +7,7 @@ A strip network (`python/hexnet2.py`) is HexNet's line ResNet made cheap to eval
 Between networks of nearly the same strength, the faster one wins at equal time. In our games a doubling of the simulations is worth 154 Elo at 64 simulations a stone, about 90 at 100 to 200, and less beyond. A larger network has to earn that much at equal simulations before it breaks even.
 
 - **The border.** Search policies have 0.4% of their weight more than 4 cells away from every stone. All legal cells outside the board share one logit, so none of them is lost.
-- **The blocks.** Leaving out any one of the last four blocks of 565000 changed its policy by about 0.02 nats; any one of the first six changed it by 0.7 or more.
+- **The blocks.** Leaving out any one of the last four blocks of 565000 changed its policy by about 0.02 nats; any one of the first six changed it by 0.7 or more. Growing the network back to ten blocks and training it for 8,000 steps on two million positions left its losses on held-out games almost where they were.
 
 ## Results
 
@@ -42,18 +42,32 @@ Both then played other engines with 1,000 ms a turn, in pairs that swap the colo
 - A match ended after 16 games if one side had 85% of the points by then.
 - Lobster plays only on its own server. Bubble thought as long as Lobster's answers took on average, 1.5 to 2 s.
 
-### All games, not the newest
+### All games, of all kinds
 
-In that night the learner drew only from the newest 40% of its games. Step 605,000 already had +71 Elo (+38 to +106, at 128 simulations a stone) over step 600,000, and the 11,000 steps after it added nothing that could be measured. In the morning 616,000 trained 4,000 more steps, seven minutes, on all 1.86 million searched positions of the night, with the learning rate on a new cosine. These are matches with 264 simulations a stone on both sides:
+In that night the learner drew only from the newest 40% of its games. Step 605,000 already had +71 Elo (+38 to +106, at 128 simulations a stone) over step 600,000, and the 11,000 steps after it added nothing that could be measured. In the morning 616,000 trained 4,000 more steps, seven minutes, on all 1.86 million searched positions of the night, with the learning rate on a new cosine. `strip_live.py` now draws from the newest 10 million positions.
 
-| Network | Against | Elo | 95% interval | Pairs |
-|---|---|---:|---|---:|
-| 616,000 | 600,000 | +52 | +22 to +83 | 250 |
-| 616,000, 4,000 more steps on all games | 616,000 | +55 | +17 to +94 | 150 |
-| The same, and only the cells near stones | 600,000 | +145 | +110 to +184 | 200 |
-| That one after 8,000 more steps on the same games | itself before them | -4 | -42 to +35 | 150 |
+The openings decide how large a gain looks. These are matches with 264 simulations a stone on both sides, on openings from the loop's own games and on balanced openings of 3 to 9 stones from four kinds of games:
 
-So the learner needs its older games, and after a few passes over them it needs new ones. By its loss on held-out games the network was no better than 616,000 on the newest third and clearly better on the rest. `strip_live.py` draws from the newest 10 million positions.
+| Network | Against | Openings | Elo | 95% interval | Pairs |
+|---|---|---|---:|---|---:|
+| 616,000 | 600,000 | own games | +52 | +22 to +83 | 250 |
+| 616,000, 4,000 more steps on all games | 616,000 | own games | +55 | +17 to +94 | 150 |
+| 620,000: the same, and only the cells near stones | 600,000 | own games | +145 | +110 to +184 | 200 |
+| 628,000: 8,000 more steps on the same games | 620,000 | own games | -4 | -42 to +35 | 150 |
+| 628,000 | 600,000 | all kinds | +50 | +17 to +84 | 200 |
+
+So a network is much better in the openings that its loop plays than elsewhere, and only the last row says how much stronger it is. The reason is that it forgets. Its games start from the empty board and soon look alike, and its loss on older games grew while the loss on its own fell. Below is the divergence of the search policies in held-out games from the network's, in nats. The last network is 628,000 after 6,000 steps with 40% of every batch from the older games:
+
+| Games | 600,000 | 616,000 | 628,000 | 634,000 |
+|---|---:|---:|---:|---:|
+| Deep searches of checkpoint 565,000 | 0.26 | 0.80 | 0.56 | 0.37 |
+| The run before the strip network | 0.89 | 1.29 | 1.14 | 0.85 |
+| Six's | 1.06 | 1.25 | 1.15 | 1.00 |
+
+Against 600,000 it scored +24 Elo (-8 to +57, 200 pairs) on openings of all kinds and +103 (+39 to +174, 47 pairs) on the standard ones of three stones. Two things keep a loop from forgetting:
+
+- **Older games in every batch.** Pack them into the run's store with `replay.py`, and give each source its share under `parts` in `runs/bubble/strip/config.json`.
+- **Varied starts.** `--training-start-pool FILE` with `--book-fraction .5` starts half of the self-play games from positions in a file.
 
 ## The network
 
