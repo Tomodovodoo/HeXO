@@ -152,8 +152,33 @@ inline Position scatter(std::mt19937_64& rng, int each, int radius) {
   return out;
 }
 
-// Plays a win out against every defence, judged by the rules above. The solver only suggests the attacks, and sees the
-// two groups of a wide board nearer to each other when it cannot find one as they are.
+// Whether these turns of p's win against every defence within `plies` placements, judged by the rules above.
+inline bool follow(Position& at, int p, const std::vector<std::vector<Point>>& turns, int plies, std::size_t k = 0) {
+  if (k == turns.size() || int(turns[k].size()) > plies) return false;
+  std::size_t down = 0;
+  bool ok = true;
+  for (; ok && down < turns[k].size(); ++down) {
+    if (ok = at.ref.at(turns[k][down]) < 0; !ok) break;
+    at.add(turns[k][down], p);
+  }
+  if (ok && !at.ref.six(p)) {
+    const auto theirs = at.ref.fours(!p), ours = at.ref.fours(p);
+    ok = theirs.empty() && Reference::number(ours) >= 2;
+    // Any answer that misses a four loses to it at once, so only full covers go on.
+    if (ok)
+      for (const auto& [a, b] : Reference::covers(ours)) {
+        at.add(a, !p), at.add(b, !p);
+        ok = follow(at, p, turns, plies - int(turns[k].size()) - 2, k + 1);
+        at.drop(), at.drop();
+        if (!ok) break;
+      }
+  }
+  while (down-- > 0) at.drop();
+  return ok;
+}
+
+// Whether p wins from here, by turns that the solver suggests. It sees the two groups of a wide board nearer to each other
+// when it cannot find a win as they are.
 inline bool wins(Position& at, int p, int stones, int plies, std::uint32_t budget) {
   for (int view = 0; view < (at.gap ? 2 : 1); ++view) {
     hexo::threat::Solver s(16);
@@ -163,27 +188,12 @@ inline bool wins(Position& at, int p, int stones, int plies, std::uint32_t budge
     }
     const hexo::threat::Report r = s.attack(p, stones, budget);
     if (r.verdict != hexo::threat::Verdict::win || r.plies > plies) continue;
-    int down = 0;
-    bool ok = true;
-    for (; down < r.stones; ++down) {
-      const Point x{r.move[down].q, r.move[down].r}, c = view ? at.pushed(x) : x;
-      if (ok = at.ref.at(c) < 0; !ok) break;
-      at.add(c, p);
+    std::vector<std::vector<Point>> turns;
+    for (const auto& turn : s.turns()) {
+      turns.emplace_back();
+      for (const auto c : turn) turns.back().push_back(view ? at.pushed({c.q, c.r}) : Point{c.q, c.r});
     }
-    if (ok && !at.ref.six(p)) {
-      const auto theirs = at.ref.fours(!p), ours = at.ref.fours(p);
-      ok = r.stones == stones && theirs.empty() && Reference::number(ours) >= 2;
-      // Any answer that misses a four loses to it at once, so only full covers go on.
-      if (ok)
-        for (const auto& [a, b] : Reference::covers(ours)) {
-          at.add(a, !p), at.add(b, !p);
-          ok = wins(at, p, 2, plies - stones - 2, budget);
-          at.drop(), at.drop();
-          if (!ok) break;
-        }
-    }
-    while (down-- > 0) at.drop();
-    if (ok) return true;
+    if (int(turns[0].size()) <= stones && follow(at, p, turns, r.plies)) return true;
   }
   return false;
 }

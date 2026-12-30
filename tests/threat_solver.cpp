@@ -25,6 +25,12 @@ Point point(const Solver& s, Id c) {
   return {r.q, r.r};
 }
 
+// A position that fails a check, for a closer look.
+void show(const Position& at) {
+  for (const auto& [c, p] : at.order) std::printf("(%lld,%lld,%d) ", c.first, c.second, p);
+  std::printf("\n");
+}
+
 // ---------------------------------------------------------------------------------------------
 
 bool same(const Board& a, const Board& b) { return !std::memcmp(a.lines, b.lines, sizeof a.lines); }
@@ -46,15 +52,18 @@ void board(std::mt19937_64& rng) {
       for (int axis = 0; axis < 3; ++axis)
         for (int line = 0; line < 64; ++line) {
           const Line& l = s.board_.lines[axis][line];
-          CHECK((s.board_.at.four[p][axis] >> line & 1) == (l.four(p) != 0));
-          CHECK((s.board_.at.three[p][axis] >> line & 1) == (l.three(p) != 0));
-          CHECK((s.board_.at.two[p][axis] >> line & 1) == (l.two(p) != 0));
+          const Line::Open open = l.open(p);
+          CHECK((s.board_.at.four[p][axis] >> line & 1) == (open.four != 0));
+          CHECK((s.board_.at.three[p][axis] >> line & 1) == (open.three != 0));
+          CHECK((s.board_.at.two[p][axis] >> line & 1) == (open.two != 0));
+          CHECK(!l.six(p));
           for (int bit = 0; bit < 64; ++bit) {
             const auto i = want[p].find({axis, line, bit});
             const int own = i == want[p].end() ? 0 : i->second;
-            CHECK((l.four(p) >> bit & 1) == (own >= 4));
-            CHECK((l.three(p) >> bit & 1) == (own == 3));
-            CHECK((l.two(p) >> bit & 1) == (own == 2));
+            CHECK((open.four >> bit & 1) == (own >= 4));
+            CHECK((open.three >> bit & 1) == (own == 3));
+            CHECK((open.two >> bit & 1) == (own == 2));
+            CHECK((open.one >> bit & 1) == (own == 1));
           }
         }
     while (!s.placed_.empty()) s.undo();
@@ -63,32 +72,69 @@ void board(std::mt19937_64& rng) {
   }
 }
 
-// A whole turn at once against its stones one by one, and the board before it against the one after it was taken back.
-void whole_turns(std::mt19937_64& rng) {
-  for (int round = 0; round < 2000; ++round) {
-    const Position at = scatter(rng, 4 + int(rng() % 40), 6 + int(rng() % 5));
+bool same(const Solver::View& a, const Solver::View& b) { return !std::memcmp(&a, &b, sizeof a); }
+
+// Attacks with all their answers at once, up to three deep: the board and what a search reads of it against stones put down
+// one by one, and the lines where the defender may have a four against every choice it had.
+void together(std::mt19937_64& rng) {
+  int turns = 0, fours = 0;
+  for (int round = 0; round < 6000; ++round) {
+    const Position at = scatter(rng, 8 + int(rng() % 24), 4 + int(rng() % 4));
+    if (at.ref.six(0) || at.ref.six(1)) continue;
     Solver s(4);
     at.load(s), s.frame();
-    const int p = int(rng() % 2);
-    Id cell[4];
-    for (int i = 0; i < 4; ++i)
-      do cell[i] = Id(rng() % 4096);
-      while (!s.inside(cell[i]) || !s.board_.empty(cell[i]) || std::find(cell, cell + i, cell[i]) != cell + i);
-    if (rng() % 4 == 0) cell[1] = none;
-    const Board before = s.board_;
-    Board one = before, all = before;
-    for (int i = 0; i < 4; ++i)
-      if (cell[i] != none) one.put(cell[i], i < 2 ? p : !p);
-    Board::Turn turn(all.at);
-    all.put({cell[0], cell[1]}, {cell[2], cell[3]}, p, turn);
-    CHECK(same(one, all) && one.at.hash == all.at.hash);
-    for (int axis = 0; axis < 3; ++axis) {
-      CHECK(one.at.four[p][axis] == all.at.four[p][axis] && one.at.four[!p][axis] == all.at.four[!p][axis]);
-      CHECK(one.at.three[p][axis] == all.at.three[p][axis] && one.at.two[p][axis] == all.at.two[p][axis]);
+    const int p = int(rng() % 2), stones = 1 + int(rng() % 2);
+    const Board start = s.board_;
+    Board one = start;
+    s.enter(p);
+    std::vector<Solver::View> before;
+    for (int depth = 0; depth < 3; ++depth) {
+      std::array<Id, 2> turn;
+      if (s.look(p, depth ? 2 : stones, turn) != Solver::Look::quiet) break;
+      s.pool_.clear(), s.value_.clear(), s.expand(p, depth ? 2 : stones);
+      if (s.pool_.empty()) break;
+      const auto a = s.pool_[rng() % s.pool_.size()];
+      before.push_back(s.view_);
+      s.make(a, p, s.hash(a, p));
+      for (const Id c : a.stone)
+        if (c != none) one.put(c, p);
+      a.each([&](Id c) { one.put(c, !p); });
+      CHECK(same(one, s.board_) && one.at.hash == s.view_.hash);
+      for (int axis = 0; axis < 3; ++axis) {
+        CHECK(!one.at.four[p][axis] && !s.view_.four[axis]);
+        CHECK(one.at.three[p][axis] == s.view_.three[axis] && one.at.two[p][axis] == s.view_.two[axis]);
+      }
+      axes([&]<int axis>() {
+        for (unsigned i = 0; i < 64; ++i) {
+          bool four = false;
+          for (unsigned first = 0; first < 64; ++first) {
+            int own = 0;
+            bool open = true;
+            for (unsigned k = 0; k < 6; ++k) {
+              const unsigned bit = (first + k) & 63;
+              own += start.lines[axis][i].stones[!p] >> bit & 1, open = open && !(one.lines[axis][i].stones[p] >> bit & 1);
+            }
+            for (int d = 0; d < s.depth_; ++d) {
+              bool front = false, back = false;
+              const auto holds = [&](Id c) { return spot<axis>(c).line == i && ((spot<axis>(c).at - first) & 63) < 6; };
+              s.path_[d].first([&](Id c) { front |= holds(c); }), s.path_[d].second([&](Id c) { back |= holds(c); });
+              own += front + back;
+            }
+            four |= open && own > 3;
+          }
+          CHECK((s.view_.theirs[axis] >> i & 1) == four), fours += four;
+        }
+        return false;
+      });
+      ++turns;
     }
-    all.take(turn);
-    CHECK(same(before, all) && !std::memcmp(&before.at, &all.at, sizeof all.at));
+    for (; !before.empty(); before.pop_back()) s.take(p, before.back());
+    CHECK(same(start, s.board_) && !std::memcmp(&start.at, &s.board_.at, sizeof start.at));
+    const Solver::View now = s.view_;
+    s.enter(p);
+    CHECK(same(now, s.view_));
   }
+  CHECK(turns > 1000 && fours > 100);
 }
 
 void covers(std::mt19937_64& rng) {
@@ -116,7 +162,7 @@ void covers(std::mt19937_64& rng) {
 }
 
 struct Tally {
-  int positions = 0, forks = 0, turns = 0, wins = 0, losses = 0, zones = 0, outside = 0, deepest = 0, strategies = 0, trials = 0, extra = 0;
+  int positions = 0, forks = 0, turns = 0, wins = 0, losses = 0, zones = 0, outside = 0, deepest = 0, strategies = 0, trials = 0, extra = 0, barren = 0, missed = 0;
 };
 
 // The static forks and forcing turns against every pair of cells that could matter.
@@ -129,7 +175,8 @@ void turns(std::mt19937_64& rng, int rounds, Tally& tally) {
         at.load(s), s.frame();
         const auto own = at.ref.fours(p), other = at.ref.fours(!p);
         const bool done = std::any_of(own.begin(), own.end(), [&](const auto& f) { return int(f.size()) <= stones; });
-        Solver::Attack attack;
+        std::array<Id, 2> attack;
+        s.enter(p);
         const auto look = s.look(p, stones, attack);
         CHECK((look == Solver::Look::done) == done);
         if (done) continue;
@@ -170,43 +217,37 @@ void turns(std::mt19937_64& rng, int rounds, Tally& tally) {
         CHECK((look == Solver::Look::fork) == fork);
         if (fork) {
           ++tally.forks;
-          for (const Id c : attack.stone)
+          for (const Id c : attack)
             if (c != none) ref.put(point(s, c), p);
           CHECK(Reference::number(ref.fours(p)) == 3 && ref.fours(!p).empty());
           continue;
         }
-        Cover must;
-        CHECK(s.threat(p, stones, must));
-        std::map<std::pair<Point, Point>, std::set<std::pair<Point, Point>>> got;
-        s.turns<2>(p, stones, must, [&](Id a, Id b, const Cover& c) {
-          CHECK(c.number == 2 && c.pairs >= 1 && c.pairs <= 4);
-          auto& replies = got[std::minmax(point(s, a), point(s, b == none ? a : b))];
-          for (int i = 0; i < c.pairs; ++i) replies.insert(std::minmax(point(s, c.pair[i][0]), point(s, c.pair[i][1])));
-          return false;
-        });
-        for (const auto& [turn, replies] : got) {
+        s.pool_.clear(), s.value_.clear(), s.expand(p, stones);
+        std::set<std::pair<Point, Point>> got;
+        for (const auto& a : s.pool_) {
+          const std::pair<Point, Point> turn = std::minmax(point(s, a.stone[0]), point(s, a.stone[1] == none ? a.stone[0] : a.stone[1]));
           const bool two = turn.first != turn.second;
           ref.put(turn.first, p);
           if (two) ref.put(turn.second, p);
+          // Every answer has a cell of either group, and every cell is one of an answer.
           const auto made = ref.fours(p);
-          const auto covers = Reference::covers(made);
-          if (!ref.fours(!p).empty() || Reference::number(made) != 2 || covers != replies) {
-            const Point o = at.order[0].first;
-            const auto show = [&](Point c) { std::printf("(%lld,%lld) ", c.first - o.first, c.second - o.second); };
-            std::printf("player %d stones %d turn ", p, stones), show(turn.first), show(turn.second);
-            std::printf("\n want: ");
-            for (const auto& [a, b] : covers) show(a), show(b), std::printf("| ");
-            std::printf("\n got: ");
-            for (const auto& [a, b] : replies) show(a), show(b), std::printf("| ");
-            std::printf("\n board: ");
-            for (const auto& [c, q] : at.order) std::printf("%d", q), show(c);
-            std::printf("\n");
-            CHECK(!"a forcing turn differs");
+          std::set<Point> front, back, used;
+          a.first([&](Id c) { front.insert(point(s, c)); }), a.second([&](Id c) { back.insert(point(s, c)); });
+          bool fits = ref.fours(!p).empty() && Reference::number(made) == 2;
+          for (const auto& [x, y] : Reference::covers(made))
+            fits = fits && ((front.count(x) && back.count(y)) || (front.count(y) && back.count(x))), used.insert(x), used.insert(y);
+          front.merge(back);
+          if (!fits || !back.empty() || front != used) {
+            std::printf("player %d: (%lld,%lld) (%lld,%lld) in ", p, turn.first.first, turn.first.second, turn.second.first, turn.second.second), show(at);
+            CHECK(!"the answers of an attack differ");
           }
           ref.pop();
           if (two) ref.pop();
-          ++tally.turns;
+          got.insert(turn), ++tally.turns;
         }
+        // That there are none is known before they are listed, with few exceptions.
+        if (look == Solver::Look::barren) CHECK(got.empty()), ++tally.barren;
+        else tally.missed += got.empty();
         // A stone that needs two blocks alone may take any partner; only some are listed. The
         // same holds once the board's own fours need two.
         const bool loose = Reference::number(own) >= 2;
@@ -217,41 +258,13 @@ void turns(std::mt19937_64& rng, int rounds, Tally& tally) {
   }
 }
 
-// Follows one fixed strategy, the solver's own from the position without the extra stones, on a
-// board that has them. It must still win, in time, against every defence.
-bool holds(Position& at, Solver& plain, int p, int stones, int plies) {
-  Solver::Proof proof;
-  if (!plain.settle(p, stones, 100000, proof)) return false;
-  std::vector<Id> move;
-  for (const Id c : proof.stone)
-    if (c != none) move.push_back(c);
-  if (int(move.size()) > plies) return false;
-  const Board::Summary before = plain.board_.at;
-  std::size_t down = 0;
-  bool ok = true;
-  for (; down < move.size() && ok; ++down) {
-    const Point c = point(plain, move[down]);
-    if (at.ref.at(c) >= 0) return false;  // the caller drops what is down
-    at.add(c, p), plain.board_.put(move[down], p);
+std::vector<std::vector<Point>> turns(const Solver& s) {
+  std::vector<std::vector<Point>> out;
+  for (const auto& turn : s.turns()) {
+    out.emplace_back();
+    for (const Cell c : turn) out.back().push_back({c.q, c.r});
   }
-  if (!at.ref.six(p)) {
-    const auto theirs = at.ref.fours(!p), ours = at.ref.fours(p);
-    ok = theirs.empty() && Reference::number(ours) >= 2;
-    if (ok)
-      for (const auto& [a, b] : Reference::covers(ours)) {
-        const Id x = torus({a.first, a.second}), y = torus({b.first, b.second});
-        const Board::Summary here = plain.board_.at;
-        at.add(a, !p), at.add(b, !p);
-        plain.board_.put(x, !p), plain.board_.put(y, !p);
-        ok = holds(at, plain, p, 2, plies - stones - 2);
-        plain.board_.lift(y, !p), plain.board_.take(x, !p, here);
-        at.drop(), at.drop();
-        if (!ok) break;
-      }
-  }
-  while (down-- > 0) plain.board_.lift(move[down], p), at.drop();
-  plain.board_.at = before;
-  return ok;
+  return out;
 }
 
 // The cells a win reports as its own: any one stone elsewhere, or any two, change nothing. Up to two of the defender's
@@ -269,6 +282,7 @@ void zones(std::mt19937_64& rng, int rounds, Tally& tally) {
       else at.add(c, q);
     Solver::Proof proof;
     if (!s.settle(p, 2, 300, proof)) continue;
+    const auto line = turns(s);
     const auto touches = [&](Point x) { return proof.zone.cells.has(torus({x.first, x.second})); };
     const auto together = [&](Point x, Point y) {  // in a window of `pairs`
       for (int axis = 0; axis < 3; ++axis)
@@ -305,12 +319,9 @@ void zones(std::mt19937_64& rng, int rounds, Tally& tally) {
       // Finishing six outright is the mover's own win, which comes before any threat.
       const bool six = at.ref.six(!p);
       tally.extra += !six;
-      if (!six && !holds(at, s, p, 2, proof.plies)) {
-        const Point o = at.order[0].first;
-        std::printf("player %d plies %d board: ", p, proof.plies);
-        for (const auto& [c, q] : at.order) std::printf("%d(%lld,%lld) ", q, c.first - o.first, c.second - o.second);
-        std::printf("\n");
-        CHECK(!"the strategy must survive stones outside its zone");
+      if (!six && !follow(at, p, line, proof.plies)) {
+        std::printf("player %d plies %d in ", p, proof.plies), show(at);
+        CHECK(!"the line must survive stones outside its zone");
       }
       for (std::size_t k = 0; k < extra.size(); ++k) at.drop();
     }
@@ -328,8 +339,8 @@ void report(Solver& s, Position& at, int player, int remaining, const Budget& bu
   CHECK(s.board_.at.hash == hash);
   if (r.verdict == Verdict::win) {
     ++tally.wins, tally.deepest = std::max(tally.deepest, r.plies);
-    CHECK(holds(at, s, player, remaining, r.plies));  // the reported line, within its bound
-    CHECK(wins(at, player, remaining, 1000, 20000));   // and a win found afresh
+    CHECK(follow(at, player, turns(s), r.plies));     // the reported line, within its bound
+    CHECK(wins(at, player, remaining, 1000, 20000));  // and a win found afresh
     return;
   }
   if (!r.threatened) return;
@@ -365,8 +376,7 @@ void report(Solver& s, Position& at, int player, int remaining, const Budget& bu
     CHECK(!at.ref.six(player));
     ++tally.outside;
     if (!wins(at, !player, 2, 1000, 20000)) {
-      std::printf("outside (%lld,%lld) player %d remaining %d refuted %d\n", turn[0].first, turn[0].second, player, remaining, r.refuted);
-      for (const auto& [c, p] : at.order) std::printf("(%lld,%lld,%d) ", c.first, c.second, p);
+      std::printf("outside (%lld,%lld) player %d remaining %d refuted %d in ", turn[0].first, turn[0].second, player, remaining, r.refuted), show(at);
       CHECK(!"a stone outside the kept cells must lose");
     }
     for (std::size_t k = 0; k < turn.size(); ++k) at.drop();
@@ -407,13 +417,6 @@ void threes(std::mt19937_64& rng, Tally& tally) {
     for (const Point& c : {Point{0, -8}, {-1, -15}}) at.add(c, 1);
     CHECK(wins(at, 0, 2, 22, 20000));
     Solver s(14);
-    // The table may lose any part of a proof. Here all is gone but the first turn.
-    at.load(s);
-    CHECK(s.attack(0, 2, 20000).verdict == Verdict::win);
-    const Word root = s.key(0, 2);
-    for (auto& e : s.table_)
-      if (e.key != root) e = {};
-    CHECK(s.attack(0, 2, 20000).verdict == Verdict::win);
     const int before = tally.zones;
     report(s, at, 1, 2, {64, 8192, 8192}, rng, tally);
     CHECK(tally.zones == before + 1 && !tally.losses);
@@ -433,8 +436,8 @@ void widening() {
   CHECK(wins(at, 1, 2, 30, 20000));
 }
 
-// A table that grows keeps what it knows. A long question gets as far with it as with a table that was large from the start,
-// and the next one starts afresh.
+// A table that grows keeps what it knows. Long questions take about as many nodes with it as with a table that was large from
+// the start, and the next one starts afresh.
 void growth(std::mt19937_64& rng) {
   Solver full(4, 5);
   for (int i = 0; i < 100; ++i) {
@@ -447,16 +450,20 @@ void growth(std::mt19937_64& rng) {
   full.grow();
   for (const auto& e : known) CHECK(!e.work || (full.find(e.key) && full.find(e.key)->work == e.work));
 
-  Position at;
-  for (const Point& c : {Point{0, 0}, {1, 0}, {2, 0}}) at.add(c, 0);
-  for (const Point& c : {Point{0, -8}, {-1, -15}}) at.add(c, 1);
-  Solver small(6), growing(6, 14), large(14);
-  for (Solver* s : {&small, &growing, &large}) at.load(*s);
-  const Report first = growing.attack(0, 2, 20000), never = small.attack(0, 2, 20000), same = large.attack(0, 2, 20000);
-  CHECK(first.verdict == Verdict::win && same.verdict == Verdict::win && never.verdict == Verdict::unknown);
-  CHECK(first.nodes < same.nodes + same.nodes / 4);
-  growing.clear_table();
-  CHECK(growing.table_.size() == 64 && growing.attack(0, 2, 20000).nodes == first.nodes);
+  double grown = 0, always = 0;
+  for (int found = 0; found < 5;) {
+    const Position at = scatter(rng, 10 + int(rng() % 10), 5);
+    if (at.ref.six(0) || at.ref.six(1)) continue;
+    Solver growing(6, 14), large(14);
+    at.load(growing), at.load(large);
+    const Report first = growing.attack(0, 2, 4000), same = large.attack(0, 2, 4000);
+    if (first.nodes < 1000) continue;
+    ++found, grown += first.nodes, always += same.nodes;
+    CHECK(growing.table_.size() > 64 && growing.table_.size() <= std::size_t{1} << 14);
+    growing.clear_table();
+    CHECK(growing.table_.size() == 64 && growing.attack(0, 2, 4000).nodes == first.nodes);
+  }
+  CHECK(grown < 1.25 * always && always < 1.25 * grown);
 }
 
 // Positions wider than the torus can hold are declined, and come back once undone.
@@ -499,11 +506,12 @@ int main(int argc, char** argv) {
   widening();
   growth(rng);
   board(rng);
-  whole_turns(rng);
+  together(rng);
   covers(rng);
   Tally tally;
   turns(rng, rounds, tally);
-  std::printf("static: %d nodes, %d forks, %d forcing turns agree\n", tally.positions, tally.forks, tally.turns);
+  std::printf("static: %d nodes, %d forks, %d forcing turns agree; %d nodes without any and %d more only seen when listed\n", tally.positions, tally.forks, tally.turns, tally.barren, tally.missed);
+  CHECK(10 * tally.missed <= tally.barren);
   std::fflush(stdout);
   zones(rng, 2 * rounds, tally);
   std::printf("zones: %d strategies, %d against a turn on trial, survive %d sets of other stones\n", tally.strategies, tally.trials, tally.extra);

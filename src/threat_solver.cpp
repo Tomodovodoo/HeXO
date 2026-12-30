@@ -9,7 +9,6 @@ namespace hexo::threat {
 namespace {
 
 constexpr std::uint32_t infinite = 1u << 30;
-constexpr int deepest = 48;                         // attacking turns in one line
 constexpr std::int64_t border = 1'000'000'000'000;  // the rules' coordinate limit
 constexpr std::uint8_t absent = 0xff;
 
@@ -76,6 +75,33 @@ constexpr unsigned shared(unsigned windows, unsigned own) {
   return ((64u << first) - (1u << last)) & ~own & ~centre;
 }
 
+// The empty cells from `first` to `last`, if any.
+constexpr Word empties(unsigned first, unsigned last, Word own) {
+  return first > last ? 0 : ((Word{2} << last) - (Word{1} << first)) & ~own;
+}
+// The cells that stop the fours which stones at a and b make on one line, in two groups. False if one cell stops them all, or
+// if two do not.
+template <int axis, class Attack>
+bool along(unsigned line, const Line::Open& open, Word own, unsigned a, unsigned b, Attack& out) {
+  if (((b - a) & 63) > 32) std::swap(a, b);
+  const unsigned from = a - 5;  // where the cells and windows are counted from
+  const Word windows = std::rotr((open.three & (holding(a) | holding(b))) | (open.two & holding(a) & holding(b)), int(from & 63));
+  if (!windows) return false;
+  own = std::rotr(own | Word{1} << (a & 63) | Word{1} << (b & 63), int(from & 63));
+  const unsigned first = std::countr_zero(windows), last = std::bit_width(windows) - 1;
+  if (empties(last, first + 5, own)) return false;
+  // A gap of the first window stops all that start no later than itself, and a gap of the last one has to stop the rest. The
+  // further on the first gap, the more choice there is for the other.
+  Id* front = out.answer;
+  Word tails = 0;
+  for (Word heads = empties(first, first + 5, own); heads; heads &= heads - 1) {
+    const unsigned head = std::countr_zero(heads), next = head + 1 + std::countr_zero(windows >> (head + 1));
+    if (const Word rest = empties(last, next + 5, own)) *front++ = cell<axis>(line, from + head), tails = rest;
+  }
+  for (Id* back = out.answer + 5; tails; tails &= tails - 1) *back-- = cell<axis>(line, from + std::countr_zero(tails));
+  return front != out.answer;
+}
+
 template <int axis>
 void gaps(unsigned line, Word own, Word windows, Fours& out) {
   for (; windows; windows &= windows - 1) {
@@ -87,68 +113,26 @@ void gaps(unsigned line, Word own, Word windows, Fours& out) {
 
 }  // namespace
 
-void Board::put(Id c, int p) {
+void Grid::flip(Id c, int p) {
   axes([&]<int axis>() {
     const Spot s = spot<axis>(c);
-    Line& line = lines[axis][s.line];
-    line.side[p].put(s.at);
-    const Word bit = Word{1} << s.line;
-    const auto mark = [bit](Word& set, Word windows) { set = windows ? set | bit : set & ~bit; };
-    for (int q = 0; q < 2; ++q)
-      mark(at.four[q][axis], line.four(q)), mark(at.three[q][axis], line.three(q)), mark(at.two[q][axis], line.two(q));
+    lines[axis][s.line].stones[p] ^= Word{1} << s.at;
+    return false;
+  });
+}
+
+void Board::put(Id c, int p) {
+  flip(c, p);
+  axes([&]<int axis>() {
+    const unsigned i = spot<axis>(c).line;
+    const auto mark = [i](Word& set, Word windows) { set = (set & ~(Word{1} << i)) | Word(windows != 0) << i; };
+    for (int q = 0; q < 2; ++q) {
+      const Line::Open open = lines[axis][i].open(q);
+      mark(at.four[q][axis], open.four), mark(at.three[q][axis], open.three), mark(at.two[q][axis], open.two);
+    }
     return false;
   });
   at.hash ^= mix(Word(c) << 1 | Word(p));
-}
-
-void Board::lift(Id c, int p) {
-  axes([&]<int axis>() {
-    const Spot s = spot<axis>(c);
-    lines[axis][s.line].side[p].lift(s.at);
-    return false;
-  });
-}
-
-void Board::put(const Id (&attack)[2], const Id (&answer)[2], int p, Turn& turn) {
-  Word touched[3]{};
-  const auto add = [&](Id c, int q) {
-    axes([&]<int axis>() {
-      const Spot s = spot<axis>(c);
-      Line::Side& side = lines[axis][s.line].side[q];
-      auto& kept = turn.kept[turn.size++];
-      static_assert(sizeof side == sizeof kept.was);
-      kept.side = &side;
-      std::memcpy(kept.was, &side, sizeof side);
-      side.put(s.at);
-      touched[axis] |= Word{1} << s.line;
-      return false;
-    });
-    at.hash ^= mix(Word(c) << 1 | Word(q));
-  };
-  for (const Id c : attack)
-    if (c != none) add(c, p);
-  for (const Id c : answer) add(c, !p);
-  axes([&]<int axis>() {
-    Word four = 0, three = 0, two = 0, theirs = 0;
-    for (Word left = touched[axis]; left; left &= left - 1) {
-      const unsigned i = std::countr_zero(left);
-      const Line& line = lines[axis][i];
-      const Word open = line.side[!p].none();
-      four |= Word((line.side[p].four() & open) != 0) << i;
-      three |= Word((line.side[p].three() & open) != 0) << i;
-      two |= Word((line.side[p].two() & open) != 0) << i;
-      theirs |= Word(line.four(!p) != 0) << i;
-    }
-    const auto renew = [&](Word& set, Word lines) { set = (set & ~touched[axis]) | lines; };
-    renew(at.four[p][axis], four), renew(at.three[p][axis], three), renew(at.two[p][axis], two);
-    renew(at.four[!p][axis], theirs);
-    return false;
-  });
-}
-
-void Board::take(const Turn& turn) {
-  for (int i = turn.size; i-- > 0;) std::memcpy(turn.kept[i].side, turn.kept[i].was, sizeof turn.kept[i].was);
-  at = turn.before;
 }
 
 Cover cover(std::span<const Four> fours) {
@@ -204,7 +188,7 @@ void Solver::clear() {
 void Solver::clear_table() {
   table_.assign(std::size_t{1} << least_, {});
   shift_ = 64 - least_, stored_ = 0;
-  pool_.clear();
+  pool_.clear(), value_.clear();
   won_ = {};
 }
 
@@ -253,7 +237,7 @@ void Solver::list(int p, Fours& out) const {
     for (Word lines = board_.at.four[p][axis]; lines; lines &= lines - 1) {
       const unsigned i = std::countr_zero(lines);
       const Line& line = board_.lines[axis][i];
-      gaps<axis>(i, line.side[p].stones, line.four(p), out);
+      gaps<axis>(i, line.stones[p], line.open(p).four, out);
     }
     return false;
   });
@@ -263,16 +247,14 @@ void Solver::list(int p, Fours& out) const {
 void Solver::after(int p, Id a, Id b, Fours& out) const {
   axes([&]<int axis>() {
     const Spot sa = spot<axis>(a), sb = spot<axis>(b == none ? a : b);
-    for (Word lines = board_.at.four[p][axis] | Word{1} << sa.line | Word{1} << sb.line; lines; lines &= lines - 1) {
+    const Word through = Word{1} << sa.line | Word{1} << sb.line, both = sa.line == sb.line ? view_.two[axis] : 0;
+    for (Word lines = view_.four[axis] | (through & (view_.three[axis] | both)); lines; lines &= lines - 1) {
       const unsigned i = std::countr_zero(lines);
       const Line& line = board_.lines[axis][i];
-      Word own = line.side[p].stones, one = 0, both = 0;
-      if (i == sa.line) own |= Word{1} << sa.at, one = holding(sa.at);
-      if (i == sb.line && b != none) {
-        own |= Word{1} << sb.at;
-        both = one & holding(sb.at), one |= holding(sb.at);
-      }
-      gaps<axis>(i, own, line.four(p) | (line.three(p) & one) | (line.two(p) & both), out);
+      const Line::Open open = line.open(p);
+      const Word x = i == sa.line ? holding(sa.at) : 0, y = b != none && i == sb.line ? holding(sb.at) : 0;
+      const Word own = line.stones[p] | (x ? Word{1} << sa.at : 0) | (y ? Word{1} << sb.at : 0);
+      gaps<axis>(i, own, open.four | (open.three & (x | y)) | (open.two & x & y), out);
     }
     return false;
   });
@@ -285,32 +267,39 @@ int Solver::potential(int p, Id c) const {
   int gain = 0;
   axes([&]<int axis>() {
     const Spot s = spot<axis>(c);
-    const Line& line = board_.lines[axis][s.line];
-    if (!(near(line.three(p), s.at) & six)) gain += std::popcount(near(own == 2 ? line.two(p) : line.one(p), s.at) & six);
+    if (own == 2 && !(view_.two[axis] >> s.line & 1)) return false;
+    const Line::Open open = board_.lines[axis][s.line].open(p);
+    if (!(near(open.three, s.at) & six)) gain += std::popcount(near(own == 2 ? open.two : open.one, s.at) & six);
     return false;
   });
   return gain;
 }
 
+int Solver::gain(int p, Id c) const {
+  return c == none ? 0 : slot_[c] == absent ? potential<2>(p, c) : maker_[slot_[c]].gain;
+}
+
 void Solver::scan(int p, bool gains) {
-  makers_ = 0;
+  makers_ = strong_ = 0, crowded_ = partnered_ = false;
   axes([&]<int axis>() {
-    for (Word lines = board_.at.three[p][axis]; lines; lines &= lines - 1) {
+    for (Word lines = view_.three[axis]; lines; lines &= lines - 1) {
       const unsigned i = std::countr_zero(lines);
       const Line& line = board_.lines[axis][i];
-      const Word three = line.three(p);
-      for (Word cells = covered(three) & ~line.side[p].stones; cells; cells &= cells - 1) {
+      const Word three = line.open(p).three;
+      crowded_ |= std::popcount(line.stones[p]) >= 6;
+      for (Word cells = covered(three) & ~line.stones[p]; cells; cells &= cells - 1) {
         const unsigned at = std::countr_zero(cells);
         const Id c = cell<axis>(i, at);
-        const unsigned block = shared(near(three, at) & six, near(line.side[p].stones, at));
+        const unsigned block = shared(near(three, at) & six, near(line.stones[p], at));
         std::uint8_t& slot = slot_[c];
         if (slot == absent) {
-          if (makers_ == most) continue;
+          if (makers_ == most_makers) continue;
           slot = std::uint8_t(makers_);
           maker_[makers_++] = {c, {0, 0, 0}, 0, 0, {none, none}};
         }
         Maker& m = maker_[slot];
         m.need[axis] = block ? 1 : 2;
+        strong_ += m.total < 2 && m.total + m.need[axis] > 1;
         m.total += m.need[axis];
         if (m.total == 1) {
           m.block[0] = cell<axis>(i, at - 5 + std::countr_zero(block));
@@ -328,12 +317,45 @@ void Solver::forget() {
   for (int i = 0; i < makers_; ++i) slot_[maker_[i].cell] = absent;
 }
 
-// What p must answer first. False when it cannot.
+// How many stones a player can have in each window of a line who has had to choose one cell of either group whenever it
+// answered an attack.
+template <int axis>
+Count Solver::most(int player, unsigned line) const {
+  Word sure = board_.lines[axis][line].stones[player], groups[2 * deepest];
+  if (!(view_.choice[axis] >> line & 1)) return count(sure);
+  int size = 0;
+  for (int i = 0; i < depth_; ++i) {
+    Word windows = 0;
+    const auto add = [&](Id c) {
+      if (const Spot s = spot<axis>(c); s.line == line) sure &= ~(Word{1} << s.at), windows |= holding(s.at);
+    };
+    path_[i].first(add);
+    if (windows) groups[size++] = windows, windows = 0;
+    path_[i].second(add);
+    if (windows) groups[size++] = windows;
+  }
+  Count out = count(sure);
+  while (size) out.up(groups[--size]);
+  return out;
+}
+
+// What p must answer first: every four the defender may have. False when p cannot.
 bool Solver::threat(int p, int stones, Cover& out) const {
   out = {};
-  if (!board_.fours(!p)) return true;
+  if (!(view_.theirs[0] | view_.theirs[1] | view_.theirs[2])) return true;
   Fours fours;
-  list(!p, fours);
+  if (axes([&]<int axis>() {
+        for (Word lines = view_.theirs[axis]; lines; lines &= lines - 1) {
+          const unsigned i = std::countr_zero(lines);
+          const Line& line = board_.lines[axis][i];
+          const Word four = most<axis>(!p, i).high & ~meeting(line.stones[p]);
+          for (Word left = four; left; left &= left - 1)  // nothing stops one whose cells were all given to the defender
+            if (!(~unsigned(std::rotr(line.stones[!p], std::countr_zero(left))) & six)) return true;
+          gaps<axis>(i, line.stones[!p], four, fours);
+        }
+        return false;
+      }))
+    return false;
   if (fours.full()) return false;
   // A gap past the frame can stand for two cells at once.
   for (const Four f : fours.all())
@@ -342,133 +364,182 @@ bool Solver::threat(int p, int stones, Cover& out) const {
   return out.number <= stones;
 }
 
-// Calls visit(a, b, cover) for the turns after which p's fours need `want` or more blocks, until
-// it returns true. No such turn may already win on the spot. With want == 3 the search is
-// complete; with want == 2 it is complete but for the free partners of a stone that needs none.
-template <int want, class Visit>
-bool Solver::turns(int p, int stones, const Cover& threat, Visit&& visit) {
-  scan(p, want == 2);
-  const bool found = stones == 2 && !threat.number ? unforced<want>(p, visit) : forced<want>(p, stones, threat, visit);
-  forget();
-  return found;
-}
-
-template <int want, class Visit>
-bool Solver::unforced(int p, Visit&& visit) {
-  Fours fours;
+// Calls visit(a, b) for turns of two stones after which p's fours need three blocks, until it returns true. p has no four
+// and none to answer. The search is complete. It also notes whether a maker has a partner for an attack on another line.
+template <class Visit>
+bool Solver::forks(int p, Visit&& visit) {
   const auto test = [&](Id a, Id b) {
-    fours.size = 0;
+    Fours fours;
     after(p, a, b, fours);
-    const Cover c = cover(fours.all());
-    return c.number >= want && visit(a, b, c);
+    return cover(fours.all()).number > 2 && visit(a, b);
   };
-
-  // A maker and a second stone that only together finish a four: b lies in a window of two
-  // through a. All fours on that line then hold a, so `shared` settles them.
   for (int i = 0; i < makers_; ++i) {
     const Maker& a = maker_[i];
     if (a.total > 2) {  // enough alone; any gap serves as the partner
-      fours.size = 0;
+      Fours fours;
       after(p, a.cell, none, fours);
       if (test(a.cell, fours.at[0].x)) return true;
     }
-    const bool found = axes([&]<int axis>() {
-      const int rest = a.total - a.need[axis];
-      if (want == 3 && !rest) return false;  // one line never needs more than two around one stone
+    // A second stone in a window of two through this one. All fours on that line then hold a, so they need two blocks at
+    // the most, and a's other lines have to need some.
+    if (axes([&]<int axis>() {
+          const int rest = a.total - a.need[axis];
+          const Spot s = spot<axis>(a.cell);
+          if (!rest || !(view_.two[axis] >> s.line & 1)) return false;
+          const Line& line = board_.lines[axis][s.line];
+          const Line::Open open = line.open(p);
+          const unsigned two = near(open.two, s.at) & six, three = near(open.three, s.at) & six, own = near(line.stones[p], s.at);
+          for (unsigned left = spread(two) & ~own & ~centre; left; left &= left - 1) {
+            const unsigned k = std::countr_zero(left);
+            const Id b = cell<axis>(s.line, s.at + k - 5);
+            partnered_ = true;
+            if (slot_[b] != absent ? test(a.cell, b) : rest + (shared(three | (two & with[k]), own | 1u << k) ? 1 : 2) > 2 && visit(a.cell, b))
+              return true;
+          }
+          return false;
+        }))
+      return true;
+  }
+  if (!strong_ && !crowded_) return false;
+  for (int i = 0; i < makers_; ++i)
+    for (int j = i + 1; j < makers_; ++j) {
+      const Maker& a = maker_[i];
+      const Maker& b = maker_[j];
+      // Three disjoint gaps on one line take two separate fours around the middle one, and so six stones.
+      const bool line = a.total + b.total < 3 || axes([&]<int axis>() {
+        return a.need[axis] == a.total && b.need[axis] == b.total && spot<axis>(a.cell).line == spot<axis>(b.cell).line;
+      });
+      if ((!line || axes([&]<int axis>() {
+            const Spot s = spot<axis>(a.cell);
+            return a.need[axis] && b.need[axis] && s.line == spot<axis>(b.cell).line &&
+                   std::popcount(board_.lines[axis][s.line].stones[p]) >= 6;
+          })) && test(a.cell, b.cell))
+        return true;
+    }
+  return false;
+}
+
+// Whether p, who has no fork, no four and none to answer, has an attack at all. Asked after `forks`.
+bool Solver::alive(int p) const {
+  if (partnered_ || strong_ || view_.pair[0] | view_.pair[1] | view_.pair[2]) return true;
+  for (int i = 0; i < makers_; ++i)
+    for (int j = i + 1; j < makers_; ++j) {
+      const Maker& a = maker_[i];
+      const Maker& b = maker_[j];
+      bool one = false;
+      if (axes([&]<int axis>() {
+            const Spot s = spot<axis>(a.cell), t = spot<axis>(b.cell);
+            if (!a.need[axis] || !b.need[axis] || s.line != t.line) return false;
+            one = true;
+            const Line& line = board_.lines[axis][s.line];
+            Attack out;
+            return along<axis>(s.line, line.open(p), line.stones[p], s.at, t.at, out);
+          }) || !one)
+        return true;
+    }
+  return false;
+}
+
+// Calls visit(attack, gain) for the turns of two stones after which p's fours need two blocks, with what they leave behind. p
+// has no fork, no four and none to answer. The list is complete but for the free partners of a stone that needs none.
+template <class Visit>
+void Solver::attacks(int p, Visit&& visit) {
+  const auto test = [&](Id a, Id b) {
+    Fours fours;
+    after(p, a, b, fours);
+    const Cover c = cover(fours.all());
+    Attack out{{a, b}};
+    if (c.number == 2 && out.answers(c)) visit(out, gain(p, a) + gain(p, b));
+  };
+  // Fours of either stone on a line of its own, each stopped by one of two cells.
+  const auto apart = [&](Id a, Id b, const Id (&x)[2], const Id (&y)[2], int gain) {
+    visit(Attack{{a, b}, {x[0], x[0] == x[1] ? none : x[1], none, none, y[0] == y[1] ? none : y[1], y[0]}}, gain);
+  };
+
+  // A maker and a second stone that only together finish a four: b lies in a window of two through a. All fours on that
+  // line then hold a, so `shared` settles them.
+  for (int i = 0; i < makers_; ++i) {
+    const Maker& a = maker_[i];
+    axes([&]<int axis>() {
       const Spot s = spot<axis>(a.cell);
+      if (!(view_.two[axis] >> s.line & 1)) return false;
       const Line& line = board_.lines[axis][s.line];
-      const unsigned two = near(line.two(p), s.at) & six;
-      if (!two) return false;
-      const unsigned three = near(line.three(p), s.at) & six, own = near(line.side[p].stones, s.at);
+      const Line::Open open = line.open(p);
+      const unsigned two = near(open.two, s.at) & six, own = near(line.stones[p], s.at);
       for (unsigned left = spread(two) & ~own & ~centre; left; left &= left - 1) {
         const unsigned k = std::countr_zero(left);
         const Id b = cell<axis>(s.line, s.at + k - 5);
-        if (slot_[b] != absent) {
-          if (want == 3 && test(a.cell, b)) return true;
+        if (slot_[b] != absent) continue;
+        if (a.total == a.need[axis]) {
+          Attack out{{a.cell, b}};
+          if (along<axis>(s.line, open, line.stones[p], s.at, s.at + k - 5, out)) visit(out, a.gain + gain(p, b));
           continue;
         }
-        const int need = shared(three | (two & with[k]), own | 1u << k) ? 1 : 2;
-        if (rest + need >= want && test(a.cell, b)) return true;
+        const unsigned block = shared(two & with[k], own | 1u << k);
+        if (a.total > 1 || !block) test(a.cell, b);
+        else
+          apart(a.cell, b, a.block, {cell<axis>(s.line, s.at - 5 + std::countr_zero(block)), cell<axis>(s.line, s.at - 5 + std::bit_width(block) - 1)},
+                a.gain + gain(p, b));
       }
       return false;
     });
-    if (found) return true;
   }
 
-  // Two makers. Apart, each with one line that one cell can stop, they need two blocks exactly
-  // when no cell stops both. The answers are then one of each, unless a block of one also lies on
-  // the line of the other: it may stop some of those fours and leave its partner more choice.
+  // Two makers. Apart, each with one line that one cell can stop, they need two blocks exactly when no cell stops both. The
+  // answers are then one of each, unless a block of one also lies on the line of the other: it may stop some of those fours
+  // and leave its partner more choice.
   const auto crosses = [](const Maker& a, const Maker& b) {
     const int axis = b.need[0] ? 0 : b.need[1] ? 1 : 2;
     const unsigned line = lane(axis, b.cell);
     return lane(axis, a.block[0]) == line || lane(axis, a.block[1]) == line;
   };
-  for (int i = 0; i < makers_; ++i) {
-    const Maker& a = maker_[i];
+  for (int i = 0; i < makers_; ++i)
     for (int j = i + 1; j < makers_; ++j) {
+      const Maker& a = maker_[i];
       const Maker& b = maker_[j];
-      const bool line = aligned(a.cell, b.cell);
-      if (a.total + b.total > 2 || (line && want == 2)) {
-        if (test(a.cell, b.cell)) return true;
+      if (axes([&]<int axis>() {
+            const Spot s = spot<axis>(a.cell), t = spot<axis>(b.cell);
+            if (a.need[axis] != a.total || b.need[axis] != b.total || s.line != t.line) return false;
+            const Line& line = board_.lines[axis][s.line];
+            Attack out{{a.cell, b.cell}};
+            if (along<axis>(s.line, line.open(p), line.stones[p], s.at, t.at, out)) visit(out, a.gain + b.gain);
+            return true;
+          }))
         continue;
-      }
-      if (want == 3) {
-        // Three disjoint gaps on one line take two separate fours around the middle one.
-        if (line && axes([&]<int axis>() {
-              const Spot s = spot<axis>(a.cell);
-              return a.need[axis] && b.need[axis] && s.line == spot<axis>(b.cell).line &&
-                     std::popcount(board_.lines[axis][s.line].side[p].stones) >= 6;
-            }) && test(a.cell, b.cell))
-          return true;
-        continue;
-      }
-      if (a.block[0] == b.block[0] || a.block[0] == b.block[1] || a.block[1] == b.block[0] || a.block[1] == b.block[1])
-        continue;
-      if (crosses(a, b) || crosses(b, a)) {
-        if (test(a.cell, b.cell)) return true;
-        continue;
-      }
-      Cover c;
-      c.number = 2;
-      for (int x = 0; x < (a.block[0] == a.block[1] ? 1 : 2); ++x)
-        for (int y = 0; y < (b.block[0] == b.block[1] ? 1 : 2); ++y)
-          c.pair[c.pairs][0] = a.block[x], c.pair[c.pairs++][1] = b.block[y];
-      if (visit(a.cell, b.cell, c)) return true;
+      if (a.total + b.total > 2 || aligned(a.cell, b.cell) || crosses(a, b) || crosses(b, a)) test(a.cell, b.cell);
+      else if (a.block[0] != b.block[0] && a.block[0] != b.block[1] && a.block[1] != b.block[0] && a.block[1] != b.block[1])
+        apart(a.cell, b.cell, a.block, b.block, a.gain + b.gain);
     }
-  }
-  if constexpr (want == 3) return false;
 
-  // Neither stone makes a four alone. Every new four then holds both, so nothing may be left
-  // open between them, and both sides need a window of their own.
-  if (axes([&]<int axis>() {
-        for (Word lines = board_.at.two[p][axis]; lines; lines &= lines - 1) {
-          const unsigned i = std::countr_zero(lines);
-          const Line& line = board_.lines[axis][i];
-          const Word two = line.two(p), stones = line.side[p].stones;
-          if (!(two & (std::rotr(two, 2) | std::rotr(two, 3) | std::rotr(two, 4)))) continue;
-          for (Word left = covered(two) & ~stones; left; left &= left - 1) {
-            const unsigned at = std::countr_zero(left);
-            const unsigned k = 6 + std::countr_one(std::rotr(stones, int(at) + 1));
-            if (k > 10) continue;
-            const unsigned windows = near(two, at) & six & with[k];
-            if (!windows || shared(windows, near(stones, at) | 1u << k)) continue;
-            const Id a = cell<axis>(i, at), b = cell<axis>(i, at + k - 5);
-            if (slot_[a] == absent && slot_[b] == absent && test(a, b)) return true;
-          }
-        }
-        return false;
-      }))
-    return true;
+  // Neither stone makes a four alone. Every new four then holds both, so nothing may be left open between them, and both
+  // sides need a window of their own.
+  axes([&]<int axis>() {
+    for (Word lines = view_.pair[axis]; lines; lines &= lines - 1) {
+      const unsigned i = std::countr_zero(lines);
+      const Line& line = board_.lines[axis][i];
+      const Line::Open open = line.open(p);
+      for (Word left = covered(open.two) & ~line.stones[p]; left; left &= left - 1) {
+        const unsigned at = std::countr_zero(left);
+        const unsigned k = 6 + std::countr_one(std::rotr(line.stones[p], int(at) + 1));
+        if (k > 10) continue;
+        const unsigned windows = near(open.two, at) & six & with[k];
+        if (!windows || shared(windows, near(line.stones[p], at) | 1u << k)) continue;
+        const Id a = cell<axis>(i, at), b = cell<axis>(i, at + k - 5);
+        if (slot_[a] != absent || slot_[b] != absent) continue;
+        Attack out{{a, b}};
+        if (along<axis>(i, open, line.stones[p], at, at + k - 5, out)) visit(out, gain(p, a) + gain(p, b));
+      }
+    }
+    return false;
+  });
 
   // A stone that needs two blocks by itself leaves the other one free.
-  if (std::none_of(maker_.begin(), maker_.begin() + makers_, [](const Maker& m) { return m.total == 2; })) return false;
+  if (!strong_) return;
   Idle idle;
   develop(p, idle);
   for (int i = 0; i < makers_; ++i)
     if (maker_[i].total == 2)
-      for (int k = 0; k < idle.size; ++k)
-        if (test(maker_[i].cell, idle.at[k].second)) return true;
-  return false;
+      for (int k = 0; k < idle.size; ++k) test(maker_[i].cell, idle.at[k].second);
 }
 
 // Where a stone the fours do not need does most: the cells that open the most new threes, and after those the ones
@@ -478,10 +549,11 @@ void Solver::develop(int p, Idle& out) const {
   const auto add = [&]<int own>() {
     const int first = out.size;
     axes([&]<int axis>() {
-      for (Word lines = own == 2 ? board_.at.two[p][axis] : ~Word{0}; lines; lines &= lines - 1) {
+      for (Word lines = own == 2 ? view_.two[axis] : ~Word{0}; lines; lines &= lines - 1) {
         const unsigned i = std::countr_zero(lines);
         const Line& line = board_.lines[axis][i];
-        for (Word left = covered(own == 2 ? line.two(p) : line.one(p)) & ~line.side[p].stones; left; left &= left - 1) {
+        const Line::Open open = line.open(p);
+        for (Word left = covered(own == 2 ? open.two : open.one) & ~line.stones[p]; left; left &= left - 1) {
           const Id c = cell<axis>(i, std::countr_zero(left));
           if (slot_[c] != absent || seen.has(c)) continue;
           seen.add(c);
@@ -498,15 +570,25 @@ void Solver::develop(int p, Idle& out) const {
   if (out.size < idle_) add.template operator()<1>();
 }
 
-// One stone left, or fours of the opponent's to answer: few candidates, each tested in full.
-template <int want, class Visit>
+// One stone left, or fours of the defender's to answer: calls visit(a, b, cover) for the turns after which p's fours need two
+// blocks or more, until it returns true. Few turns can do that, and each is tested in full.
+template <class Visit>
 bool Solver::forced(int p, int stones, const Cover& threat, Visit&& visit) {
-  Fours fours;
-  const auto test = [&](Id a, Id b) {
-    fours.size = 0;
+  const auto need = [&](Id a, Id b) {
+    Fours fours;
     after(p, a, b, fours);
-    const Cover c = cover(fours.all());
-    return c.number >= want && visit(a, b, c);
+    return cover(fours.all());
+  };
+  const auto test = [&](Id a, Id b) {
+    const Cover c = need(a, b);
+    return c.number > 1 && visit(a, b, c);
+  };
+  const auto free = [&](Id a, const Cells& tried) {  // for when the rest is enough
+    Idle idle;
+    develop(p, idle);
+    for (int k = 0; k < idle.size; ++k)
+      if (const Id b = idle.at[k].second; !tried.has(b) && (a == none ? test(b, none) : test(a, b))) return true;
+    return false;
   };
   if (stones == 1) {
     if (threat.number) {
@@ -515,45 +597,35 @@ bool Solver::forced(int p, int stones, const Cover& threat, Visit&& visit) {
       return false;
     }
     Cells tried;
-    if (board_.fours(p)) {
-      Fours open;
-      list(p, open);
-      for (const Four f : open.all())
-        for (const Id c : {f.x, f.y})
-          if (!tried.has(c)) {
-            tried.add(c);
-            if (test(c, none)) return true;
-          }
-    }
+    Fours open;
+    list(p, open);
+    for (const Four f : open.all())
+      for (const Id c : {f.x, f.y})
+        if (!tried.has(c)) {
+          tried.add(c);
+          if (test(c, none)) return true;
+        }
     for (int i = 0; i < makers_; ++i)
-      if ((maker_[i].total >= want || board_.fours(p)) && !tried.has(maker_[i].cell) && test(maker_[i].cell, none))
-        return true;
-    if (want == 3 || !board_.fours(p)) return false;
-    // The first stone may have done it already.
-    fours.size = 0;
-    list(p, fours);
-    if (cover(fours.all()).number < want) return false;
-    Idle idle;
-    develop(p, idle);
-    for (int k = 0; k < idle.size; ++k)
-      if (!tried.has(idle.at[k].second) && test(idle.at[k].second, none)) return true;
-    return false;
+      if ((maker_[i].total > 1 || open.size) && !tried.has(maker_[i].cell) && test(maker_[i].cell, none)) return true;
+    return cover(open.all()).number > 1 && free(none, tried);  // the first stone has done it already
   }
   for (int i = 0; i < threat.pairs; ++i)
     if (test(threat.pair[i][0], threat.pair[i][1])) return true;
   for (int i = 0; i < threat.singles; ++i) {
     const Id a = threat.single[i];
+    const int alone = slot_[a] == absent ? 0 : maker_[slot_[a]].total;
     Cells tried;
     tried.add(a);
     for (int j = 0; j < makers_; ++j)
-      if (!tried.has(maker_[j].cell)) {
-        tried.add(maker_[j].cell);
-        if (test(a, maker_[j].cell)) return true;
+      if (const Maker& b = maker_[j]; !tried.has(b.cell)) {
+        tried.add(b.cell);
+        if ((alone + b.total > 1 || aligned(a, b.cell)) && test(a, b.cell)) return true;
       }
     if (axes([&]<int axis>() {
           const Spot s = spot<axis>(a);
+          if (!(view_.two[axis] >> s.line & 1)) return false;
           const Line& line = board_.lines[axis][s.line];
-          for (unsigned left = spread(near(line.two(p), s.at) & six) & ~near(line.side[p].stones, s.at) & view; left; left &= left - 1) {
+          for (unsigned left = spread(near(line.open(p).two, s.at) & six) & ~near(line.stones[p], s.at) & view; left; left &= left - 1) {
             const Id b = cell<axis>(s.line, s.at + std::countr_zero(left) - 5);
             if (tried.has(b)) continue;
             tried.add(b);
@@ -562,14 +634,7 @@ bool Solver::forced(int p, int stones, const Cover& threat, Visit&& visit) {
           return false;
         }))
       return true;
-    if (want == 3) continue;
-    fours.size = 0;
-    after(p, a, none, fours);
-    if (cover(fours.all()).number < want) continue;
-    Idle idle;
-    develop(p, idle);
-    for (int k = 0; k < idle.size; ++k)
-      if (!tried.has(idle.at[k].second) && test(a, idle.at[k].second)) return true;
+    if (need(a, none).number > 1 && free(a, tried)) return true;
   }
   return false;
 }
@@ -577,24 +642,20 @@ bool Solver::forced(int p, int stones, const Cover& threat, Visit&& visit) {
 // ---------------------------------------------------------------------------------------------
 // Search
 
-// First guesses at the work left, fitted on 1,878 leaves to win the most within 24 to 400 nodes. A position is nearer to
-// a win, and further from having no attacks, with more stones that make a four (makers), more of them that need two
-// blocks (strong) and more lines with open twos.
+// First guesses at the work left. A position is nearer to a win with more stones that make a four (makers), more of them
+// that need two blocks (strong) and more lines with open twos, and further with a four to answer first.
 struct Quiet {
-  static constexpr int pn = 96, maker = 4, strong = 20, twos = 1, answer = 64;  // answer: must meet a four first
-  static constexpr int dn = 16, more_maker = 36, more_strong = 30, more_twos = 10;
+  static constexpr int base = 96, maker = 4, strong = 20, twos = 1, answer = 64;
 };
-// The same for each reply to an attack, by the threes that the attack opens. `known`: it won in a sibling position.
-struct Reply {
-  static constexpr int pn = 16, gain = 13, enough = 6, dn = 1, known_pn = 8, known_dn = 40;
+// The same for the position after an attack, by the threes that it opens. `known`: it won in a sibling position.
+struct Untried {
+  static constexpr int base = 16, gain = 13, enough = 6, known = 8;
 };
 
 constexpr Id trace(const Id* stone) { return Id((stone[0] ^ stone[1]) * 0x9e5u + stone[0] + stone[1]) & 4095; }
 
-// Without attacks left is a verdict on the list of free stones too, so each length has entries of its own.
-Word Solver::key(int p, int stones) const {
-  return board_.at.hash ^ mix(Word{1} << 32 | Word(idle_) << 8 | Word(p) << 1 | Word(stones - 1));
-}
+// That no attack is left is a verdict on the list of free stones too, so each length has entries of its own.
+Word Solver::salt(int p, int stones) const { return mix(Word(age_) << 32 | Word(idle_) << 8 | Word(p) << 1 | Word(stones - 1)); }
 
 Solver::Entry* Solver::find(Word key) {
   Entry* pair = bucket(key);
@@ -620,48 +681,139 @@ void Solver::store(const Entry& entry) {
   if (!into) {
     if (++stored_ > table_.size() / 2 && shift_ > 64 - most_) grow();
     Entry* pair = bucket(entry.key);
-    if (entry.work >= pair[0].work) pair[1] = pair[0], into = pair;
+    if (pair[0].age != age_ || entry.work >= pair[0].work) pair[1] = pair[0], into = pair;
     else pair[0].work -= pair[0].work / 8, into = pair + 1;
   }
   *into = entry;
 }
 
-Solver::Look Solver::look(int p, int stones, Attack& out) {
-  if (board_.fours(p)) {
+// Every pair has a cell in either group. A cover names the partners of one cell after those of another, so these two are a
+// group, unless one of them is a partner of the other. Then the pairs form a chain, and the ends of each go to different groups.
+bool Solver::Attack::answers(const Cover& cover) {
+  int front = 0, back = 0;
+  const auto add = [&](Id* group, int step, int& size, Id c) {
+    for (int i = 0; i < size; ++i)
+      if (group[i * step] == c) return true;
+    return front + back < 5 && (group[size++ * step] = c, true);
+  };
+  const auto& pair = cover.pair;
+  const Id one = pair[0][0], two = pair[cover.pairs - 1][0];
+  bool turned = false;  // whether the other cell is a partner of the first
+  for (int i = 0; i < cover.pairs; ++i) turned |= pair[i][0] == one && pair[i][1] == two;
+  for (int i = 0; i < cover.pairs; ++i) {
+    const bool swap = turned && pair[i][0] == two;
+    if (!add(answer, 1, front, pair[i][swap]) || !add(answer + 5, -1, back, pair[i][!swap])) return false;
+  }
+  for (const Id* c = answer; *c != none; ++c)
+    for (const Id* d = answer + 5; *d != none; --d)
+      if (*c == *d) return false;  // a ring of three
+  return true;
+}
+
+// Whether a pair of stones may make fours on both sides, for which it has to join windows of two at least two cells apart.
+constexpr bool wide(Word two) { return two & (std::rotr(two, 2) | std::rotr(two, 3) | std::rotr(two, 4)); }
+
+void Solver::enter(int p) {
+  depth_ = 0;
+  view_.hash = board_.at.hash;
+  for (int axis = 0; axis < 3; ++axis) {
+    view_.four[axis] = board_.at.four[p][axis], view_.three[axis] = board_.at.three[p][axis], view_.two[axis] = board_.at.two[p][axis];
+    view_.theirs[axis] = board_.at.four[!p][axis], view_.pair[axis] = view_.choice[axis] = 0;
+    for (Word left = view_.two[axis]; left; left &= left - 1) {
+      const int i = std::countr_zero(left);
+      view_.pair[axis] |= Word{wide(board_.lines[axis][i].open(p).two)} << i;
+    }
+  }
+}
+
+Word Solver::hash(const Attack& a, int p) const {
+  Word out = view_.hash;
+  for (const Id c : a.stone)
+    if (c != none) out ^= mix(Word(c) << 1 | Word(p));
+  a.each([&](Id c) { out ^= mix(Word(c) << 1 | Word(!p)); });
+  return out;
+}
+
+// Neither player has a four left from before: the attack stops the defender's, and the answers stop the attacker's.
+void Solver::make(const Attack& a, int p, Word hash) {
+  path_[depth_++] = a;
+  view_.hash = hash;
+  axes([&]<int axis>() {
+    Word ours = 0, theirs = 0, group = 0;  // the lines through the attack, the answers and the cells of one group of these
+    for (const Id c : a.stone)
+      if (c != none) {
+        const Spot s = spot<axis>(c);
+        board_.lines[axis][s.line].stones[p] ^= Word{1} << s.at, ours |= Word{1} << s.line;
+      }
+    const auto give = [&](Id c) {
+      const Spot s = spot<axis>(c);
+      const Word line = Word{1} << s.line;
+      board_.lines[axis][s.line].stones[!p] ^= Word{1} << s.at, theirs |= line, view_.choice[axis] |= group & line, group |= line;
+    };
+    a.first(give), group = 0, a.second(give);
+    Word maybe = 0, four = 0;  // where the defender would have a four with all of these cells
+    a.each([&](Id c) {
+      const Spot s = spot<axis>(c);
+      maybe |= Word{std::popcount(near(board_.lines[axis][s.line].stones[!p], s.at) & view) > 3} << s.line;
+    });
+    for (; maybe; maybe &= maybe - 1) {
+      const unsigned i = std::countr_zero(maybe);
+      four |= Word{(most<axis>(!p, i).high & ~meeting(board_.lines[axis][i].stones[p])) != 0} << i;
+    }
+    view_.four[axis] = 0, view_.theirs[axis] = four;
+    // An answer only takes windows away, so of its lines just those matter that have any.
+    const Word changed = ours | (theirs & (view_.three[axis] | view_.two[axis]));
+    Word three = 0, two = 0, pair = 0;
+    for (Word left = changed; left; left &= left - 1) {
+      const unsigned i = std::countr_zero(left);
+      const Line::Open open = board_.lines[axis][i].open(p);
+      three |= Word{open.three != 0} << i, two |= Word{open.two != 0} << i, pair |= Word{wide(open.two)} << i;
+    }
+    const auto renew = [&](Word& set, Word lines) { set = (set & ~changed) | lines; };
+    renew(view_.three[axis], three), renew(view_.two[axis], two), renew(view_.pair[axis], pair);
+    return false;
+  });
+}
+
+void Solver::take(int p, const View& before) {
+  const Attack& a = path_[--depth_];
+  for (const Id c : a.stone)
+    if (c != none) board_.flip(c, p);
+  a.each([&](Id c) { board_.flip(c, !p); });
+  view_ = before;
+}
+
+// What p can do at once: make six, make fours that need three blocks, or only attack.
+Solver::Look Solver::look(int p, int stones, std::array<Id, 2>& turn) {
+  if (!depth_ && board_.fours(p)) {
     Fours fours;
     list(p, fours);
     for (const Four f : fours.all())
-      if (inside(f.x) && inside(f.y) && f.x == f.y) return out.stone[0] = f.x, out.stone[1] = none, Look::done;
+      if (inside(f.x) && inside(f.y) && f.x == f.y) return turn = {f.x, none}, Look::done;
     for (const Four f : fours.all())
-      if (stones == 2 && inside(f.x) && inside(f.y)) return out.stone[0] = f.x, out.stone[1] = f.y, Look::done;
+      if (stones == 2 && inside(f.x) && inside(f.y)) return turn = {f.x, f.y}, Look::done;
   }
   Cover must;
   if (!threat(p, stones, must)) return Look::lost;
-  const bool found = turns<3>(p, stones, must, [&](Id a, Id b, const Cover&) {
-    if (!inside(a) || (b != none && !inside(b))) return false;
-    out.stone[0] = a, out.stone[1] = b;
-    return true;
-  });
-  return found ? Look::fork : Look::quiet;
+  scan(p, false);
+  const auto win = [&](Id a, Id b) { return inside(a) && (b == none || inside(b)) && (turn = {a, b}, true); };
+  bool found = false, more = false;
+  if (stones == 2 && !must.number) found = forks(p, win), more = found || alive(p);
+  else found = forced(p, stones, must, [&](Id a, Id b, const Cover& c) { return more = true, c.number > 2 && win(a, b); });
+  forget();
+  return found ? Look::fork : more ? Look::quiet : Look::barren;
 }
 
-// First numbers for a position the attacker is to move in, two stones left.
-Solver::Numbers Solver::glance(int p) {
+// A first look at the position after an attack.
+std::uint32_t Solver::judge(int p) {
   ++spent_;
-  if (const Entry* e = find(key(p, 2))) return e->now;
-  Attack attack;
-  switch (look(p, 2, attack)) {
-    case Look::lost: return {infinite, 0};
-    case Look::quiet: {
-      int strong = 0, twos = 0;
-      for (int i = 0; i < makers_; ++i) strong += maker_[i].total > 1;
-      for (const Word w : board_.at.two[p]) twos += std::popcount(w);
-      const int pn = Quiet::pn + Quiet::answer * board_.fours(!p) - Quiet::maker * makers_ - Quiet::strong * strong - Quiet::twos * twos;
-      const int dn = Quiet::dn + Quiet::more_maker * makers_ + Quiet::more_strong * strong + Quiet::more_twos * twos;
-      return {std::uint32_t(std::max(1, pn)), std::uint32_t(dn)};
-    }
-    default: return {0, infinite};
-  }
+  const Look now = look(p, 2, finish_);
+  if (now == Look::lost || now == Look::barren) return infinite;
+  if (now != Look::quiet) return length_ = depth_, done_ = now == Look::done, 0;
+  int twos = 0;
+  for (const Word w : view_.two) twos += std::popcount(w);
+  const bool answer = view_.theirs[0] | view_.theirs[1] | view_.theirs[2];
+  return std::uint32_t(std::max(1, Quiet::base + Quiet::answer * answer - Quiet::maker * makers_ - Quiet::strong * strong_ - Quiet::twos * twos));
 }
 
 // Appends the attacks of a position to the pool.
@@ -669,90 +821,79 @@ void Solver::expand(int p, int stones) {
   ++spent_;
   Cover must;
   if (!threat(p, stones, must)) return;
-  const auto gain = [&](Id s) { return s == none ? 0 : slot_[s] != absent ? int(maker_[slot_[s]].gain) : potential<2>(p, s); };
-  turns<2>(p, stones, must, [&](Id a, Id b, const Cover& c) {
-    if (!inside(a) || (b != none && !inside(b))) return false;
-    Attack attack{{a, b}, {}, 0, 0, {0, infinite}, {}};
-    if (c.number == 2) {
-      attack.replies = std::uint8_t(c.pairs);
-      const bool known = won_.has(trace(attack.stone));
-      const int pn = known ? Reply::known_pn : Reply::pn + Reply::gain * (Reply::enough - std::min(gain(a) + gain(b), Reply::enough));
-      for (int i = 0; i < c.pairs; ++i) {
-        if (!inside(c.pair[i][0]) || !inside(c.pair[i][1])) return false;
-        attack.reply[i][0] = c.pair[i][0], attack.reply[i][1] = c.pair[i][1];
-        attack.each[i] = {std::uint32_t(pn), std::uint32_t(known ? Reply::known_dn : Reply::dn)};
-      }
-      attack.now = {std::uint32_t(pn * c.pairs), attack.each[0].dn};
-    }
-    pool_.push_back(attack);
-    return false;
-  });
+  const auto add = [&](const Attack& a, int gain) {
+    pool_.push_back(a);
+    value_.push_back(won_.has(trace(a.stone)) ? Untried::known : Untried::base + Untried::gain * (Untried::enough - std::min(gain, Untried::enough)));
+  };
+  scan(p, true);
+  if (stones == 2 && !must.number) attacks(p, add);
+  else
+    forced(p, stones, must, [&](Id a, Id b, const Cover& c) {
+      Attack out{{a, b}};
+      if (c.number == 2 && out.answers(c)) add(out, gain(p, a) + gain(p, b));
+      return false;
+    });
+  forget();
 }
 
-Solver::Numbers Solver::visit(int p, int stones, Numbers limit, int depth) {
-  Entry entry{key(p, stones), {infinite, 0}, {none, none}, 0, 0, 0, age_};
+// Follows the most hopeful attacks until the position is no nearer to a win than `limit`, and returns how near it is.
+std::uint32_t Solver::visit(int p, int stones, std::uint32_t limit) {
+  Entry entry{view_.hash ^ (stones == 2 ? salt_ : salt(p, stones)), infinite, 0, 0, 0, age_};
   const std::uint32_t start = spent_;
   std::size_t base = pool_.size(), end = base;
-  bool kept = false;
-  if (const Entry* e = find(entry.key)) {
-    if (!e->now.pn || !e->now.dn || e->now.pn >= limit.pn || e->now.dn >= limit.dn) return e->now;
-    if (e->count && e->age == age_) base = e->first, end = base + e->count, kept = true;
-  }
-  if (!kept) {
-    if (depth < deepest) expand(p, stones);
+  bool drop = false;
+  if (const Entry* e = find(entry.key); e && e->value >= limit) return e->value;
+  else if (e && e->count) base = e->first, end = base + e->count;
+  else {
+    if (depth_ < deepest) expand(p, stones);
     end = pool_.size();
-    kept = end <= room() && end - base <= 0xffff;
-    if (!kept) entry.age = 0;
+    drop = end > room() || end - base > 0xffff;
   }
-  const bool drop = entry.age == 0;
 
-  Numbers& now = entry.now;
+  // The attack with the least value, the first of equals, and the least value of the others.
   std::size_t best = base;
-  while (end > base) {
-    std::uint32_t second = infinite;
-    std::uint64_t dn = 0;
-    now.pn = infinite;
-    for (std::size_t i = base; i < end; ++i) {
-      const Numbers n = pool_[i].now;
-      dn += n.dn;
-      if (n.pn < now.pn) second = now.pn, now.pn = n.pn, best = i;
-      else second = std::min(second, n.pn);
+  std::uint32_t second = infinite;
+  const auto choose = [&] {
+    const auto least = [&] {
+      std::uint32_t out = infinite;
+      for (std::size_t i = base; i < end; ++i) out = std::min(out, value_[i]);
+      return out;
+    };
+    entry.value = least(), best = base;
+    if (base == end) return;
+    while (value_[best] != entry.value) ++best;
+    value_[best] = infinite, second = least(), value_[best] = entry.value;
+  };
+  choose();
+  while (entry.value < limit && spent_ < allowed_) {
+    const Attack a = pool_[best];
+    bool fits = inside(a.stone[0]) && (a.stone[1] == none || inside(a.stone[1]));
+    a.each([&](Id c) { fits = fits && inside(c); });
+    std::uint32_t value = infinite;
+    if (fits) {
+      const Word key = hash(a, p);
+      __builtin_prefetch(bucket(key ^ salt_));
+      const View before = view_;
+      make(a, p, key);
+      if (const Entry* e = find(key ^ salt_)) value = e->value;
+      else value = judge(p), store({key ^ salt_, value, 1, 0, 0, age_});
+      if (value && value <= second && value < limit && spent_ < allowed_) value = visit(p, 2, std::min(limit, second + second / 4 + 1));
+      take(p, before);
     }
-    now.dn = std::uint32_t(std::min<std::uint64_t>(dn, infinite));
-    if (!now.pn || !now.dn || now.pn >= limit.pn || now.dn >= limit.dn || spent_ >= allowed_) break;
-
-    Attack a = pool_[best];  // the pool moves while the search is below
-    int i = a.seen;
-    Numbers inner{};
-    if (i == a.replies) {
-      std::uint32_t next = infinite;
-      i = 0;
-      for (int j = 1; j < a.replies; ++j)
-        if (a.each[j].dn < a.each[i].dn) next = a.each[i].dn, i = j;
-        else next = std::min(next, a.each[j].dn);
-      const std::uint32_t pn = std::min(limit.pn, second + second / 4 + 1);
-      const std::uint32_t dnmax = limit.dn >= infinite ? infinite : limit.dn - now.dn + a.now.dn;
-      inner = {std::min(infinite, pn - (a.now.pn - a.each[i].pn)), std::min(dnmax, next + next / 4 + 1)};
+    if (!value) {
+      won_.add(trace(a.stone));
+      entry.value = 0;
+      break;
     }
-    Board::Turn turn(board_.at);
-    board_.put(a.stone, a.reply[i], p, turn);
-    a.each[i] = inner.pn ? visit(p, 2, inner, depth + 1) : (++a.seen, glance(p));
-    board_.take(turn);
-    a.now = {0, infinite};
-    for (int k = 0; k < a.replies; ++k) {
-      a.now.pn = std::min(infinite, a.now.pn + a.each[k].pn);
-      a.now.dn = std::min(a.now.dn, a.each[k].dn);
-    }
-    if (!a.now.dn) a.now.pn = infinite;
-    if (!a.now.pn) won_.add(trace(a.stone));
-    pool_[best] = a;
+    value_[best] = value;
+    if (value < second) entry.value = value;
+    else choose();
   }
-  if (end > base) entry.stone[0] = pool_[best].stone[0], entry.stone[1] = pool_[best].stone[1];
   entry.work = spent_ - start + 1;
-  if (drop) pool_.resize(base);
+  if (drop) pool_.resize(base), value_.resize(base);
   else entry.first = std::uint32_t(base), entry.count = std::uint16_t(end - base);
   store(entry);
-  return now;
+  return entry.value;
 }
 
 // A few free stones find most wins soonest. When those run dry or have had `ample` nodes, many follow if the budget
@@ -762,66 +903,76 @@ bool Solver::prove(int p, int stones, std::uint32_t nodes, int width) {
   const std::uint32_t end = spent_ + nodes;
   const bool widen = !width && nodes >= ample;
   idle_ = width ? width : Idle::few;
-  Attack attack;
-  ++spent_;
-  const Look now = look(p, stones, attack);
-  if (now != Look::quiet) return now != Look::lost;
-  if (pool_.size() > room() / 2) {  // start the pool afresh, which old entries must notice
-    pool_.clear();
+  ++spent_, length_ = 0;
+  enter(p);
+  const Look now = look(p, stones, finish_);
+  done_ = now == Look::done;
+  if (now != Look::quiet) return now == Look::fork || done_;
+  const auto search = [&](int idle, std::uint32_t until) {
     if (!++age_) {
       for (Entry& e : table_) e.age = 0;
       age_ = 1;
     }
-  }
-  allowed_ = widen ? std::min(end, spent_ + ample) : end;
-  if (!visit(p, stones, {infinite, infinite}, 0).pn) return true;
-  if (!widen || spent_ >= end) return false;
-  idle_ = Idle::room, allowed_ = end;
-  return !visit(p, stones, {infinite, infinite}, 0).pn;
+    pool_.clear(), value_.clear(), stored_ = 0;
+    idle_ = idle, salt_ = salt(p, 2), allowed_ = until;
+    return !visit(p, stones, infinite);
+  };
+  if (search(idle_, widen ? std::min(end, spent_ + ample) : end)) return true;
+  return widen && spent_ < end && search(Idle::room, end);
 }
 
-// Plays a proved win out against every answer, trusting nothing but the board. The table only
-// suggests the attacks. Collects what extra defending stones would have to touch.
-bool Solver::replay(int p, int stones, Proof& proof, int depth) {
-  Attack attack;
-  ++spent_;
-  const Look now = look(p, stones, attack);
-  if (now == Look::lost || depth > deepest) return false;
-  if (now == Look::quiet) {
-    const Word k = key(p, stones);
-    const Entry* e = find(k);
-    if (!e || e->now.pn || e->stone[0] == none) {  // pushed out of the table: find it again with what is left
-      allowed_ = std::max(allowed_, spent_ + 256);
-      if (visit(p, stones, {infinite, infinite}, depth).pn) return false;
-      e = find(k);
-      if (!e || e->now.pn || e->stone[0] == none) return false;
+// Plays the line just found out on the board, trusting nothing else. Collects what extra defending stones would have to touch.
+bool Solver::confirm(int p, int stones, Proof& proof) {
+  const Board start = board_;
+  enter(p);
+  Word fresh[3];  // lines on which the defender may have new windows
+  for (int axis = 0; axis < 3; ++axis) fresh[axis] = start.at.four[!p][axis] | start.at.three[!p][axis] | start.at.two[!p][axis];
+  bool sound = false;
+  for (int k = 0; k <= length_; ++k) {
+    const std::array<Id, 2> turn = k < length_ ? std::array{path_[k].stone[0], path_[k].stone[1]} : finish_;
+    if (!k) proof.stone[0] = turn[0], proof.stone[1] = turn[1];
+    int placed = 0;
+    bool fair = true;
+    for (const Id s : turn)
+      if (s != none) fair = fair && inside(s) && board_.empty(s), proof.zone.cells.add(s), ++placed;
+    if (!fair) break;
+    proof.plies += placed;
+    if (k == length_ && done_) {
+      for (const Id s : turn)
+        if (s != none) board_.flip(s, p);
+      sound = axes([&]<int axis>() { return board_.lines[axis][spot<axis>(turn[0]).line].six(p); });
+      break;
     }
-    attack.stone[0] = e->stone[0], attack.stone[1] = e->stone[1];
-  }
-  if (!depth) proof.stone[0] = attack.stone[0], proof.stone[1] = attack.stone[1];
-  int placed = 0;
-  for (const Id s : attack.stone)
-    if (s != none) {
-      if (!board_.empty(s) || !inside(s)) return false;  // the table may know it from another frame
-      proof.zone.cells.add(s), ++placed;
-    }
-  if (now == Look::done) {
-    proof.plies = std::max(proof.plies, placed);
-    return true;
-  }
-  if (placed != stones) return false;
-
-  const Board::Summary before = board_.at;
-  for (const Id s : attack.stone)
-    if (s != none) board_.put(s, p);
-  Fours fours;
-  list(p, fours);
-  const Cover all = cover(fours.all());
-  bool sound = all.number >= 2 && !fours.full() && !board_.fours(!p);
-  int plies = 0;
-  if (sound) {
-    // Fours the answers do not depend on need no protection. Fewer fours only admit more answers,
-    // so an equal count means the same answers.
+    Fours fours;
+    after(p, turn[0], turn[1], fours);
+    const Cover all = cover(fours.all());
+    Attack now{{turn[0], turn[1]}};
+    if (placed != (k ? 2 : stones) || all.number < 2 || fours.full() || (all.number == 2 && (k == length_ || !now.answers(all)))) break;
+    // With these stones down the defender must have no four. An extra stone in a window of three, or two in a window of two,
+    // would give it one. Another turn does not have the stones on trial, so they do not count there.
+    if (axes([&]<int axis>() {
+          for (; fresh[axis]; fresh[axis] &= fresh[axis] - 1) {
+            const unsigned i = std::countr_zero(fresh[axis]);
+            const auto over = [&](const std::array<Id, 2>& cells) {  // the windows that hold one of two cells, and both
+              Word one = 0, both = 0;
+              for (const Id c : cells)
+                if (const Spot s = spot<axis>(c); c != none && s.line == i) both |= one & holding(s.at), one |= holding(s.at);
+              return std::pair{one, both};
+            };
+            const Line& line = board_.lines[axis][i];
+            const Count n = most<axis>(!p, i);
+            const Word open = ~(meeting(line.stones[p]) | over(turn).first), three = n.low & n.mid & open, two = n.mid & ~n.low & open;
+            if (n.high & open) return true;
+            const auto [one, both] = over(tried_);
+            for (Word left = covered(three & ~one) & ~line.stones[!p]; left; left &= left - 1)
+              proof.zone.cells.add(cell<axis>(i, std::countr_zero(left)));
+            proof.zone.pairs[axis][i] |= (three & one & ~both) | (two & ~one);
+          }
+          return false;
+        }))
+      break;
+    // Fours the answers do not depend on need no protection. Fewer fours only admit more answers, so an equal count means
+    // the same answers.
     for (int i = fours.size; i-- > 0;) {
       const Four f = fours.at[i];
       fours.at[i] = fours.at[--fours.size];
@@ -830,58 +981,30 @@ bool Solver::replay(int p, int stones, Proof& proof, int depth) {
         fours.at[fours.size++] = fours.at[i], fours.at[i] = f;
     }
     for (const Four f : fours.all()) proof.zone.cells.add(f.x), proof.zone.cells.add(f.y);
-    // An extra stone in a window of three, or two in a window of two, would let the defender win
-    // here instead of answering. Another turn does not have the stones on trial, so they do not count.
-    axes([&]<int axis>() {
-      const auto tried = [&](int k, unsigned line) {
-        const Spot s = spot<axis>(tried_[k]);
-        return tried_[k] != none && s.line == line ? holding(s.at) : 0;
-      };
-      for (Word lines = board_.at.three[!p][axis]; lines; lines &= lines - 1) {
-        const unsigned i = std::countr_zero(lines);
-        const Line& line = board_.lines[axis][i];
-        const Word three = line.three(!p), a = tried(0, i), b = tried(1, i);
-        for (Word left = covered(three & ~(a | b)) & ~line.side[!p].stones; left; left &= left - 1)
-          proof.zone.cells.add(cell<axis>(i, std::countr_zero(left)));
-        proof.zone.pairs[axis][i] |= three & (a ^ b);
-      }
-      for (Word lines = board_.at.two[!p][axis]; lines; lines &= lines - 1) {
-        const unsigned i = std::countr_zero(lines);
-        proof.zone.pairs[axis][i] |= board_.lines[axis][i].two(!p) & ~(tried(0, i) | tried(1, i));
-      }
-      return false;
-    });
     if (all.number == 3) {
       // Any answer leaves a four open; one gap to fill, or two.
       Fours single;
       for (const Four f : fours.all())
         if (f.x == f.y) single.add(f);
-      plies = cover(single.all()).number == 3 ? 3 : 4;
+      proof.plies += cover(single.all()).number == 3 ? 3 : 4;
+      sound = true, length_ = k, finish_ = turn, done_ = false;
+      break;
     }
-    const int outer = proof.plies;
-    for (int i = 0; i < (all.number == 2 ? all.pairs : 0) && sound; ++i) {
-      const Board::Summary here = board_.at;
-      for (const Id s : all.pair[i]) board_.put(s, !p);
-      proof.plies = 0;
-      sound = replay(p, 2, proof, depth + 1);
-      plies = std::max(plies, 2 + proof.plies);
-      for (const Id s : all.pair[i]) board_.lift(s, !p);
-      board_.at = here;
-    }
-    proof.plies = std::max(outer, stones + plies);
+    proof.plies += 2;
+    make(now, p, 0);
+    axes([&]<int axis>() {
+      now.each([&](Id c) { fresh[axis] |= Word{1} << spot<axis>(c).line; });
+      return false;
+    });
   }
-  for (const Id s : attack.stone)
-    if (s != none) board_.lift(s, p);
-  board_.at = before;
+  board_ = start, depth_ = 0;
   return sound;
 }
 
 bool Solver::settle(int p, int stones, std::uint32_t nodes, Proof& proof, int width) {
-  const std::uint32_t end = spent_ + nodes;
   if (!prove(p, stones, nodes, width)) return false;
-  allowed_ = end;
   proof = {};
-  return replay(p, stones, proof, 0);
+  return confirm(p, stones, proof);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -904,17 +1027,51 @@ Report Solver::attack(int player, int remaining, std::uint32_t nodes) {
   return out;
 }
 
+std::vector<std::vector<Cell>> Solver::turns() const {
+  std::vector<std::vector<Cell>> out;
+  for (int k = 0; k <= length_; ++k) {
+    out.emplace_back();
+    for (const Id s : {k < length_ ? path_[k].stone[0] : finish_[0], k < length_ ? path_[k].stone[1] : finish_[1]})
+      if (s != none) out.back().push_back(real(s));
+  }
+  return out;
+}
+
 std::vector<Cell> Solver::line(int winner, int player, int remaining, int plies, std::uint32_t nodes) {
   std::vector<Cell> out;
   const std::size_t start = placed_.size();
-  const auto put = [&](Cell c, int owner) { play(c, owner), out.push_back(c); };
+  // What is left of the last win. It still wins, and a search from here may only find a longer way.
+  struct {
+    std::vector<Attack> path;
+    std::array<Id, 2> finish;
+    bool done;
+  } rest;
+  bool known = false;
+  const auto win = [&](int stones, Proof& proof) {
+    frame();
+    spent_ = 0;
+    const bool found = settle(winner, stones, nodes, proof);
+    if (!known) return found;
+    const auto path = std::to_array(path_);
+    const auto finish = finish_;
+    const int length = length_;
+    const bool done = done_;
+    Proof old;
+    std::copy(rest.path.begin(), rest.path.end(), path_), length_ = int(rest.path.size()), finish_ = rest.finish, done_ = rest.done;
+    if (confirm(winner, stones, old) && !(found && proof.plies <= old.plies)) return proof = old, true;
+    std::copy(path.begin(), path.end(), path_), length_ = length, finish_ = finish, done_ = done;
+    return found;
+  };
   bool over = false;
   for (; !over && !outside_; player = !player, remaining = 2) {
+    Proof proof;
     if (player == winner) {
-      const Report turn = attack(winner, remaining, nodes);
-      if (turn.verdict != Verdict::win || turn.plies > plies - int(out.size())) break;
-      for (int i = 0; i < turn.stones; ++i) put(turn.move[i], winner);
-      over = turn.plies == turn.stones;
+      if (!win(remaining, proof) || proof.plies > plies - int(out.size())) break;
+      over = !length_ && done_, known = length_;
+      if (known) rest = {{path_ + 1, path_ + length_}, finish_, done_};
+      for (const Id s : proof.stone)
+        if (s != none) out.push_back(real(s));
+      for (std::size_t i = placed_.size(); i < start + out.size(); ++i) play(out[i - start], winner);
       continue;
     }
     frame();
@@ -929,7 +1086,7 @@ std::vector<Cell> Solver::line(int winner, int player, int remaining, int plies,
         frame();
         const Cell pair[2] = {real(all.pair[i][0]), real(all.pair[i][1])};
         for (const Cell c : pair) play(c, player);
-        const int left = attack(winner, 2, nodes).plies;
+        const int left = win(2, proof = {}) ? proof.plies : 0;
         undo(), undo();
         if (left > longest) longest = left, answer[0] = pair[0], answer[1] = pair[1];
       }
@@ -937,7 +1094,7 @@ std::vector<Cell> Solver::line(int winner, int player, int remaining, int plies,
       for (const Four f : fours.all())
         if (f.x != fours.at[0].x && f.y != fours.at[0].x) answer[1] = real(f.x);
     }
-    for (const Cell c : answer) put(c, player);
+    for (const Cell c : answer) play(c, player), out.push_back(c);
   }
   while (placed_.size() > start) undo();
   if (!over) out.clear();
@@ -969,6 +1126,7 @@ Report Solver::analyse(int player, int remaining, const Budget& budget) {
     }
     worst = 2;
   } else {
+    if (!budget.threat) return out;
     if (!settle(other, 2, budget.threat, proof)) return out.nodes = spent_, out;
     worst = proof.plies, width = idle_;
     clauses_.push_back(proof.zone);
@@ -992,7 +1150,7 @@ Report Solver::analyse(int player, int remaining, const Budget& budget) {
       if (s != none) board_.put(s, player);
     const bool lost = settle(other, 2, std::min(stop - spent_, budget.threat), proof, width);
     for (const Id s : tried_)
-      if (s != none) board_.lift(s, player);
+      if (s != none) board_.flip(s, player);
     tried_ = {none, none};
     board_.at = before;
     if (lost) worst = std::max(worst, proof.plies), clauses_.push_back(proof.zone);

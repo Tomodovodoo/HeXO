@@ -565,7 +565,7 @@ class ThreatNodes(unittest.TestCase):
         for solver in (None, 0, 1):
             with self.subTest(solver=solver):
                 options = [dict(threat_nodes=1024 if colour == solver else 0) for colour in range(2)]
-                game = dense_eval.MatchGame([model, model], self.opening, 1, 8, 4, True, len(self.opening)+14, {},
+                game = dense_eval.MatchGame([model, model], self.opening, 1, 8, 4, True, len(self.opening)+40, {},
                                             options=options)
                 record, = dense_eval.play([game], 64)
                 self.assertEqual(record['winner'], -1 if solver is None else solver)

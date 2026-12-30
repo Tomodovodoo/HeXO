@@ -9,7 +9,6 @@ struct TreeBoard {
   Cell c;int player=0,remaining=1,winner=-1;   // before the placement
   bool down=false;                             // lies on the torus
   std::array<int64_t,4> box{};                 // of all stones so far: the least and the greatest q, then r
-  hexo::threat::Board::Summary before;
  };
  std::vector<Placed> history;std::vector<Cell> cells;int player=0,remaining=1,winner=-1;   // `cells`: the placements alone
  // The player whose stone lies at c, -1 for none.
@@ -25,13 +24,13 @@ struct TreeBoard {
   cells.push_back(c);auto& u=history.emplace_back();u.c=c;u.player=player;u.remaining=remaining;u.winner=winner;u.box={c.q,c.q,c.r,c.r};
   if(history.size()>1){const auto& b=history[history.size()-2].box;u.box={std::min(c.q,b[0]),std::max(c.q,b[1]),std::min(c.r,b[2]),std::max(c.r,b[3])};}
   u.down=!apart && std::max(u.box[1]-u.box[0],u.box[3]-u.box[2])<=hexo::threat::reach;
-  if(u.down){u.before=torus.at;torus.put(id(c),player);}else ++apart;
+  if(u.down)torus.flip(id(c),player);else ++apart;
   if(six(c))winner=player;
   if(!--remaining){player=1-player;remaining=2;}
  }
  void undo(){
   const auto& u=history.back();player=u.player;remaining=u.remaining;winner=u.winner;
-  if(u.down)torus.take(id(u.c),player,u.before);else --apart;
+  if(u.down)torus.flip(id(u.c),player);else --apart;
   history.pop_back();cells.pop_back();
  }
  // Moves to the position after `moves`, undoing and placing only what differs from this one. False, with the board where it
@@ -55,7 +54,7 @@ struct TreeBoard {
   if(std::max(columns,rows)>64)return moves_after(history,winner,[]{},move);
   // A word for every column of the stones' box and eight cells around it, from its lowest row up.
   const int64_t q0=box[0]-8,r0=box[2]-8;std::array<uint64_t,64> taken,near{};
-  for(int i=0;i<columns;++i){const auto& line=torus.lines[1][size_t((q0+i)&63)];taken[size_t(i)]=std::rotr(line.side[0].stones|line.side[1].stones,int(r0&63));}
+  for(int i=0;i<columns;++i){const auto& line=torus.lines[1][size_t((q0+i)&63)];taken[size_t(i)]=std::rotr(line.stones[0]|line.stones[1],int(r0&63));}
   for(int i=8;i<columns-8;++i)if(const uint64_t low=taken[size_t(i)]>>8){
    // Eight columns away a stone reaches nine cells, and one more with every column nearer.
    uint64_t run=low|low<<1;run|=run<<2;run|=run<<4;
@@ -75,7 +74,7 @@ struct TreeBoard {
  // The sets of at most `stones` empty cells, each in order, that give p six in a row, in sorted order.
  std::vector<std::vector<Cell>> completions(int p,int stones=2)const {
   std::vector<std::vector<Cell>> out;
-  if(!apart && !torus.fours(p))return out;
+  if(history.empty())return out;
   if(apart){
    for(const auto& u:history)if(u.player==p)for(const Cell axis:axes)for(int k=0;k<6;++k){
     std::vector<Cell> gaps;bool open=true;
@@ -86,10 +85,12 @@ struct TreeBoard {
    // The gaps of a four lie at most two cells outside the box, and the torus has room for them on either side.
    const auto& box=history.back().box;const int64_t q0=box[0]-(63-(box[1]-box[0]))/2,r0=box[2]-(63-(box[3]-box[2]))/2;
    hexo::threat::axes([&]<int axis>(){
-    for(uint64_t lines=torus.at.four[p][axis];lines;lines&=lines-1){
-     const unsigned i=unsigned(std::countr_zero(lines));const auto& line=torus.lines[axis][i];
-     for(uint64_t windows=line.four(p);windows;windows&=windows-1){
-      const unsigned start=unsigned(std::countr_zero(windows));unsigned gaps=~unsigned(std::rotr(line.side[p].stones,int(start)))&63;
+    // Rows, columns, or the lines of one q+r.
+    const int64_t first=axis==0?box[2]:axis==1?box[0]:box[0]+box[2],last=axis==0?box[3]:axis==1?box[1]:std::min(box[1]+box[3],first+63);
+    for(int64_t k=first;k<=last;++k){
+     const unsigned i=unsigned(k&63);const auto& line=torus.lines[axis][i];if(std::popcount(line.stones[p])<4)continue;
+     for(uint64_t windows=line.open(p).four;windows;windows&=windows-1){
+      const unsigned start=unsigned(std::countr_zero(windows));unsigned gaps=~unsigned(std::rotr(line.stones[p],int(start)))&63;
       if(!gaps || std::popcount(gaps)>stones)continue;
       auto& set=out.emplace_back();
       for(;gaps;gaps&=gaps-1){const auto c=hexo::threat::cell<axis>(i,start+unsigned(std::countr_zero(gaps)));set.push_back({q0+((c%64-q0)&63),r0+((c/64-r0)&63)});}
@@ -102,12 +103,12 @@ struct TreeBoard {
   return out;
  }
 private:
- hexo::threat::Board torus;int apart=0;   // how many of the last stones do not lie on it
+ hexo::threat::Grid torus;int apart=0;   // how many of the last stones do not lie on it
  static hexo::threat::Id id(Cell c){return hexo::threat::torus({c.q,c.r});}
  // Whether the stone just placed at c makes six in a row.
  bool six(Cell c)const {
   if(!apart)return hexo::threat::axes([&]<int axis>(){
-   const auto& side=torus.lines[axis][hexo::threat::spot<axis>(id(c)).line].side[player];return bool(side.count[1]&side.count[2]);});
+   return torus.lines[axis][hexo::threat::spot<axis>(id(c)).line].six(player);});
   return std::any_of(std::begin(axes),std::end(axes),[&](Cell axis){
    int run=1;for(int way:{-1,1})for(int k=1;k<6 && at(c+axis*(way*k))==player;++k)++run;return run>=6;});
  }

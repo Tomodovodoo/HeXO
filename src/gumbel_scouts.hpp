@@ -11,7 +11,7 @@
 #include <vector>
 
 namespace gumbel {
-// A solver on loan for a question of many nodes. Its table grows to 4 MB if need be, and making one takes longer than most
+// A solver on loan for a question of many nodes. Its table grows to 2 MB if need be, and making one takes longer than most
 // answers, so it comes back afterwards. A process gets as many as its threads need at once.
 class Loan {
  struct Shelf {std::mutex mutex;std::vector<std::unique_ptr<hexo::threat::Solver>> solvers;};

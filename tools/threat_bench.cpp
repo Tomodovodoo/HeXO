@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
     std::uint64_t used = 0;
     Solver s(20);
     for (const Position& p : all) {
-      for (auto& e : s.table_) e = {};
+      s.clear_table();
       load(s, p);
       const auto t = Clock::now();
       const Report r = s.attack(p.mover, p.remaining, nodes);
@@ -95,31 +95,30 @@ int main(int argc, char** argv) {
   }
 
   double sync = 0, look = 0, list = 0;
-  std::uint64_t looks = 0, lists = 0, turns = 0, forks = 0, done = 0, lost = 0;
+  std::uint64_t looks = 0, lists = 0, attacks = 0, forks = 0, done = 0, lost = 0;
   for (const Position& p : all) {
     auto t = Clock::now();
     load(s, p);
     sync += since(t);
     if (!s.fits()) continue;
     for (int side = 0; side < 2; ++side) {
-      Solver::Attack attack;
+      std::array<Id, 2> turn;
       Solver::Look found{};
       const int stones = side == p.mover ? p.remaining : 2;
+      s.enter(side);
       t = Clock::now();
-      for (int i = 0; i < 16; ++i) found = s.look(side, stones, attack);
+      for (int i = 0; i < 16; ++i) found = s.look(side, stones, turn);
       look += since(t) / 16, ++looks;
       forks += found == Solver::Look::fork, done += found == Solver::Look::done, lost += found == Solver::Look::lost;
-      Cover must;
-      if (found != Solver::Look::quiet || !s.threat(side, stones, must)) continue;
-      std::uint64_t n = 0;
+      if (found != Solver::Look::quiet) continue;
       t = Clock::now();
-      for (int i = 0; i < 16; ++i) s.turns<2>(side, stones, must, [&](Id, Id, const Cover&) { return ++n, false; });
-      list += since(t) / 16, ++lists, turns += n / 16;
+      for (int i = 0; i < 16; ++i) s.pool_.clear(), s.value_.clear(), s.expand(side, stones);
+      list += since(t) / 16, ++lists, attacks += s.pool_.size();
     }
   }
   std::printf("whole board           %8.1f ns  (%.0f stones)\n", sync / double(all.size()), double([&] { std::size_t n = 0; for (auto& p : all) n += p.stones.size(); return n; }()) / double(all.size()));
   std::printf("static look           %8.1f ns  %llu positions: %llu done, %llu forks, %llu lost\n", look / double(looks), (unsigned long long)looks, (unsigned long long)done, (unsigned long long)forks, (unsigned long long)lost);
-  std::printf("list forcing turns    %8.1f ns  %.0f turns each\n", list / double(lists), double(turns) / double(lists));
+  std::printf("list of attacks       %8.1f ns  %.0f attacks each\n", list / double(lists), double(attacks) / double(lists));
 
   struct Kind {
     int n = 0, now = 0, win = 0, loss = 0, zone = 0;
@@ -129,8 +128,9 @@ int main(int argc, char** argv) {
   for (const Position& p : all) {
     load(s, p);
     Kind& k = kind[p.remaining];
-    Solver::Attack attack;
-    const auto now = s.look(p.mover, p.remaining, attack);
+    std::array<Id, 2> turn;
+    s.enter(p.mover);
+    const auto now = s.look(p.mover, p.remaining, turn);
     const auto t = Clock::now();
     const Report r = s.analyse(p.mover, p.remaining, budget);
     k.ns += since(t), ++k.n, k.nodes += r.nodes;
