@@ -758,3 +758,193 @@ extern "C" __global__ void features(const u8 *__restrict__ Code, u32 *__restrict
     UNROLL for (int i = 0; i < 16; ++i) Out[p*16+i] = stored(f[2*i], f[2*i+1]);
 }
 #endif
+
+#ifdef OBJECTIVE
+// strip_learn.objective and its gradients: the losses of every sample and what each output adds to their sum. A block takes a
+// sample. Spatial [N, OUTPUTS] holds the logits of POLICIES moves and then of six maps, Far [samples, POLICIES] and Value
+// [samples, 5] the other heads; D... get their gradients. Entries[3*s + h] is the first of the moves Cell with probabilities Prob
+// that a search gave head h of sample s, in ascending order of s and h. With LESSON a teacher's KEPT likeliest moves come on top, with
+// probability 0 where there are fewer, and that of the legal cells outside the board and its value. Parts
+// [samples, PARTS + 1, 2] gets every part's loss times its weight, and the weight, then the sum of the losses with their scales.
+#define POLICIES 5    // of this stone, the partner stone, the reply, this stone softened, this stone if things go well
+#define OUTPUTS (POLICIES+6)
+#define LEGAL 4
+#define CROP 8
+#define SIX 128       // the cells of the six that ended the game
+struct Target { float far[3], weight[3], value[4], value_weight[4], known[3]; int far_cells, remaining, cells, x, y; };    // replay.TARGET
+enum { POLICY, PARTNER, REPLY, SOFT, OPTIMISTIC, VALUE, AVERAGES, DOUBT, OCCUPANCY, LINE_, TEACHER, TEACHER_SOFT, TEACHER_VALUE, PARTS };
+struct Settings { float scale[PARTS], own, bootstrap; };
+__device__ __forceinline__ float over_warp(float v, bool most) {    // the sum or the maximum
+    UNROLL for (int d = 16; d; d /= 2) { const float w = __shfl_xor_sync(0xffffffffu, v, d); v = most ? fmaxf(v, w) : v+w; }
+    return v;
+}
+__device__ __forceinline__ float sigmoid(float x) { return 1.f/(1.f+expf(-x)); }
+__device__ __forceinline__ float softplus(float x) { return fmaxf(x, 0.f)+log1pf(expf(-fabsf(x))); }
+__device__ __forceinline__ float binary(float x, float target) { return softplus(x)-x*target; }    // cross entropy of logit x
+__device__ __forceinline__ float entropy(float p) { return p > 0.f ? -p*logf(p) : 0.f; }
+__device__ __forceinline__ float fourth_root(float p) { return sqrtf(sqrtf(p)); }
+__device__ __forceinline__ float softened(float p) { return p < 1e-4f ? 0.f : fourth_root(p); }    // of a teacher's probability
+
+extern "C" __global__ void __launch_bounds__(256)
+objective(const float *__restrict__ Spatial, const float *__restrict__ Far, const float *__restrict__ Value, const u8 *__restrict__ Code,
+          const u8 *__restrict__ When, const int *__restrict__ First, const Target *__restrict__ Targets, const float *__restrict__ Weights,
+          const int *__restrict__ Entries, const int *__restrict__ Cell, const float *__restrict__ Prob, const int *__restrict__ TaughtCell,
+          const float *__restrict__ TaughtProb, const float *__restrict__ TaughtFar, const float *__restrict__ TaughtValue,
+          float *__restrict__ DSpatial, float *__restrict__ DFar, float *__restrict__ DValue, float *__restrict__ Parts, const Settings settings) {
+    __shared__ float tops[8][POLICIES], sums[8][OUTPUTS], given[8][6+5], normaliser[POLICIES], pull[POLICIES], softness[2];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, s = blockIdx.x, first = First[s]+tid, last = First[s+1];
+    const Target t = Targets[s];
+    const bool outside = t.far_cells > 0;    // legal cells that share one logit
+    const float *far = Far+s*POLICIES, *scale = settings.scale, winner = t.known[2];
+    const float map_weight[3] = {scale[OCCUPANCY]*t.known[0]/100.f, scale[OCCUPANCY]*t.known[1]/100.f, scale[LINE_]*fabsf(winner)/100.f};
+
+    float top[POLICIES];
+    UNROLL for (int j = 0; j < POLICIES; ++j) top[j] = -1e9f;
+    for (int p = first; p < last; p += 256)
+        if (Code[p] & LEGAL) UNROLL for (int j = 0; j < POLICIES; ++j) top[j] = fmaxf(top[j], Spatial[p*OUTPUTS+j]);
+    UNROLL for (int j = 0; j < POLICIES; ++j) {
+        top[j] = over_warp(top[j], true);
+        if (!lane) tops[warp][j] = top[j];
+    }
+    __syncthreads();
+    UNROLL for (int j = 0; j < POLICIES; ++j) {
+        UNROLL for (int i = 0; i < 8; ++i) top[j] = fmaxf(top[j], tops[i][j]);
+        if (outside) top[j] = fmaxf(top[j], far[j]);
+    }
+
+    // The policies' normalisers, and the maps with their gradients.
+    float sum[OUTPUTS];
+    UNROLL for (int j = 0; j < OUTPUTS; ++j) sum[j] = 0.f;
+    for (int p = first; p < last; p += 256) {
+        const int code = Code[p], when = When[p], later = when-t.remaining-1;
+        const float *l = Spatial+p*OUTPUTS;
+        if (code & LEGAL) UNROLL for (int j = 0; j < POLICIES; ++j) sum[j] += expf(l[j]-top[j]);
+        const bool mine = later < 0 || (later & 3) >= 2;    // my remaining stones, then two of the opponent, two of mine, ...
+        UNROLL for (int k = 0; k < 6; ++k) {
+            const bool here = k < 4 ? (code & (3 | CROP)) == CROP : (code & CROP) != 0;    // cells empty now, or all cells
+            const bool hit = k < 4 ? when > 0 && when <= (k < 2 ? 6 : 20) && mine == !(k & 1) : (code & SIX) && (k == 4 ? winner > 0.f : winner < 0.f);
+            const float x = l[POLICIES+k], target = hit ? 1.f : 0.f;
+            if (here) sum[POLICIES+k] += binary(x, target);
+            DSpatial[p*OUTPUTS+POLICIES+k] = here ? map_weight[k/2]*(sigmoid(x)-target) : 0.f;
+        }
+    }
+    UNROLL for (int j = 0; j < OUTPUTS; ++j) {
+        sum[j] = over_warp(sum[j], false);
+        if (!lane) sums[warp][j] = sum[j];
+    }
+
+    // The searched moves: probability times logit for each head, then for the first the softened probability, that times the
+    // softened policy's logit and probability times the optimistic policy's; the same of a teacher's, and their entropies.
+    float move[6+5];
+    UNROLL for (int j = 0; j < 6+5; ++j) move[j] = 0.f;
+    UNROLL for (int h = 0; h < 3; ++h)
+        for (int e = Entries[s*3+h]+tid, end = Entries[s*3+h+1]; e < end; e += 256) {
+            const float *l = Spatial+Cell[e]*OUTPUTS, q = Prob[e];
+            move[h] += q*l[h];
+            if (h == 0) {
+                const float r = fourth_root(q);
+                move[3] += r, move[4] += r*l[SOFT], move[5] += q*l[OPTIMISTIC];
+            }
+        }
+#if LESSON
+    if (tid < KEPT) {
+        const float *l = Spatial+TaughtCell[s*KEPT+tid]*OUTPUTS, q = TaughtProb[s*KEPT+tid], r = softened(q);
+        move[6] = q*l[POLICY], move[7] = entropy(q), move[8] = r, move[9] = r*l[SOFT], move[10] = entropy(r);
+    }
+#endif
+    UNROLL for (int j = 0; j < 6+5*LESSON; ++j) {
+        move[j] = over_warp(move[j], false);
+        if (!lane) given[warp][j] = move[j];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float part[PARTS][2], norm[POLICIES], weight[POLICIES], against[POLICIES], rest[POLICIES], d_value[5];    // pull: loss weights
+        UNROLL for (int j = 0; j < OUTPUTS; ++j) { sum[j] = 0.f; UNROLL for (int i = 0; i < 8; ++i) sum[j] += sums[i][j]; }
+        UNROLL for (int j = 0; j < 6+5*LESSON; ++j) { move[j] = 0.f; UNROLL for (int i = 0; i < 8; ++i) move[j] += given[i][j]; }
+        UNROLL for (int i = 0; i < PARTS; ++i) part[i][0] = part[i][1] = 0.f;
+        const float policy_scale = Weights[s*3], value_scale = Weights[s*3+1], taught = Weights[s*3+2];
+
+        const float *x = Value+s*5, finished = t.value_weight[0];
+        const bool searched = t.value_weight[1] > .99f;
+        float result = t.value[0];
+        if (t.value_weight[3] > .3f) result += settings.bootstrap*(t.value[3]-result);
+        if (searched) result = t.value[1]+(1.f-settings.own)*finished*(result-t.value[1]);
+        UNROLL for (int i = 0; i < 4; ++i) {
+            const float target = i ? t.value[i] : result, w = value_scale*(i ? t.value_weight[i] : fmaxf(finished, searched ? 1.f : 0.f));
+            const int kind = i ? AVERAGES : VALUE;
+            part[kind][0] += w*binary(x[i], target), part[kind][1] += w;
+            d_value[i] = scale[kind]*w*(sigmoid(x[i])-target);
+        }
+        const float excess = t.value[1]-sigmoid(x[1]), doubt = softplus(x[4]), off = doubt-excess*excess, w = value_scale*t.value_weight[1];
+        part[DOUBT][0] = w*(fabsf(off) <= .4f ? .5f*off*off : .4f*(fabsf(off)-.2f)), part[DOUBT][1] = w;    // Huber's loss
+        d_value[4] = scale[DOUBT]*w*fminf(fmaxf(off, -.4f), .4f)*sigmoid(x[4]);
+        const float hope = sigmoid((excess/sqrtf(doubt+1e-3f)-1.5f)*3.f)*t.value_weight[1];
+
+        const float root = fourth_root(t.far[0]), mass = fmaxf(root+move[3], 1e-9f);
+        weight[POLICY] = weight[SOFT] = t.weight[0]*policy_scale, weight[OPTIMISTIC] = weight[POLICY]*hope;
+        weight[PARTNER] = t.weight[1], weight[REPLY] = t.weight[2];
+        against[POLICY] = move[0], against[PARTNER] = move[1], against[REPLY] = move[2], against[SOFT] = move[4]/mass, against[OPTIMISTIC] = move[5];
+        rest[POLICY] = rest[OPTIMISTIC] = t.far[0], rest[PARTNER] = t.far[1], rest[REPLY] = t.far[2], rest[SOFT] = root/mass;
+        softness[0] = 1.f/mass;
+        UNROLL for (int j = 0; j < POLICIES; ++j) {
+            norm[j] = top[j]+logf(fmaxf(sum[j]+(outside ? expf(far[j]-top[j]) : 0.f), 1e-30f));
+            part[j][0] = weight[j]*(norm[j]-against[j]-(rest[j] > 0.f ? (outside ? far[j] : -1e9f)*rest[j] : 0.f)), part[j][1] = weight[j];
+            pull[j] = scale[j]*weight[j], normaliser[j] = norm[j];
+            DFar[s*POLICIES+j] = outside ? pull[j]*(expf(far[j]-norm[j])-rest[j]) : 0.f;
+        }
+#if LESSON
+        // Divergences from the teacher. The entropy of r/m is (that of r)/m + log(m) times the sum of r over m.
+        const float beyond = outside ? TaughtFar[s] : 0.f, r = softened(beyond), m = fmaxf(r+move[8], 1e-9f);
+        softness[1] = 1.f/m;
+        const float cross[2] = {norm[POLICY]-move[6]-far[POLICY]*beyond-entropy(beyond)-move[7],
+                                norm[SOFT]-(move[9]+far[SOFT]*r+entropy(r)+move[10])/m-logf(m)*(r+move[8])/m};
+        UNROLL for (int i = 0; i < 2; ++i) {
+            const int j = i ? SOFT : POLICY, kind = i ? TEACHER_SOFT : TEACHER;
+            part[kind][0] = taught*cross[i], part[kind][1] = taught;
+            if (outside) DFar[s*POLICIES+j] += scale[kind]*taught*(expf(far[j]-norm[j])-(i ? r/m : beyond));
+        }
+        const float judged = TaughtValue[s];
+        part[TEACHER_VALUE][0] = taught*(binary(x[0], judged)-entropy(judged)-entropy(1.f-judged)), part[TEACHER_VALUE][1] = taught;
+        d_value[0] += scale[TEACHER_VALUE]*taught*(sigmoid(x[0])-judged);
+#endif
+        UNROLL for (int k = 0; k < 6; ++k) {
+            const int kind = k < 4 ? OCCUPANCY : LINE_;
+            const float w = k < 4 ? t.known[k/2] : fabsf(winner);
+            part[kind][0] += w*sum[POLICIES+k]/100.f, part[kind][1] += w;
+        }
+        UNROLL for (int i = 0; i < 5; ++i) DValue[s*5+i] = d_value[i];
+        float total = 0.f, *out = Parts+s*(PARTS+1)*2;
+        UNROLL for (int i = 0; i < PARTS; ++i) out[2*i] = part[i][0], out[2*i+1] = part[i][1], total += scale[i]*part[i][0];
+        out[2*PARTS] = total, out[2*PARTS+1] = 0.f;
+    }
+    __syncthreads();
+
+    // The policies' gradients: their weight times what the softmax gives a cell more than the target does.
+    float lesson[2] = {0.f, 0.f}, norm[POLICIES], weight[POLICIES];
+#if LESSON
+    lesson[0] = scale[TEACHER]*Weights[s*3+2], lesson[1] = scale[TEACHER_SOFT]*Weights[s*3+2];
+#endif
+    UNROLL for (int j = 0; j < POLICIES; ++j) norm[j] = normaliser[j], weight[j] = pull[j]+(j == POLICY ? lesson[0] : j == SOFT ? lesson[1] : 0.f);
+    for (int p = first; p < last; p += 256) {
+        const bool legal = Code[p] & LEGAL;
+        UNROLL for (int j = 0; j < POLICIES; ++j) DSpatial[p*OUTPUTS+j] = legal ? weight[j]*expf(Spatial[p*OUTPUTS+j]-norm[j]) : 0.f;
+    }
+    __syncthreads();
+    UNROLL for (int h = 0; h < 3; ++h)
+        for (int e = Entries[s*3+h]+tid, end = Entries[s*3+h+1]; e < end; e += 256) {
+            float *d = DSpatial+Cell[e]*OUTPUTS;
+            const float q = Prob[e];
+            atomicAdd(d+h, -pull[h]*q);    // a reply can hold the same cell twice
+            if (h == 0) d[SOFT] -= pull[SOFT]*softness[0]*fourth_root(q), d[OPTIMISTIC] -= pull[OPTIMISTIC]*q;
+        }
+#if LESSON
+    __syncthreads();
+    if (tid < KEPT) {
+        float *d = DSpatial+TaughtCell[s*KEPT+tid]*OUTPUTS;
+        const float q = TaughtProb[s*KEPT+tid];
+        if (q > 0.f) d[POLICY] -= lesson[0]*q, d[SOFT] -= lesson[1]*softness[1]*softened(q);
+    }
+#endif
+}
+#endif

@@ -68,6 +68,7 @@ TURN_MS = dict(GPU=dict(lightning=120, quick=150, standard=300, strong=480, deep
 # How a Bubble search spends its simulations (see `search`, docs/play.md), in slices of `quantum`. Up to `most` a stone they
 # all compare the position's best moves, and a visit knows nearly all before it. A larger search keeps a GPU busy: `views`
 # positions at once, root candidates drawn anew for each slice, a whole halving round in flight. A CPU gains nothing by it.
+# An engine seat spends more than `most` on whole turns that compete instead (`whole_turn`).
 FOCUSED = dict(most=dict(cuda=1024, cpu=65536), quantum=128, views=1, samples=8,
                tree=dict(BELOW, round_barrier=False, gumbel_scale=0.))
 WIDE = dict(quantum=32, views=8, samples=16, tree=dict(BELOW, round_barrier=True, gumbel_scale=1.))
@@ -522,7 +523,7 @@ class Watched:
 
 class Bubble:
     """One HexNet export on `device` with its evaluation cache: `evaluator` for single positions, `scheduler()` for the
-    hybrid scheduler's packed batches."""
+    hybrid scheduler's packed batches, `turns()` for searches in which whole turns compete."""
 
     def __init__(self, path, device):
         import hexnet
@@ -531,7 +532,7 @@ class Bubble:
         self.sha256 = digest(path)
         self.evaluator = hexnet.DenseEvaluator(hexnet.load_model(path), device, self.sha256, max_batch=16)
         self.cache = EvaluationCache(4096)
-        self.native = None
+        self.native = self.whole = None
 
     def scheduler(self):
         """The same weights for the hybrid scheduler's packed batches of up to 128 rows (see `search`); made on first
@@ -541,6 +542,21 @@ class Bubble:
             self.native = hexnet.DenseEvaluator(self.evaluator.model, self.evaluator.device, self.sha256, max_batch=128,
                                                 flat=True)
         return self.native
+
+    def turns(self, history, q_range_floor=0.):
+        """The turn_search.TurnSearch of this network, whose graphs any position can use; made on first use."""
+        from turn_search import TurnSearch
+        if self.whole is None or self.whole[0] != q_range_floor:
+            self.close()
+            self.whole = q_range_floor, TurnSearch(self.scheduler(), self.sha256, history, cache=self.cache,
+                                                   q_range_floor=q_range_floor)
+        return self.whole[1]
+
+    def close(self):
+        """Free the graphs of `turns`; the next call makes new ones."""
+        if self.whole is not None:
+            self.whole[1].close()
+            self.whole = None
 
 
 def verified(result):
@@ -1326,6 +1342,61 @@ def search(bubble, roots, proofs=None, watch=lambda n: None, live=None, stamps=F
     return results
 
 
+def whole_turn(bubble, history, simulations, watch=lambda n: None, live=None, end=None, q_range_floor=0.):
+    """A search in which whole turns compete (turn_search.TurnSearch): about `simulations` simulations, or fewer when
+    time.monotonic() reaches `end`. For each stone of the best turn a result as `search` returns it, for `TurnSearch.take`;
+    none when it found no turn. `watch` works as in `search`, `live(glimpse)` gets the turns' state whenever the better
+    ones go on."""
+    game = replay(history)
+    side, remaining = game.player, game.remaining
+    game.close()
+    launched, held = 0, False
+
+    def stopped(race):
+        nonlocal launched, held
+        rows = race.service.stats()['launched_rows']
+        if bool(watch(rows - launched)) != held:
+            held = not held
+            if held:
+                race.service.pause()
+            else:
+                race.service.resume()
+        launched = rows
+        return False
+
+    def show(race):
+        turn = race.best() or race.turns[0]
+        seen = whole_result(race, turn.stones, 0, turn.value)
+        live(dict(top=top_rows(seen['actions'], seen['policy'], seen['completed_q'], lead=turn.stones[0]),
+                  value=round((turn.value + 1) / 2, 4), completed=race.spent, refuted=0))
+    race = bubble.turns(history, q_range_floor).search(history, side, remaining, end=end, simulations=simulations,
+                                                       stopped=stopped, **(dict(publish=show) if live else {}))
+    return [whole_result(race, race.stones, i, race.value) for i in range(len(race.stones or []))]
+
+
+def whole_result(race, stones, placed, value):
+    """What `race` (turn_search.Race) says of the stone after the first `placed` of its turn `stones`, worth `value`, in the
+    shape of a `search` result. A stone's share of the policy is that of the simulations of its turns, and its value the
+    one of its turn that got furthest."""
+    import numpy as np
+    before, stone, won = set(map(tuple, stones[:placed])), tuple(stones[placed]), race.exact_winner == race.side
+    share, best = {stone: 1.} if won else {}, {}
+    for turn in () if won else race.turns:
+        cells = set(map(tuple, turn.stones))
+        if turn.simulations and cells >= before:
+            for cell in cells - before:
+                share[cell] = share.get(cell, 0.) + turn.simulations
+                if cell not in best or (turn.value > -1, turn.rung, turn.value) > best[cell]:
+                    best[cell] = turn.value > -1, turn.rung, turn.value
+    share.setdefault(stone, 1.)
+    policy = np.array(list(share.values())) / sum(share.values())
+    values = np.array([value if cell == stone else best[cell][2] for cell in share])
+    return dict(actions=np.array(list(share), np.int64), policy=policy, completed_q=values,
+                values=np.full(len(share), float(value)), node_value=float(value), action=list(stone),
+                exact_winner=race.exact_winner, proven=int(won), proof_plies=race.plies - placed if won else 0,
+                completed=0 if placed else race.spent)
+
+
 class TurnSearch:
     """One evaluation under way (see `evaluate`): the solver's findings, then a search per stone of the turn until
     the turn is complete. When the solver already gave the turn, its stones are played and each position of the turn
@@ -1494,7 +1565,7 @@ class TurnSearch:
 
 def evaluate(bubble, prover, history, simulations, solver_nodes, watch=lambda n: None, live=None, trees=None,
              solved=None, q_range_floor=0., known=None, solver_ms=0, package=None, proofs=None, stamps=False, ms=0,
-             placed=None):
+             placed=None, whole=False):
     """Bubble's turn from `history` and what it thinks of the position.
 
     Returns `moves` (the turn it plays), `value` (win probability of the side to move), `top` (five best first
@@ -1517,7 +1588,9 @@ def evaluate(bubble, prover, history, simulations, solver_nodes, watch=lambda n:
     plays the proven turn or, without a proof, searches as usual, and the result carries `prove`'s `solver`
     totals. `ms` (a budget in time) is the turn's clock: the first of
     two stones gets 60% of it, the last stone the rest, with `simulations` a ceiling per stone. `placed(moves)`
-    receives the turn's stones so far as each searched stone before the last is decided."""
+    receives the turn's stones so far as each searched stone before the last is decided. With `whole` more simulations a
+    stone than the device's FOCUSED['most'] go into one search of the whole turn (`whole_turn`), without a proof
+    frontier; a turn it does not find is searched a stone at a time."""
     from hybrid_scheduler import ProofWorkers
     end = time.monotonic() + ms / 1000 if ms else None
     game = replay(history)
@@ -1556,6 +1629,10 @@ def evaluate(bubble, prover, history, simulations, solver_nodes, watch=lambda n:
                           solved or solve(None, history, 0),
                           trees, q_range_floor, known)
         frontier = proofs if solver_nodes else None
+        if whole and turn.proof is None and simulations > FOCUSED['most'][bubble.evaluator.device.type]:
+            for result in whole_turn(bubble, turn.history, simulations * turn.local.remaining, watch, live, end, q_range_floor):
+                if not turn.finished():
+                    turn.take(result)
         while (asked := turn.request()) is not None:
             tree, count = asked
             if tree is None:
@@ -1692,7 +1769,7 @@ class Engines:
         if key not in self.bubbles:
             self.bubbles[key] = Bubble(path, device)
             while len(self.bubbles) > 3:
-                self.bubbles.popitem(last=False)
+                self.bubbles.popitem(last=False)[1].close()
         self.bubbles.move_to_end(key)
         return self.bubbles[key]
 
@@ -1748,7 +1825,7 @@ class Engines:
                          solved, floor, known, solver_ms=spent.get('solver_ms', 0) if solver else 0,
                          package=self.tactical_package, proofs=self.proof_workers() if refresh is None and build != 'none'
                          and (spent['simulations'] or spent.get('solver_ms')) else None,
-                         stamps=self.proof_stamps, ms=spent.get('ms', 0), placed=placed)
+                         stamps=self.proof_stamps, ms=spent.get('ms', 0), placed=placed, whole=line is not None and not keep)
         # A budget in time ends its root queries at its clock on purpose: that still counts as spending them.
         if not found.pop('solved') and not spent.get('ms'):
             spent = spent | dict(solver_nodes=0)
@@ -1923,6 +2000,8 @@ class Engines:
         if self.workers is not None:
             self.workers[0].close()
             self.workers = None
+        for bubble in self.bubbles.values():
+            bubble.close()
         self.bubbles.clear()
         for child in self.children.values():
             child.end()

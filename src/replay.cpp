@@ -51,9 +51,9 @@ struct Target {
     float value[4];           // win probability of the side to move: result, then averages over the given horizons
     float value_weight[4];
     float known[3];           // 1 when the board after 6 and after 20 placements is known; the winning line: +1 own, -1 opponent's
-    int32_t far_cells;        // legal cells outside the box
+    int32_t far_cells;        // legal cells that are not drawn
     int32_t remaining;        // placements left this turn
-    int32_t cells;            // height*width
+    int32_t cells;            // drawn cells
     int32_t x, y;             // the box's first cell in the request's symmetry
 };
 
@@ -82,11 +82,11 @@ struct Position {
     int64_t entries(int64_t p) const { return s.offset[p+1]-s.offset[p]; }
 };
 
-// Rows of cells within RADIUS of a stone, over the box of the stones plus RADIUS. The hex ball is the sum of the
-// segments 0..RADIUS along (1,0), (0,1) and (-1,1), shifted by (0,-RADIUS); each segment takes four doubling steps.
-void reach(std::vector<uint8_t> &grid, std::vector<uint8_t> &line, int height, int width) {
-    for (int covered = 1, k; covered <= RADIUS; covered += k) {
-        k = std::min(covered, RADIUS+1-covered);
+// Rows of cells within `radius` of a stone, over a box that reaches at least as far beyond the stones. The hex ball is the sum
+// of the segments 0..radius along (1,0), (0,1) and (-1,1), shifted by (0,-radius); each segment takes a few doubling steps.
+void reach(std::vector<uint8_t> &grid, std::vector<uint8_t> &line, int height, int width, int radius = RADIUS) {
+    for (int covered = 1, k; covered <= radius; covered += k) {
+        k = std::min(covered, radius+1-covered);
         for (int y = 0; y < height; ++y) {
             uint8_t *row = &grid[size_t(y)*width];
             std::memcpy(line.data(), row, width);
@@ -94,8 +94,8 @@ void reach(std::vector<uint8_t> &grid, std::vector<uint8_t> &line, int height, i
         }
     }
     for (int dx = 0; dx <= 1; ++dx)
-        for (int covered = 1, k; covered <= RADIUS; covered += k) {
-            k = std::min(covered, RADIUS+1-covered);
+        for (int covered = 1, k; covered <= radius; covered += k) {
+            k = std::min(covered, radius+1-covered);
             for (int y = height-1; y >= k; --y) {
                 uint8_t *row = &grid[size_t(y)*width];
                 const uint8_t *from = &grid[size_t(y-k)*width]+dx*k;
@@ -211,21 +211,22 @@ API void hxr_tighten(const Store *s, Request *requests, int n, const int32_t *sy
     }
 }
 
-// Renders request i into codes and when from cell first[i] on, (height+1) rows of stride[i] cells; everything outside the
-// box is zero. when = u - t + 1 (at most 255) for a cell that placement u of the game's rest fills, 0 for the others.
+// Renders request i into codes and when from cell first[i] on, (height+1) rows of stride[i] cells. Everything outside the
+// box and, with `near`, every cell more than `margin` steps from all stones is not drawn: it is zero in both. when = u - t + 1
+// (at most 255) for a drawn cell that placement u of the game's rest fills, 0 for the others.
 // Its entries of head h go to entry_cell (index into codes) and entry_prob from entry[3*i+h] on; unused places get
 // probability 0. decay[k] weighs successive search values of the k-th temporal average.
-API void hxr_render(const Store *s, const Request *requests, int n, const int32_t *symmetries, int margin, const int64_t *first,
+API void hxr_render(const Store *s, const Request *requests, int n, const int32_t *symmetries, int margin, int near, const int64_t *first,
                     const int32_t *stride, const int64_t *entry, const float *decay, uint8_t *codes, uint8_t *when,
                     int64_t *entry_cell, float *entry_prob, Target *targets) {
-    std::vector<uint8_t> grid, line;
+    std::vector<uint8_t> grid, line, close;    // legal cells and the stones; drawn cells
     for (int i = 0; i < n; ++i) {
         const Position b(*s, requests[i], symmetries, margin);
         const int64_t t = b.t, T = b.end-b.first, p = requests[i].ply;
         const int me = player_at(t), remaining = remaining_at(t), w = stride[i], winner = s->winner[requests[i].game];
         Target &out = targets[i];
         std::memset(&out, 0, sizeof out);
-        out.remaining = remaining, out.cells = b.height*b.width, out.x = b.x0, out.y = b.y0;
+        out.remaining = remaining, out.x = b.x0, out.y = b.y0;
         uint8_t *code = codes+first[i], *later = when+first[i];
         std::memset(code, 0, size_t(b.height+1)*w), std::memset(later, 0, size_t(b.height+1)*w);
         const auto inside = [&](int x, int y) { return x >= b.x0 && x < b.x0+b.width && y >= b.y0 && y < b.y0+b.height; };
@@ -233,7 +234,7 @@ API void hxr_render(const Store *s, const Request *requests, int n, const int32_
 
         // Legal cells over the stones' box plus RADIUS; the drawn box lies `inset` cells inside it.
         const int inset = RADIUS-margin, W = b.width+2*inset, H = b.height+2*inset;
-        grid.assign(size_t(W)*H, 0), line.resize(W);
+        grid.assign(size_t(W)*H, 0), line.resize(W), close.assign(size_t(b.height)*b.width, !near);
         const uint8_t base = CROP | (remaining == 2 ? TWO : 0);
         for (int y = 0; y < b.height; ++y) std::memset(code+size_t(y)*w, base, b.width);
         for (int64_t u = 0; u < T; ++u) {
@@ -244,6 +245,7 @@ API void hxr_render(const Store *s, const Request *requests, int n, const int32_
                 continue;
             }
             grid[size_t(y-b.y0+inset-RADIUS)*W+(x-b.x0+inset)] = 1;
+            if (near) close[size_t(y-b.y0-margin)*b.width+(x-b.x0)] = 1;
             uint8_t &c = code[index(x, y)];
             c |= player_at(u) == me ? OWN : OPPONENT;
             const int64_t turn = remaining == 2 || !t ? t : t-1;    // the first ply of this turn
@@ -251,13 +253,16 @@ API void hxr_render(const Store *s, const Request *requests, int n, const int32_
             else if (u >= turn-2) c |= PREVIOUS;
         }
         reach(grid, line, H, W);
+        if (near) reach(close, line, b.height, b.width, margin);
         int total = 0, drawn = 0;
         for (uint8_t g : grid) total += g;
+        for (uint8_t c : close) out.cells += c;
         for (int y = 0; y < b.height; ++y)
             for (int x = 0; x < b.width; ++x) {
-                const uint8_t g = grid[size_t(y+inset)*W+x+inset];
+                const uint8_t g = grid[size_t(y+inset)*W+x+inset] & close[size_t(y)*b.width+x];
                 drawn += g;
                 uint8_t &c = code[size_t(y)*w+x];
+                if (!close[size_t(y)*b.width+x]) c = later[size_t(y)*w+x] = 0;
                 if (g && !(c & (OWN | OPPONENT))) c |= LEGAL;
             }
         out.far_cells = total-drawn;    // every stone lies in the box, so both counts hold all of them
@@ -267,7 +272,7 @@ API void hxr_render(const Store *s, const Request *requests, int n, const int32_
             const int16_t cell[2] = {int16_t(c.first), int16_t(c.second)};
             int x, y;
             b.place(cell, x, y);
-            if (inside(x, y)) code[index(x, y)] |= LINE;
+            if (inside(x, y) && code[index(x, y)]) code[index(x, y)] |= LINE;
         }
         const bool finished = !line_cells.empty();    // otherwise the game was adjudicated or capped before its end
         out.known[0] = finished || t+6 <= T, out.known[1] = finished || t+20 <= T;
@@ -282,7 +287,7 @@ API void hxr_render(const Store *s, const Request *requests, int n, const int32_
                 const bool drawn_here = inside(x, y) && code[index(x, y)] & LEGAL;
                 entry_cell[at] = drawn_here ? int64_t(first[i]+index(x, y)) : first[i];
                 entry_prob[at++] = drawn_here ? mass : 0.f;
-                if (!drawn_here && !inside(x, y)) out.far[head] += mass;    // an occupied cell cannot be a target: drop it
+                if (!inside(x, y) || !(code[index(x, y)] & CROP)) out.far[head] += mass;    // an occupied cell cannot be a target: drop it
             };
             if (b.entries(q))
                 for (int64_t e = s->offset[q]; e < s->offset[q+1]; ++e) put(s->cell+2*e, s->prob[e]*share);

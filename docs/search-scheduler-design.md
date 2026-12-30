@@ -16,7 +16,10 @@ of that question.
 The hybrid scheduler runs search in native graph owners and network batches on the GPU; analysis on the Play page
 adds a proof frontier on CPU workers.
 Self-play runs it by default (`ActorSettings.hybrid_scheduler`), and so do every searching timed Bubble turn
-(`timed_engine.hybrid_turn`) and every Bubble search of the Play page (`play.search`, docs/play.md). With the actor setting off, the Python-coordinated search of `python/neural_search.py`
+(`timed_engine.whole_turn` and `hybrid_turn`) and every Bubble search of the Play page (`play.search` and
+`whole_turn`, docs/play.md). A clocked game on a GPU fills the batches with whole turns that compete: each has a game
+graph of its own, and twelve owners search them at once (`python/turn_search.py`,
+[time-controls.md](time-controls.md#a-clocked-turn)). With the actor setting off, the Python-coordinated search of `python/neural_search.py`
 and `python/dense_selfplay.py` runs instead; the evaluator's games (`dense_eval.MatchGame`) always run on that search.
 
 | Area | Current implementation | Delivery |

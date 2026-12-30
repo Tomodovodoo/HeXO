@@ -1,6 +1,7 @@
 """Persistent native placement-tree search with batched neural leaf evaluation."""
 import ctypes as C
 from collections import OrderedDict
+from typing import NamedTuple
 import time
 import numpy as np
 from hexo import Game, library
@@ -38,11 +39,13 @@ bind('hxg_puct', C.c_int, ptr, C.c_double)
 bind('hxg_urgency', C.c_int, ptr, C.c_double)
 bind('hxg_threat_nodes', C.c_int, ptr, C.c_double)
 bind('hxg_forced_line', C.c_int, ptr, C.c_int, C.c_int, C.c_int, ptr)
+bind('hxg_threats', C.c_int, ptr, C.c_int, ptr, ptr, ptr, C.c_int)
 bind('hxg_root_noise', C.c_int, ptr, C.c_double)
 bind('hxg_root_concentration', C.c_int, ptr, C.c_double)
 bind('hxg_root_temperature', C.c_int, ptr, C.c_double)
 bind('hxg_round_barrier', C.c_int, ptr, C.c_int)
 bind('hxg_round_overlap', C.c_int, ptr, C.c_int)
+bind('hxg_in_flight', C.c_int, ptr, C.c_int)
 bind('hxg_census', C.c_int, ptr, ptr)
 bind('hxg_exact', C.c_int, ptr)
 bind('hxg_distance', C.c_int, ptr)
@@ -77,7 +80,7 @@ PV_DROP = .05       # completed-Q fall (value units, -1 to 1) of the chosen ston
 # How a tree searches (see NeuralSearch): each setting with its native setter.
 SETTINGS = {name: getattr(native, 'hxg_'+name) for name in (
     'q_range_floor', 'gumbel_scale', 'puct', 'urgency', 'threat_nodes', 'root_noise', 'root_concentration',
-    'root_temperature', 'round_barrier', 'round_overlap')}
+    'root_temperature', 'round_barrier', 'round_overlap', 'in_flight')}
 
 def checked(ok):
     if not ok:
@@ -134,8 +137,9 @@ class NeuralSearch:
     payload/index byte allowance (at least 64 KiB); it does not bound allocator residency or the active graph.
     `archive_forward` releases opposite-colour conflicts with the primary played board at safe owner points;
     leave it false when retaining analysis for undo. `round_barrier` keeps sampled root candidates fixed
-    within each halving round while permitting concurrent work across visit layers; default false. `settings` are
-    those named above and `round_overlap`, as `configure` takes them."""
+    within each halving round while permitting concurrent work across visit layers; default false. `in_flight` n > 0 then
+    leaves at most n evaluations of a search pending, so that later simulations know more of the earlier ones. `settings`
+    are those named above and `round_overlap`, as `configure` takes them."""
     def __init__(self, evaluator, model_version, history=(), seed=0, cache=None,
                  tactics=False, proof_solver=None, proof_ms=100, graph=False, limit=None, archive_bytes=0,
                  archive_forward=False, **settings):
@@ -526,6 +530,29 @@ def forced_line(history, winner, plies):
     count = native.hxg_forced_line(stones.ctypes.data, len(stones), winner, plies, out.ctypes.data)
     checked(count >= 0)
     return [tuple(map(int, cell)) for cell in out[:count]]
+
+
+class Threats(NamedTuple):
+    """What the threat solver found (see `threats`)."""
+    winner: int     # the side that wins by force, or -1
+    plies: int      # placements until the game is over then
+    turn: list      # the stones of that side's turn, when it is to move
+    refuted: int    # against a threat, the placements within which a turn without a cell of `keep` loses; else 0
+    keep: list
+    nodes: int      # what the search cost
+
+
+def threats(history, attack=0, threat=0, defence=0):
+    """Asks the threat solver about nothing but the open position `history` (docs/threat-solver.md): with `attack` nodes for
+    a win of the side to move, `threat` nodes for the opponent's should that side pass, and `defence` for trying defences.
+    Other threads go on meanwhile."""
+    stones, budget = np.asarray(history, np.int64).reshape(-1, 2), np.array([attack, threat, defence], np.uint32)
+    out, keep = np.zeros(9, np.int64), np.empty((4096, 2), np.int64)
+    count = native.hxg_threats(stones.ctypes.data, len(stones), budget.ctypes.data, out.ctypes.data, keep.ctypes.data,
+                               len(keep))
+    checked(count >= 0)
+    return Threats(int(out[0]), int(out[1]), out[3:3+2*out[2]].reshape(-1, 2).tolist(), int(out[7]), keep[:count].tolist(),
+                   int(out[8]))
 
 
 def player_of(length):

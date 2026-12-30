@@ -142,17 +142,29 @@ class Network(unittest.TestCase):
             net = hexnet2.grow(hexnet2.convert(random_hexnet()), full_strip(self.planes), channels, 5, pools=(3,), **heads)
             for name, value in net.named_parameters():    # what growth leaves at zero
                 value.data += torch.randn_like(value)*.01
+            net.value.weight.data[4] *= 30    # doubts far enough apart to tell the rows by them
             return net
-        small = grow(64, policy_hidden=16, value_hidden=32)
-        for net, device, tolerance in ((small, 'cpu', 1e-4), (small, 'cuda', .03), (grow(96, policy_hidden=32, value_hidden=128), 'cuda', .03),
-                                       (grow(96, policy_hidden=64, value_hidden=256), 'cuda', .03))[:1 if not torch.cuda.is_available() else None]:
-            evaluator = hexnet.DenseEvaluator(net.set_kernels('fused' if device == 'cuda' else 'reference'), device, flat=net is not small)
+        small, near = (grow(64, policy_hidden=16, value_hidden=32, near=near) for near in (False, True))
+        cases = [(small, 'cpu', None, 1e-4), (near, 'cpu', None, 1e-4)]
+        if torch.cuda.is_available():
+            import hexnet_flat
+            import hexnet_solo
+            wide = [grow(96, policy_hidden=p, value_hidden=v) for p, v in ((32, 128), (64, 256))]
+            cases += [(small, 'cuda', None, .03), (near, 'cuda', None, .03)]
+            cases += [(net, 'cuda', engine, tolerance) for net in wide for engine, tolerance in ((hexnet_flat, .03), (hexnet_solo, .15))]
+            cases += [(grow(96, policy_hidden=32, value_hidden=128, near=True), 'cuda', hexnet_solo, .15)]    # 8-bit convolutions
+        for net, device, engine, tolerance in cases:
+            evaluator = hexnet.DenseEvaluator(net.set_kernels('fused' if device == 'cuda' else 'reference'), device)
+            if engine:
+                self.assertTrue(engine.available(net, device))
+                evaluator.flat = engine.Engine(evaluator.model, device)
+                self.addCleanup(evaluator.flat.close)
             evaluator.free = []
             for _ in range(2):    # a second batch reuses the buffers
                 rows = native_dense.PackedRows([t.ptr for t in trees], requests, rectangular=True)
                 self.addCleanup(rows.close)
                 flight = native_dense.submit(evaluator, rows)
-                self.assertEqual(isinstance(flight, native_dense.Forward), net is small)
+                self.assertEqual(isinstance(flight, native_dense.Forward), engine is None)
                 outputs, doubts = flight.collect().outputs(), rows.doubts()
             offsets = np.ctypeslib.as_array(C.cast(outputs[0], C.POINTER(C.c_int64)), shape=(len(trees)+1,))
             logits, values = (np.ctypeslib.as_array(C.cast(outputs[i], C.POINTER(C.c_double)), shape=(int(offsets[-1]),)) for i in (2, 3))
@@ -162,8 +174,8 @@ class Network(unittest.TestCase):
                 np.testing.assert_allclose(values[a:b], w['q'], rtol=0, atol=tolerance)
                 with torch.no_grad():
                     strip, _, _ = net.strip(torch.from_numpy(hexcrop.encode(h, rectangular=True).planes)[None])
-                    self.assertAlmostEqual(doubt, float(F.softplus(net.heads(strip)['value'][0, 4])), delta=tolerance/10)
-            self.assertGreater(np.ptp(doubts), tolerance/2)
+                    self.assertAlmostEqual(doubt, float(F.softplus(net.heads(strip)['value'][0, 4])), delta=tolerance if device == 'cpu' else .15)
+            self.assertGreater(np.ptp(doubts), .06)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
     def test_kernels_match_the_reference(self):
@@ -246,7 +258,7 @@ class Data(unittest.TestCase):
         rows = rng.choice(store.rows(), 120, replace=False)
         symmetry = rng.integers(0, 12, len(rows))
         seen = 0
-        for b in store.render(rows, symmetry, max_cells=9000, min_cells=2000):
+        for near, b in [(near, b) for near in (False, True) for b in store.render(rows, symmetry, max_cells=9000, min_cells=2000, near=near)]:
             top = np.concatenate(([0], np.cumsum(b.heights)))
             for j, i in enumerate(b.index):
                 game = store.games(rows[i:i+1])[0]
@@ -258,14 +270,17 @@ class Data(unittest.TestCase):
                 codes = b.codes.reshape(-1, b.width)[top[j]:top[j+1]]
                 when = b.when.reshape(-1, b.width)[top[j]:top[j+1]]
                 h, w = want.shape
+                drawn = hexstrip.near(torch.from_numpy(want & 3 != 0)[None], 5)[0].numpy() | (not near)
                 self.assertEqual(h+1, b.heights[j])
-                np.testing.assert_array_equal(codes[:h, :w] & 127, want)
+                np.testing.assert_array_equal(codes[:h, :w] & 127, want*drawn)
                 self.assertFalse(codes[h:].any() or codes[:, w:].any())
 
                 def place(cells):
                     xy = np.asarray(cells).reshape(-1, 2) @ hexcrop.SYMMETRIES[s.symmetry]+np.array(s.offset[2:])-s.offset[:2]
                     xy -= (x.start, y.start)
-                    return xy, (xy >= 0).all(1) & (xy < (w, h)).all(1)
+                    inside = (xy >= 0).all(1) & (xy < (w, h)).all(1)
+                    inside[inside] = drawn[xy[inside, 1], xy[inside, 0]]
+                    return xy, inside
                 target = b.targets[j]
                 self.assertEqual(target['far_cells'], (~place(s.actions)[1]).sum())
                 filled = np.zeros_like(when)
@@ -294,7 +309,7 @@ class Data(unittest.TestCase):
                     if known > .01:
                         self.assertAlmostEqual(float(target['value'][k+1]), total/known, delta=3e-3/known)
                 seen += 1
-        self.assertEqual(seen, len(rows))
+        self.assertEqual(seen, 2*len(rows))
 
     def test_games_of_sixs_tool(self):
         moves = [[0, 0], [1, 0], [2, 0], [0, 1], [0, 2], [3, 0], [4, 0], [0, 3]]
@@ -353,7 +368,7 @@ class Data(unittest.TestCase):
         np.testing.assert_array_equal(strip_learn.Part('*', 1., None, teacher=1.).rows(self.store, 0., lessons=lessons), rows)
         symmetry, weights = strip_learn.symmetries(self.store, rows, rng), np.ones((len(rows), 4), np.float32)
         views = strip_lessons.orientations(self.store, rows)
-        for boards in strip_learn.render(self.store, rows, symmetry, weights, 4, 9000, lessons=lessons).boards:
+        for boards in strip_learn.render(self.store, rows, symmetry, weights, hexnet2.Config(), 9000, lessons=lessons).boards:
             b = strip_learn.Batch(boards, weights, 'cpu')
             (got, rest, value), top = b.lesson, np.concatenate(([0], np.cumsum(boards.heights)))
             got = got.view(-1, boards.width)
@@ -394,6 +409,17 @@ class Data(unittest.TestCase):
         n = len(rows.rows)
         np.testing.assert_array_equal(np.sort(rows.take(n, n)), rows.rows)
         np.testing.assert_array_equal(rows.take(0, 3*n)[n-4:n+9], strip_learn.Epochs(self.store, part, .0, (3, 0)).take(n-4, 13))
+
+    def test_epochs_repeat_surprising_positions(self):
+        part, store = strip_learn.Part('first', 1.), self.store
+        rows, epochs = part.rows(store, .0), strip_learn.Epochs(store, part, .0, (3, 0), surprise=.5)
+        want = strip_learn.emphasis(store, rows, .5)
+        game, surprise = store.games(rows), store.surprise[rows]
+        for g in np.unique(game):    # half of a game's weight is even, half follows the surprise
+            np.testing.assert_allclose(want[game == g], .5+.5*surprise[game == g]/surprise[game == g].mean(), rtol=1e-5)
+        got = np.array([np.bincount(np.searchsorted(rows, epochs.take(k*len(rows), len(rows))), minlength=len(rows)) for k in range(200)])
+        self.assertLess(np.abs(got-want).max(), 1+1e-6)
+        np.testing.assert_allclose(got.mean(0), want, atol=.2)
 
     def test_newest_positions_of_a_part(self):
         everything, newest = strip_learn.Part('*', 1., None), strip_learn.Part('*', 1., None, newest=50)
@@ -449,6 +475,40 @@ class Data(unittest.TestCase):
             for name, (total, _) in stats.items():
                 self.assertAlmostEqual(float(total), want[name], delta=1e-3*max(1, abs(want[name])), msg=name)
 
+    @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
+    def test_kernel_computes_the_objective_and_its_gradients(self):
+        rng, rows = np.random.default_rng(6), self.store.rows()[::9]
+        weights, settings = rng.random((len(rows), 3)).astype(np.float32), strip_learn.Settings('')
+
+        def judge(boards):    # made-up lessons of a teacher
+            first, target = np.concatenate(([0], np.cumsum(boards.heights)*boards.width)), boards.targets
+            cell, prob = np.zeros((len(target), 64), np.int64), np.zeros((len(target), 65), np.float32)
+            for j in range(len(target)):
+                legal = first[j]+np.flatnonzero(boards.codes[first[j]:first[j+1]] & 4)
+                n = min(len(legal), int(rng.integers(1, 65)))
+                cell[j, :n], prob[j, :n] = rng.choice(legal, n, replace=False), rng.dirichlet(np.full(n, .2))
+                prob[j, 64] = .1*(target['far_cells'][j] > 0)
+            prob /= prob.sum(1, keepdims=True)
+            boards.lesson = cell, prob[:, :64], prob[:, 64], rng.random(len(target)).astype(np.float32)
+        torch.manual_seed(1)
+        for taught in (False, True):
+            for boards in self.store.render(rows, np.zeros(len(rows), int), margin=2, min_cells=0):
+                if taught:
+                    judge(boards)
+                results, made = [], None
+                for device in ('cpu', 'cuda'):
+                    b = strip_learn.Batch(boards, weights, device)
+                    made = made or random_heads(b)
+                    out = {k: v.detach().to(device).requires_grad_() for k, v in made.items()}
+                    loss, stats = strip_learn.objective(out, b, settings)
+                    (loss/7).backward()
+                    results.append((loss.detach().cpu(), {k: torch.stack(tuple(v)).cpu() for k, v in stats.items()}, {k: v.grad.cpu() for k, v in out.items()}))
+                (loss, stats, grads), (got, sums, slopes) = results
+                self.assertEqual(stats.keys(), sums.keys())
+                torch.testing.assert_close(got, loss, rtol=1e-5, atol=1e-4)
+                for want, have in [(stats[k], sums[k]) for k in stats]+[(grads[k], slopes[k]) for k in grads]:
+                    torch.testing.assert_close(have, want, rtol=1e-4, atol=1e-5*max(1., float(want.abs().max())))
+
 
 class Live(unittest.TestCase):
     def test_a_run_trains_on_its_new_games_and_exports_what_actors_play(self):
@@ -484,6 +544,8 @@ class Live(unittest.TestCase):
             self.assertEqual((state['begin'], state['over']), (11, 0.))    # two phases made a cycle
             self.assertEqual(replay.Store(run/'strip'/'store').meta['count']['game'], 6)    # only the shard of later, and once
             self.assertEqual(json.loads((run/'learner-status-strip.json').read_text())['stage'], 'idle')
+            if torch.cuda.is_available():    # without a number it is the current one
+                strip_learn.Learner(run/'strip', 'cuda')
 
 
 if __name__ == '__main__':

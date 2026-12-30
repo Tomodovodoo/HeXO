@@ -1213,8 +1213,38 @@ def pointwise_model(config):
 
 
 class FlatEngineTests(unittest.TestCase):
+    def test_settled_bytes_make_up_for_each_others_errors(self):
+        import hexnet_solo
+        rng = np.random.default_rng(5)
+        weight, reach = rng.normal(size=(48, 7, 32)), rng.uniform(1, 4, 32)
+        # Inputs that move together, as activations do, most of them with a mean far from zero.
+        inputs = np.maximum(0, rng.normal(size=(4000, 8)) @ rng.normal(size=(8, 224))+rng.normal(1, 1, 224))
+        inputs = np.minimum(inputs/inputs.max(0)*np.tile(reach, 7), np.tile(reach, 7))
+        matrix, gain = hexnet_solo.settle(weight, reach, inputs.T @ inputs/len(inputs))
+        self.assertEqual((matrix.dtype, matrix.shape, gain.shape), (np.int8, (224, 48), (48,)))
+        wanted, scaled = inputs @ weight.reshape(48, 224).T, inputs*np.tile(255/reach, 7)
+        nearest = np.rint(weight.reshape(48, 224).T*np.tile(reach/255, 7)[:, None]/gain)
+        errors = [np.sqrt(((scaled @ m*gain-wanted)**2).mean()) for m in (matrix.astype(float), nearest)]
+        self.assertLess(errors[0], errors[1]/3)
+        self.assertLess(255*np.abs(np.minimum(matrix.astype(int), 0)).sum(0).max(), hexnet_solo.LIMIT)
+        # Small weights beside a large one keep their sums within the limit.
+        matrix, gain = hexnet_solo.settle(np.full((8, 7, 96), .9), np.ones(96), np.eye(672))
+        self.assertLess(255*int(matrix.astype(int).sum(0).max()), hexnet_solo.LIMIT)
+        np.testing.assert_allclose(matrix.astype(int).sum(0)*gain*255, 672*.9, rtol=.01)
+
+    def test_byte_fragments_follow_the_tensor_cores_layout(self):
+        import hexnet_solo
+        matrix = np.random.default_rng(6).integers(-127, 128, (64, 96)).astype(np.int8)
+        fragments = hexnet_solo.byte_fragments(matrix)
+        self.assertEqual(fragments.shape, (2, 2, 3, 32, 2, 8))
+        for half, k, pair, lane, tile, i in np.random.default_rng(7).integers(0, fragments.shape, (200, 6)):
+            # PTX ISA, matrix fragments of mma.m16n8k32: B's row and column of the i-th byte that a lane holds.
+            row, column = lane % 4*4+i % 4+16*(i >= 4), lane//4
+            self.assertEqual(fragments[half, k, pair, lane, tile, i], matrix[32*k+row, 48*half+16*pair+8*tile+column])
+
     def test_networks_and_devices_without_its_kernels_use_the_modules(self):
         import hexnet_flat
+        import hexnet_solo
         wide, narrow = hexnet.HexNet(hexnet.HexNetConfig(blocks=1)), hexnet.HexNet(TINY)
         self.assertEqual((hexnet_flat.supports(wide), hexnet_flat.supports(narrow)), (True, False))
         self.assertIsNone(hexnet.DenseEvaluator(wide, 'cpu', flat=True).flat)
@@ -1222,8 +1252,9 @@ class FlatEngineTests(unittest.TestCase):
              unittest.mock.patch.object(torch.cuda, 'get_device_capability', return_value=(8, 6)):
             self.assertFalse(hexnet_flat.available(narrow, 'cuda'))
             kernels.assert_not_called()
-            with self.assertWarnsRegex(RuntimeWarning, 'no compiler'):
-                self.assertFalse(hexnet_flat.available(wide, 'cuda'))
+            for engine in (hexnet_flat, hexnet_solo):
+                with self.assertWarnsRegex(RuntimeWarning, 'no compiler'):
+                    self.assertFalse(engine.available(wide, 'cuda'))
 
 
 @unittest.skipUnless(os.environ.get('HEXO_TEST_CUDA') == '1', 'explicit, bounded GPU run only')
@@ -1258,13 +1289,15 @@ class FusedCudaTests(unittest.TestCase):
             torch.testing.assert_close(actual, expected, atol=.005, rtol=.005)
             self.assertEqual(float(actual[0].abs().max()), 0.)
 
-    def test_flat_engine_evaluates_mixed_crops_like_the_network(self):
+    def test_engines_evaluate_mixed_crops_like_the_network(self):
+        import hexnet_flat
+        import hexnet_solo
         import native_dense
         torch.manual_seed(3072)
         model = hexnet.HexNet(hexnet.HexNetConfig(blocks=3, pool_every=2)).eval()
         exact = hexnet.DenseEvaluator(model, 'cpu', 'exact')
-        evaluator = hexnet.DenseEvaluator(model, 'cuda', 'flat', flat=True)
-        self.addCleanup(evaluator.flat.close)
+        evaluator = hexnet.DenseEvaluator(model, 'cuda', 'engine')
+
         def check(histories, flight, tolerance):
             rows = flight.collect()
             for (logits, values), wanted in zip(packed_outputs(rows), exact.evaluate(histories)):
@@ -1273,18 +1306,23 @@ class FusedCudaTests(unittest.TestCase):
             self.assertFalse(rows.doubts().any())    # HexNet does not give one
         # Crops of one cell, a few hundred and several thousand cells share a pass.
         mixed = [[], [(0, 0)], line_history(9, 4), [], line_history(3), *POSITIONS[4:40]]
-        flights = [evaluator.flat.submit(packed_rows(self, h)) for h in (mixed, mixed[:1], mixed[::-1])]
-        self.assertNotIn(None, flights)
-        flights.pop(1).close()                      # abandoned: its slot is free again
-        for histories, flight in zip((mixed, mixed[::-1]), flights):
-            check(histories, flight, .01)
-        self.assertGreater(evaluator.flat.stats()['cells'], 0)
-        # A crop too wide for the kernels' shared memory sends its batch to the network's own modules.
         wide = [line_history(26), *mixed[:3]]
-        self.assertIsNone(evaluator.flat.submit(packed_rows(self, wide)))
-        flight = native_dense.submit(evaluator, packed_rows(self, wide))
-        self.assertIsInstance(flight, native_dense.Forward)
-        check(wide, flight, .1)
+        for module, tolerance in ((hexnet_flat, .01), (hexnet_solo, .1)):
+            with self.subTest(module.__name__):
+                engine = module.Engine(evaluator.model, 'cuda')
+                self.addCleanup(engine.close)
+                flights = [engine.submit(packed_rows(self, h)) for h in (mixed, mixed[:1], mixed[::-1])]
+                self.assertNotIn(None, flights)
+                flights.pop(1).close()                      # abandoned: its slot is free again
+                for histories, flight in zip((mixed, mixed[::-1]), flights):
+                    check(histories, flight, tolerance)
+                self.assertGreater(engine.stats()['cells'], 0)
+                # A crop too wide for the kernels' shared memory sends its batch to the network's own modules.
+                evaluator.flat = engine
+                self.assertIsNone(engine.submit(packed_rows(self, wide)))
+                flight = native_dense.submit(evaluator, packed_rows(self, wide))
+                self.assertIsInstance(flight, native_dense.Forward)
+                check(wide, flight, .1)
 
     def test_native_launcher_runs_until_pause_and_leaves_wide_boards_to_the_modules(self):
         from hybrid_scheduler import InferenceService, _NativeLauncher

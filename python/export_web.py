@@ -147,6 +147,8 @@ class StripWebNet(WebNet):
     def __init__(self, model):
         nn.Module.__init__(self)
         c, model = model.config, model.cpu().float().eval()
+        if c.near:
+            raise ValueError('The browser draws whole boards, not only the cells near stones')
         self.inset, self.eps, self.inputs = hexnet2.HALO-c.margin, 1e-5, 28    # 26 features and two zero channels
         hexagon = lambda weight: _hexagon(weight.detach())
         tensors = dict(stem=hexagon(model.stem[..., :self.inputs]), context=model.policy_context.weight,
@@ -249,7 +251,7 @@ def export_simd(model, path):
     at its original margin of eight.
     """
     c = model.config
-    if c.channels != 96 or not 1 <= c.blocks <= 32:
+    if c.channels != 96 or not 1 <= c.blocks <= 32 or getattr(c, 'near', False):
         return False
     if not isinstance(model, hexnet2.HexNet2):
         if c.block != 'pre' or c.line_blocks or c.line_length != 11:

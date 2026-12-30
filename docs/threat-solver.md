@@ -142,6 +142,10 @@ because the tree it shows needs lines and certificates that this solver does not
 asks `forced_line` how the game ends: the winner's turns as the solver plays them, against the defence that holds out
 longest.
 
+`neural_search.threats(history, attack, threat, defence)` asks about a single position with any budget, from any thread.
+The search of whole turns does so for its position and for the turns that get on
+([time-controls.md](time-controls.md#a-clocked-turn)).
+
 ## Strength
 
 All matches use paired openings and play the games out. The intervals are 95 percent.
@@ -160,6 +164,12 @@ got 64 nodes for each side's win and 128 for defences.
 | 64 | +284 ± 35 | 300 | -29% |
 | 256 | +342 ± 49 | 200 | -23% |
 | 2,048, as on the play page | +413 ± 82 | 100 | -30% |
+
+A budget that grows with the visits of a position finds more, but takes more time than that is worth. With the same small
+network at 1,024 simulations a turn, 16 nodes for each visit gained 70 Elo [18, 127] over the one look of 64 nodes, and 63
+nodes 93 [34, 159]. With the strip network on the RTX 3070 Ti a clocked turn then made a third fewer simulations and half as
+many, and self-play with 64 nodes a visit made a third of its positions. The search of whole turns asks about the few
+positions that matter most from threads of their own.
 
 The parts of the budget are not worth the same. At 256 simulations with the small network, all but the first three and the
 last two rows with the solver at every first visit:

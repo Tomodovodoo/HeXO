@@ -37,13 +37,18 @@ bind('hxf_collect', C.c_int, ptr, C.c_int, C.c_int)
 bind('hxf_stats', None, ptr, ptr)
 
 
-def supports(model):
-    """Whether the kernels compute this network: a HexNet2, or the pre-activation HexNet with a line convolution in every
+def fits(model):
+    """Whether hand-written kernels compute this network: a HexNet2, or the pre-activation HexNet with a line convolution in every
     block, of 96 channels and with heads of a size that fits the kernels."""
     c, (policy, value) = model.config, heads(model)
     fits = c.channels == CHANNELS and policy in (32, 64, 128) and value % 32 == 0 and policy+value < 384
     return fits and (isinstance(model, HexNet2) or
                      c.block == 'pre' and c.line_length == 2*REACH+1 and all(c.lined(i) for i in range(c.blocks)))
+
+
+def supports(model):
+    """Whether these kernels compute this network: they see all cells of a board."""
+    return fits(model) and not getattr(model.config, 'near', False)
 
 
 def heads(model):
@@ -136,10 +141,9 @@ def pack_weights(model):
     return blob, offsets
 
 
-def kernels(architecture, options):
-    """The cubin of hexnet_flat.cu for a GPU architecture ('sm_86'), kept on disk by source, options, architecture and torch
-    build."""
-    source = SOURCE.read_text(encoding='utf-8')
+def kernels(architecture, options, file=SOURCE):
+    """The cubin of `file` for a GPU architecture ('sm_86'), kept on disk by source, options, architecture and torch build."""
+    source = file.read_text(encoding='utf-8')
     key = hashlib.sha256(repr((source, architecture, tuple(options), torch.__version__)).encode()).hexdigest()[:24]
     folder = Path(os.environ.get('TRITON_CACHE_DIR') or Path.home()/'.triton'/'cache')/'hexnet_flat'
     path = folder/f'{key}.cubin'
@@ -158,17 +162,17 @@ def kernels(architecture, options):
     return cubin
 
 
-def available(model, device):
-    """Whether the engine runs `model` on `device`: a network it computes, on a CUDA device its kernels compile for (a
+def available(model, device, supports=supports, options=options, file=SOURCE):
+    """Whether the engine of `file` runs `model` on `device`: a network it computes, on a CUDA device its kernels compile for (a
     warning says when they do not). The first call for a GPU architecture compiles them, which takes several seconds."""
     device = torch.device(device)
     if device.type != 'cuda' or not supports(model):
         return False
     major, minor = torch.cuda.get_device_capability(device)
     try:
-        kernels(f'sm_{major}{minor}', options(model))
+        kernels(f'sm_{major}{minor}', options(model), file)
     except (RuntimeError, OSError) as error:
-        warnings.warn(f'Search runs on the network\'s modules, which is slower: {error}', RuntimeWarning, stacklevel=2)
+        warnings.warn(f'Search runs without {file.name}, which is slower: {error}', RuntimeWarning, stacklevel=2)
         return False
     return True
 
