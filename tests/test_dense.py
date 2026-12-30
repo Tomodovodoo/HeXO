@@ -274,6 +274,22 @@ class HexcropTests(unittest.TestCase):
         self.assertEqual(rotated['extension'], 8)
         self.assertEqual(rotated['crop_edge'], 0)
 
+    def test_a_whole_game_is_measured_in_the_frames_of_its_positions(self):
+        rng = np.random.default_rng(4)
+        for local in (True, False):
+            moves, _ = random_game(rng, 40, local)
+            geometry = hexcrop.game_geometry(moves)
+            for ply in range(1, len(moves)):
+                with self.subTest(local=local, ply=ply):
+                    history, (q, r) = moves[:ply], moves[ply]
+                    measured = hexcrop.placement(geometry, ply)
+                    framed = hexcrop.move_geometry(history, moves[ply], hexcrop.encode(history))
+                    for key in ('tensor_edge', 'crop_edge', 'tensor_shape'):
+                        self.assertEqual(measured[key], framed[key])
+                    self.assertEqual(measured['nearest'],
+                                     min(max(abs(q-a), abs(r-b), abs(q+r-a-b)) for a, b in history))
+            self.assertIsNone(hexcrop.placement(geometry, 0)['nearest'])
+
     def test_combined_rows_keep_encoding_after_original_and_intermediate_close(self):
         import ctypes as C
         from native_dense import PackedRows

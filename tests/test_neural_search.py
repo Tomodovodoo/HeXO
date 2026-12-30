@@ -1852,6 +1852,45 @@ class HybridScheduler(unittest.TestCase):
                 service.abandon_fenced(batch[0])
             service.close()
 
+    def test_a_batch_that_is_not_full_waits_while_the_device_has_two_others(self):
+        import time
+        from types import SimpleNamespace
+        from hybrid_scheduler import InferenceService
+        from neural_search import checked, native
+        pool = self.pool([self.graph() for _ in range(5)], quantum=16, views=1, work=4096, cache=0)
+        service = InferenceService([pool], [SimpleNamespace(model_version='scheduler')], batch_size=2, pending=8,
+                                   flights=4)
+        batches = []
+
+        def search(game, rows=1):
+            service.retarget(0, game, [(0, 0), (game+1, -1), (game+1, 1)], work=4096, views=1)
+            until = time.monotonic()+PATIENCE
+            while service.supply()['ready_rows'] < rows and time.monotonic() < until:
+                time.sleep(.001)
+
+        def taken(wait):
+            if (batch := service.take(wait)) is not None:
+                batches.append(batch)
+            return batch and batch[2].count
+        try:
+            service.start(continuous=True)
+            for game in range(2):    # each search asks for its root and waits for it
+                search(game)
+                self.assertEqual(taken(1000.), 1)
+            search(2)
+            self.assertIsNone(taken(20.))
+            checked(native.hxb_landed(service.ptr, batches[0][0]))
+            self.assertEqual(taken(1000.), 1)
+            search(3)
+            self.assertIsNone(taken(20.))
+            search(4, rows=2)    # a full one leaves at once
+            self.assertEqual(taken(1000.), 2)
+        finally:
+            service.cancel()
+            for token, _, _ in batches:
+                service.abandon_fenced(token)
+            service.close()
+
     def test_native_service_delivers_zero_row_root_and_release_without_batch_wait(self):
         import ctypes as C
         import time

@@ -43,7 +43,7 @@ for name, result, args in (
     ('reclaim_stats', None, [ptr, ptr]), ('owner_reclaim_stats', None, [ptr, ptr]),
     ('cancel', None, [ptr]), ('take', C.c_int, [ptr, C.c_int, C.c_double, ptr, ptr, ptr]),
     ('complete', C.c_int, [ptr, C.c_uint64, ptr, ptr, ptr, ptr]),
-    ('complete_rows', C.c_int, [ptr, C.c_uint64, ptr]),
+    ('complete_rows', C.c_int, [ptr, C.c_uint64, ptr]), ('landed', C.c_int, [ptr, C.c_uint64]),
     ('abort', C.c_int, [ptr, C.c_uint64]), ('done', C.c_int, [ptr]),
     ('join', C.c_int, [ptr]), ('free', C.c_int, [ptr]), ('stats', None, [ptr, ptr]),
     ('continuous', C.c_int, [ptr]), ('event', C.c_char_p, [ptr]),
@@ -83,6 +83,13 @@ for name, result, args in (
     ('generation', C.c_uint64, [ptr, C.c_int]), ('effort', C.c_int, [ptr, C.c_int, ptr]),
 ):
     bind('hxp_'+name, result, *args)
+
+
+def edge_rows(pointer, count):
+    """An owned copy of the `count` nine-column edge records of a root event. (np.ctypeslib.as_array makes a new type for every length.)"""
+    rows = np.empty((count, 9))
+    C.memmove(rows.ctypes.data, pointer, rows.nbytes)
+    return rows
 
 
 def _solver(package, direct):
@@ -842,7 +849,7 @@ class InferenceService:
             return None
         result = json.loads(text.value)
         if count.value>=0:
-            result['edges'] = np.ctypeslib.as_array(edges,shape=(count.value,9)).copy()
+            result['edges'] = edge_rows(edges, count.value)
         return result
 
     def progress(self, producer, game, *, token, after=0):
@@ -861,7 +868,7 @@ class InferenceService:
         if not status:
             return None
         result = json.loads(text.value)
-        result['edges'] = np.ctypeslib.as_array(edges, shape=(count.value, 9)).copy()
+        result['edges'] = edge_rows(edges, count.value)
         return result
 
     def pause(self, *, timeout=None):
