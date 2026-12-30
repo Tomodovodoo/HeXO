@@ -113,9 +113,12 @@ export class EvaluationCache {
   }
 }
 
+/** Leaves that a second batch must have while the first is evaluated: a GPU takes about as long for one as for these. */
+const FULL = 16;
+
 /** The settings of how a tree searches, with their native setters: python/neural_search.py's of the same names. */
 const SETTINGS = {qRangeFloor: '_hxg_q_range_floor', gumbelScale: '_hxg_gumbel_scale', puct: '_hxg_puct', urgency: '_hxg_urgency',
-  threatNodes: '_hxg_threat_nodes', rootNoise: '_hxg_root_noise', roundBarrier: '_hxg_round_barrier'};
+  threatNodes: '_hxg_threat_nodes', rootNoise: '_hxg_root_noise', roundBarrier: '_hxg_round_barrier', inFlight: '_hxg_in_flight'};
 
 /**
  * One persistent search tree, read and settled from JavaScript and searched by a NativeOwner. `settings` are those
@@ -516,50 +519,63 @@ export class NativeOwner {
     // advances, so permanent colour conflicts follow the played position.
     this.graph.at(this.graph.history);
   }
+  /** Completes this owner's work with `network`. The tree goes on choosing leaves while a batch is evaluated, and a second
+   * batch follows at once when the network takes one (`inFlight`) and FULL leaves or more wait for it. */
   async search({network, batchSize = 64, stop = () => false, onBatch = () => {}, choice = 'gumbel', proofs = null}) {
     if (this.busy || !this.ptr) throw new Error('Native owner is closed or already running');
     if (!(batchSize > 0)) throw new Error('Positive native batch size required');
-    const frontier = proofs ? new NativeProofs(this, {...proofs, stop}) : null;
-    this.busy = true; const started = performance.now(); let batches = 0, largest = 0, networkMs = 0, batch = null, flight = null;
-    const inference = {rows: 0, physical: 0, forwards: 0};
+    const frontier = proofs ? new NativeProofs(this, {...proofs, stop}) : null, started = performance.now();
+    const flights = [];   // the batches under way, the oldest first
+    this.busy = true; let batches = 0, largest = 0, networkMs = 0;
+    const inference = {rows: 0, physical: 0, forwards: 0}, waiting = () => Number(this.m._hxgf_queued(this.feed));
+    const choose = () => { const found = this.step(batchSize); frontier?.pump(); frontier?.check(); return found; };
+    const launch = () => {
+      const batch = this.take(batchSize);
+      if (!batch) return;
+      const flight = {batch, settled: false, whole: false, error: null};
+      flights.push(flight);
+      // Its rejection is kept at once, while the tree still works on the next batch. Every flight is awaited before its
+      // buffers are released.
+      flight.done = Promise.resolve(network.evaluateNative(batch, {stop: () => {
+        if (stop()) this.cancel();
+        return !this.admit();
+      }})).then(whole => { flight.whole = whole !== false; }, error => { flight.error = error; }).then(() => { flight.settled = true; });
+    };
+    const land = async () => {
+      const flight = flights[0], begin = performance.now();
+      await flight.done;
+      networkMs += performance.now() - begin;
+      if (flight.error) throw flight.error;
+      if (flight.batch.inference) for (const key of Object.keys(inference)) inference[key] += flight.batch.inference[key];
+      await nextTask();
+      if (stop()) this.cancel();
+      // A batch that was cut short, or that a cancelled or proven view no longer waits for, is not installed.
+      if (!flight.whole || !this.admit()) { this.cancel(); return false; }
+      flight.batch.install(); flights.shift();
+      batches++; largest = Math.max(largest, flight.batch.count);
+      onBatch(this.stats());
+      return true;
+    };
     try {
       while (!this.done()) {
         if (stop()) { this.cancel(); break; }
-        this.step(batchSize); frontier?.pump(); frontier?.check();
+        choose();
         if (this.done()) break;
-        batch = this.take(batchSize);
-        if (batch) {
-          const begin = performance.now();
-          let settled = false;
-          flight = network.evaluateNative(batch, {stop: () => {
-            if (stop()) this.cancel();
-            return !this.admit();
-          }});
-          // Observe rejection immediately while the owner prepares useful work
-          // for the next batch. Await the same promise before releasing buffers.
-          const observed = flight.then(() => { settled = true; }, () => { settled = true; });
-          while (!settled && !this.done() && this.m._hxgf_queued(this.feed) < BigInt(batchSize)) {
-            if (stop()) { this.cancel(); break; }
-            const progress = this.step(batchSize); frontier?.pump(); frontier?.check();
-            await nextTask();
-            if (!progress) break;
-          }
-          await observed; const evaluated = await flight; flight = null;
-          if (batch.inference) for (const key of Object.keys(inference)) inference[key] += batch.inference[key];
-          networkMs += performance.now() - begin;
+        if (!flights.length) launch();
+        if (!flights.length) { await nextTask(); continue; }
+        while (!flights[0].settled && !this.done() && waiting() < batchSize) {
+          if (stop()) { this.cancel(); break; }
+          const found = choose();
           await nextTask();
-          if (stop()) this.cancel();
-          if (evaluated === false || !this.admit()) {
-            // Incomplete or no-longer-admitted batches cannot be installed.
-            // The active forward has settled before their storage is released.
-            this.cancel(); batch.close(); batch = null; break;
-          }
-          // Detached subscribers cannot install into a changed/cancelled view.
-          batch.install(); batches++; largest = Math.max(largest, batch.count); batch = null;
-          onBatch(this.stats());
+          if (!found) break;
         }
-        await nextTask();
+        if (flights.length < (network.inFlight ?? 1) && !flights[0].settled && !this.done() && waiting() >= FULL) launch();
+        if (!this.done() && !await land()) break;
       }
+      await Promise.all(flights.map(flight => flight.done));
+      const failed = flights.find(flight => flight.error);
+      if (failed) throw failed.error;
+      while (flights.length) flights.shift().batch.close();
       if (this.done()) this.n.checked(this.m._hxgf_abandon_all(this.feed));
       if (frontier) await frontier.close();
       return {...this.result(choice), scheduler: this.stats(), elapsed_ms: performance.now() - started,
@@ -568,10 +584,9 @@ export class NativeOwner {
     } catch (error) {
       this.cancel(); throw error;
     } finally {
-      // evaluateNative resolves/rejects only after its current forward settles.
-      // A host callback/phase can also throw while that forward is still live.
-      if (flight) await flight.catch(() => {});
-      try { batch?.close(); } finally {
+      // A callback can throw while a batch is still being evaluated from the tree's memory.
+      await Promise.all(flights.map(flight => flight.done));
+      try { for (const flight of flights) flight.batch.close(); } finally {
         try { if (frontier) await frontier.close(); } finally {
           this.busy = false;
           if (this.done()) this.n.checked(this.m._hxgf_abandon_all(this.feed));

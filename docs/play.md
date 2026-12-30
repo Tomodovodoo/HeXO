@@ -222,12 +222,13 @@ simulations) with its root query nodes, and Six's positions. The counts were pic
 same wall time on its own device, under half a second at Lightning to a few seconds at Deep; on CUDA a served Bubble
 has since become much faster than that. A CPU server gives Bubble
 its own ladder (`CPU_PRESETS`), and so does the browser on WebAssembly (`CPU_PRESETS` in `web/engine/bubble.mjs`, the
-same counts); on WebGPU the browser plays the GPU ladder. The dial's tooltip names each level's count. The slider
+same counts). On WebGPU the browser [searches in larger batches](web-engine.md#webgpu-play-on-2026-12-30) and plays four
+times the served counts from Quick to Deep: 256, 1,024, 2,048 and 4,096 (`GPU_PRESETS` there). The dial's tooltip names each level's count. The slider
 also shows the expected time of a two-stone turn for Bubble and for every browser engine: the times measured below
 (`TURN_MS` in `python/play.py`, `turnTimes` in `web/engine/bubble.mjs`) until the server or the page has timed its own
 engine moves at that level, then those; each move moves the estimate halfway to its own time.
 
-| Preset | Bubble nodes, GPU | Bubble nodes, CPU server and WebAssembly | Bubble root query nodes, GPU / CPU | Drip and Seal ms | Six positions | Strix simulations |
+| Preset | Bubble nodes, served GPU | Bubble nodes, CPU server and WebAssembly | Bubble root query nodes, GPU / CPU | Drip and Seal ms | Six positions | Strix simulations |
 |---|---|---|---|---|---|---|
 | Lightning | 16 | 4 | 1,024 / 512 | 100 | 120 | 2 |
 | Quick | 64 | 8 | 2,048 / 1,024 | 250 | 240 | 8 |
@@ -592,8 +593,8 @@ CPU play defaults to the six-block, 96-channel margin-four strip. A new seat use
 per stone) when at least four inference threads are available, otherwise Lightning (4). The browser keeps
 saved choices. On isolated pages Bubble uses up to eight inference threads under the device memory cap.
 The SIMD path runs one leaf in the search worker and sends independent leaves to helpers. Without isolation
-it runs in the search worker alone. Both CPU and WebGPU use focused search through 1,024 simulations per
-stone. See [the browser measurements](web-engine.md#speed) for current CPU timings.
+it runs in the search worker alone. The CPU uses the focused search, WebGPU a [batched one](web-engine.md#webgpu-play-on-2026-12-30)
+with four times the simulations. See [the browser measurements](web-engine.md#speed) for the times of both.
 
 Feasibility of a static page that runs Bubble with no install: HexNet on WebGPU through ONNX Runtime Web, the search
 and the solver in WebAssembly. Measured on CPU on 2026-10-01 with `main/122500`; GPU speeds are estimates.

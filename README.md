@@ -15,6 +15,7 @@ Connect six on an infinite hex board against Bubble, a self-play engine trained 
 | [Elo history](docs/elo-history.md) | From **13-77** against Six 1.3.3 at equal time in October 2026 to **56-23** in December. The banner draws 25 networks of the run on that scale. |
 | [Flat CUDA engine](docs/gpu-kernels.md#flat-engine) | Packs boards of different sizes into one batch without padding. |
 | [C++ threat solver](docs/threat-solver.md#strength) | Proves forced wins during search. **+115 ± 28 Elo** at equal time across 276 opening pairs, and **+41 ± 17 Elo** more at equal simulations with its present search. |
+| [Browser GPU](docs/web-engine.md#webgpu-play-on-2026-12-30) | **≈6× faster** in Chrome with our own WebGPU shaders, and four times the simulations in that time (median Standard turn, 3,546 → 623 ms). At Quick this search gains **+219 Elo** (+157 to +298, 60 opening pairs). |
 | [Browser CPU](docs/web-engine.md#cpu-play-on-2026-12-29) | **≈10× faster** in Chromium with the new model and WASM SIMD (median Standard turn, 1,295 → 128 ms). |
 | [Native engine](docs/native-engine.md) | Drip searches complete two-stone turns in C++ without a neural network. |
 
