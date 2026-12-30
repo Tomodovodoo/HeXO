@@ -10,9 +10,10 @@ the network's best first stones. That ranks the second stones and gives the turn
 
 Beside all this the threat solver looks further than it does within the graphs: for a win by force of the side to move, for
 a threat that its turn has to meet, and after each turn that goes on for a win of the opponent's."""
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import math
 import os
+import threading
 import time
 
 import numpy as np
@@ -29,7 +30,7 @@ ROWS = 512       # pending evaluations of all of them that this is to reach, for
 BATCH = 256      # positions of one launch of an engine that takes any number
 LIMIT = 8192     # expanded nodes a graph keeps from rung to rung; it forgets them for the next turn
 CACHE = 1024     # evaluations a pool keeps for positions that come back
-SOLVERS = 4      # threads that ask the threat solver
+SOLVERS = 6      # threads that ask the threat solver
 NODES = 1 << 16  # its nodes for the position after a turn that has reached the second rung
 DEEPER = 8       # times as many for one further up, and for the position itself
 TREE = dict(puct=1.8, urgency=.7, threat_nodes=64, gumbel_scale=0., q_range_floor=0., round_barrier=True, in_flight=WAIT[0])
@@ -105,7 +106,7 @@ class TurnSearch:
             service.launch()
             race.run()
         finally:
-            for answer, _, _ in race.studies:
+            for answer in race.studies:
                 answer.cancel()
             service.close()
         stats = service.stats()
@@ -124,7 +125,8 @@ class Race:
         self.stopped, self.publish = stopped, publish
         self.tokens = dict.fromkeys(search.slots, 0)
         self.turns, self.sizes, self.racing, self.lost, self.spent, self.promised = [], [], [], [], 0, 0
-        self.studies, self.keep = [], ()    # questions to the threat solver, and the cells that stop a threat
+        self.studies, self.asked, self.keep = [], [], ()    # what the threat solver is asked, and the cells that stop a threat
+        self.open, self.lock = [], threading.Lock()         # the questions that no thread has started on
         self.leaving, self.closed = {}, False    # turns out of the race that are still searched, by slot
         self.stones, self.value, self.exact_winner, self.plies = None, None, -1, 0
         self.began, self.before = time.monotonic(), 0
@@ -155,16 +157,33 @@ class Race:
         """Has another thread ask the threat solver whether the opponent wins by force after `turn`, or without a turn
         whether this side does, or the opponent should it pass."""
         if self.search.solvers is not None:
-            from neural_search import threats
-            stones, other = (turn.stones, 0) if turn is not None else ([], nodes//8)
-            self.studies.append((self.search.solvers.submit(threats, self.history+stones, nodes, other, other), turn, nodes))
+            self.asked.append(turn)
+            with self.lock:
+                self.open.append((turn, nodes))
+            self.studies.append(self.search.solvers.submit(self.solve))
+
+    def solve(self):
+        """On a thread of the solver's: (answer, turn, nodes) of the most important question, the one about the position
+        itself, else about the turn that has come furthest and is worth most by now."""
+        from neural_search import threats
+        with self.lock:
+            question = max(self.open, key=lambda q: (math.inf, 0) if q[0] is None else (q[0].rung, q[0].value))
+            self.open.remove(question)
+        turn, nodes = question
+        if turn is not None and turn not in self.racing:    # refuted meanwhile
+            return None, turn, nodes
+        stones, other = (turn.stones, 0) if turn is not None else ([], nodes//8)
+        return threats(self.history+stones, nodes, other, other), turn, nodes
 
     def heed(self):
         """Takes the answers of the threat solver that have come. True when one changes the race."""
         changed = False
-        for study in [study for study in self.studies if study[0].done()]:
+        for study in [study for study in self.studies if study.done()]:
             self.studies.remove(study)
-            answer, turn, nodes = study[0].result(), *study[1:]
+            answer, turn, nodes = study.result()
+            self.asked.remove(turn)
+            if answer is None:
+                continue
             if turn is None and answer.winner == self.side:
                 self.win(answer.turn, answer.plies)
                 return True
@@ -183,7 +202,7 @@ class Race:
     def look_deeper(self, turn):
         """Asks about a turn that has got on in the race, unless all is said or an answer is on its way."""
         nodes = self.search.nodes*(DEEPER if turn.rung > 1 or turn.rung == len(self.sizes)-1 else 1)
-        if turn in self.racing and turn.studied < nodes and not any(turn is asked for _, asked, _ in self.studies):
+        if turn in self.racing and turn.studied < nodes and turn not in self.asked:
             self.study(turn, nodes)
 
     def holds(self, turn):
@@ -330,9 +349,8 @@ class Race:
                 if not turn.running and turn.rung+1 < len(self.sizes) and self.admits(turn.rung+1, rank):
                     self.climb(turn)
         # What the threat solver still says about the best turn may take the time that is left, if any.
-        while (waiting := [answer for answer, turn, _ in self.studies if turn in (None, self.best())]):
-            wait(waiting, timeout=max(0., min(1., self.end-time.monotonic())))
-            if not any(answer.done() for answer in waiting):
+        while None in self.asked or self.best() in self.asked:
+            if not wait(self.studies, max(0., min(1., self.end-time.monotonic())), FIRST_COMPLETED).done:
                 break
             self.heed()
             if self.exact_winner == self.side:
