@@ -190,7 +190,8 @@ Cover cover(std::span<const Four> fours) {
 // ---------------------------------------------------------------------------------------------
 // Position
 
-Solver::Solver(int bits) : table_(std::size_t{1} << bits), shift_(64 - bits) {
+Solver::Solver(int bits, int most) : least_(bits), most_(std::max(bits, most)) {
+  clear_table();
   slot_.fill(absent);
 }
 
@@ -201,7 +202,8 @@ void Solver::clear() {
 }
 
 void Solver::clear_table() {
-  std::fill(table_.begin(), table_.end(), Entry{});
+  table_.assign(std::size_t{1} << least_, {});
+  shift_ = 64 - least_, stored_ = 0;
   pool_.clear();
   won_ = {};
 }
@@ -595,15 +597,29 @@ Word Solver::key(int p, int stones) const {
 }
 
 Solver::Entry* Solver::find(Word key) {
-  Entry* pair = &table_[(key >> shift_) & ~std::size_t{1}];
+  Entry* pair = bucket(key);
   return pair[0].key == key ? pair : pair[1].key == key ? pair + 1 : nullptr;
+}
+
+// Twice the table. The two entries of a bucket go to the two that take its place, from the last bucket to the first.
+void Solver::grow() {
+  std::size_t at = table_.size();
+  table_.resize(2 * at), --shift_;
+  while (at) {
+    at -= 2;
+    const Entry pair[2] = {table_[at], table_[at + 1]};
+    std::fill_n(&table_[2 * at], 4, Entry{});
+    for (const Entry& e : pair)
+      if (Entry* into = bucket(e.key); e.work) into[into->work != 0] = e;
+  }
 }
 
 // Two entries to a bucket: the one that took more work, and the latest other.
 void Solver::store(const Entry& entry) {
-  Entry* pair = &table_[(entry.key >> shift_) & ~std::size_t{1}];
-  Entry* into = pair[0].key == entry.key ? pair : pair[1].key == entry.key ? pair + 1 : nullptr;
+  Entry* into = find(entry.key);
   if (!into) {
+    if (++stored_ > table_.size() / 2 && shift_ > 64 - most_) grow();
+    Entry* pair = bucket(entry.key);
     if (entry.work >= pair[0].work) pair[1] = pair[0], into = pair;
     else pair[0].work -= pair[0].work / 8, into = pair + 1;
   }
@@ -685,7 +701,7 @@ Solver::Numbers Solver::visit(int p, int stones, Numbers limit, int depth) {
   if (!kept) {
     if (depth < deepest) expand(p, stones);
     end = pool_.size();
-    kept = end <= table_.size() / 2 && end - base <= 0xffff;
+    kept = end <= room() && end - base <= 0xffff;
     if (!kept) entry.age = 0;
   }
   const bool drop = entry.age == 0;
@@ -750,7 +766,7 @@ bool Solver::prove(int p, int stones, std::uint32_t nodes, int width) {
   ++spent_;
   const Look now = look(p, stones, attack);
   if (now != Look::quiet) return now != Look::lost;
-  if (pool_.size() > table_.size() / 4) {  // start the pool afresh, which old entries must notice
+  if (pool_.size() > room() / 2) {  // start the pool afresh, which old entries must notice
     pool_.clear();
     if (!++age_) {
       for (Entry& e : table_) e.age = 0;

@@ -122,10 +122,15 @@ time. At 256 simulations this takes 37% of the search thread's time off each eva
 - **The root** gets this budget for every fourth simulation, up to 64 times and twice as much of it for the mover's own win,
   before the network sees it. A won root needs neither the network nor simulations. A lost one asks the network which move
   to play.
+- **The stone that ends the turn** gets a last look before the search returns it (`Owner::confirm`). The solver asks whether
+  the opponent wins by fours in the position after it, with eight times this budget for each simulation of the search, up to
+  2,048 times. If so, that stone is proven lost, and the next best one takes its place after the same look. A search with a
+  clock does this in its last tenth, as far as the time allows. When the other side then searches that position in the same
+  graph, the solver is not asked about its win again.
 
 A game's solver keeps a table of 512 positions, 32 KB with its lists of attacks. In self-play many games take turns on a
 thread, and larger tables push each other out of the processor's cache: 4,096 positions found no more wins and cost 12% more
-time. A root gets a table of its own.
+time. The questions of a root borrow a solver whose table grows with them, up to 65,536 positions.
 
 The solver proves only wins by fours. A quiet attack is one the network has to propose, and the solver then shows at the
 next position that it is a threat, which moves answer it, or that nothing does. Together they search for wins by
@@ -165,11 +170,29 @@ got 64 nodes for each side's win and 128 for defences.
 | 256 | +342 ± 49 | 200 | -23% |
 | 2,048, as on the play page | +413 ± 82 | 100 | -30% |
 
+Most games between equal players turn on one stone that loses by force. In 200 games that the strip network played against
+itself with 128 simulations, 95 last stones of a turn lost to fours although another stone might have held. The table shows how
+many of them a look finds, and its nodes on average over all turns of these games:
+
+| Look | Finds | Nodes |
+| --- | ---: | ---: |
+| After the stone, 256 nodes for the opponent's win | 15 | 73 |
+| 2,048 nodes | 31 | 372 |
+| 16,384 nodes | 68 | 1,983 |
+| 65,536 nodes | 95 | 4,593 |
+| Before the stone, trying defences with 1,024 nodes | 35 | 1,030 |
+| 4,096 nodes | 43 | 2,104 |
+| 65,536 nodes | 75 | 14,402 |
+
+So the last look gets the large budget. With the small network at 256 simulations 65,536 nodes for it gained 61 ± 14 Elo and
+changed one stone in 35 (800 pairs). On top of that, a root look of 32,768 nodes for the opponent's win instead of 2,048
+gained 5 ± 9, and 262,144 nodes for the last look 9 ± 9 (800 pairs).
+
 A budget that grows with the visits of a position finds more, but takes more time than that is worth. With the same small
 network at 1,024 simulations a turn, 16 nodes for each visit gained 70 Elo [18, 127] over the one look of 64 nodes, and 63
 nodes 93 [34, 159]. With the strip network on the RTX 3070 Ti a clocked turn then made a third fewer simulations and half as
-many, and self-play with 64 nodes a visit made a third of its positions. The search of whole turns asks about the few
-positions that matter most from threads of their own.
+many, and self-play with 64 nodes a visit made a third of its positions. Together with the last look, 16 nodes for each visit
+gained only 12 ± 14 Elo. The search of whole turns asks about the few positions that matter most from threads of their own.
 
 The parts of the budget are not worth the same. At 256 simulations with the small network, all but the first three and the
 last two rows with the solver at every first visit:

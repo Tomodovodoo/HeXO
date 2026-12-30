@@ -221,6 +221,9 @@ struct Owner {
   if(stopped)return 0;auto begin=std::chrono::steady_clock::now();++ticks;
   if(expired()){deadline=true;stop();return 0;}
   auto* root=views[0].tree.get();
+  // A clock leaves nothing after the search, so the last look comes in its last tenth and again when the choice changes. It
+  // may use up the time: the solver does more than a thousand nodes a millisecond on a busy machine.
+  if(const double left=time_limit_ms-elapsed();time_limit_ms && left<.1*time_limit_ms && root->solves())confirm(500*left/root->threat_nodes);
   for(auto& v:views){if(v.active && v.tree->done())finish(v);else if(v.active && !v.discovered && v.tree->root->expanded)discover(v);if(expired()){deadline=true;stop();return 0;}}
   if(root->board.winner>=0 || (root->root->expanded && root->root->exact_winner>=0)){stop();return 0;}
   if(!views[0].active)start(views[0]);
@@ -251,7 +254,7 @@ struct Owner {
    int slot=allocate();if(slot<0)break;gather(views[slot]);
   }
   bool active=false;for(auto& v:views)active|=v.active;
-  if(!active)stop();
+  if(!active){confirm(4.*double(work_limit));stop();}
   views[0].tree->trim_archive(false,false);
   step_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();return progress;
  }
@@ -272,6 +275,16 @@ struct Owner {
  int install(const uint64_t* ids,int count,const int64_t* offsets,const int64_t* actions,const double* logits,const double* values){
   std::vector<void*> failures(views.size());int stopped_count=hxgf_install(feed,ids,count,offsets,actions,logits,values,failures.data(),int(failures.size()));
   if(stopped_count<0)throw std::runtime_error(gumbel::error);if(stopped_count){stop();throw std::runtime_error("Inference failed for native owner view");}return 1;
+ }
+ // Gives the threat solver a last look at the stones a caller may play, with up to 1,024 times its usual budget: the best of
+ // the improved policy, and the choice among the last round's. One that loses leaves its place to the next best (Tree::stands).
+ void confirm(double budget){
+  auto& t=*views[0].tree;auto& root=*t.root;const int times=int(std::min(budget,1024.));if(times<1 || !t.solves() || root.remaining!=1)return;
+  for(int tries=0;tries<8 && root.expanded && root.exact_winner<0;++tries){
+   const auto weights=policy();int64_t cell[2];
+   const int best=weights.empty()?-1:int(std::max_element(weights.begin(),weights.end())-weights.begin()),other=choice(cell)?root.find({cell[0],cell[1]}):-1;
+   if((best<0 || t.stands(best,times)) && (other<0 || other==best || t.stands(other,times)))return;
+  }
  }
  int choice(int64_t* action){
   auto& t=*views[0].tree;t.proof_root();auto& n=*t.root;if(!n.expanded)return 0;t.current(n);auto q=t.transformed(n,double(direct_max()));t.trim_archive(false,false);
