@@ -478,7 +478,7 @@ class Learner:
         self.s = Settings(**json.loads((self.run/'config.json').read_text()))
         state = torch.load(self.run/'state.pt', map_location='cpu', weights_only=True)
         kernels = 'fused' if self.device.type == 'cuda' else 'reference'
-        if self.device.type == 'cuda':
+        if self.device.index is not None:    # else the current one
             torch.cuda.set_device(self.device)
         self.model = hexnet2.from_checkpoint(state['model'], self.device, kernels)
         self.average = hexnet2.from_checkpoint(state['average'], self.device, kernels).requires_grad_(False)

@@ -512,7 +512,7 @@ struct Settings {
  bool round_barrier=false;     // halving rounds with fixed members that may have several simulations in flight (select_round)
  int round_overlap=0;          // a new halving round may start while at most this many root requests are pending (0: none)
  int in_flight=0;              // a search asks for no further evaluation while this many are pending (0: no limit)
- int threat_nodes=0;           // above 0, with tactics: the threat solver's budget for each visit of a position (due)
+ int threat_nodes=0;           // above 0, with tactics: the threat solver's budget for every fourth visit of a position (due)
  bool solves()const {return tactics && threat_nodes;}
 };
 struct Tree : Settings {
@@ -1350,9 +1350,9 @@ struct Tree : Settings {
  hexo::threat::Solver& solver(){
   auto& kept=state->solver;if(!kept)kept=std::make_unique<hexo::threat::Solver>(Study::bits);return *kept;
  }
- // How many times threat_nodes the solver may spend on a position now: as often as it was visited, once that is four times what
- // it last had. 0 while the last answer will do.
- int due(const Node& node)const {return node.n>=4*node.studied?std::clamp(node.n,1,1<<11):0;}
+ // How many times threat_nodes the solver may spend on a position now: once for every fourth visit, when that is four times
+ // what it last had. 0 while the last answer will do.
+ int due(const Node& node)const {const int times=std::clamp(node.n/4,1,1<<11);return times>=4*node.studied?times:0;}
  // Asks the threat solver about the position `path` leads to, which nobody can win within this turn: who wins by fours, and
  // which actions stop the opponent from it.
  void study(Path& path,int times){
@@ -1863,7 +1863,7 @@ HX_API int hxg_gumbel_scale(void* p,double scale){if(!(scale>=0 && std::isfinite
 // Selects below the root by PUCT with this constant (Tree::select_puct) from the next selection on; at 0, the default,
 // by the improved policy. `urgency` is PUCT's reduction for an action without a value.
 HX_API int hxg_puct(void* p,double constant){if(!(constant>=0 && std::isfinite(constant))){gumbel::error="Invalid PUCT constant";return 0;}static_cast<gumbel::Tree*>(p)->puct=constant;return 1;}
-// The threat solver's budget for a position of a tree with tactics, in nodes a visit (Tree::due); 0 for no solver.
+// The threat solver's budget for a position of a tree with tactics, in nodes for every fourth visit (Tree::due); 0 for no solver.
 HX_API int hxg_threat_nodes(void* p,double nodes){if(!(nodes>=0 && nodes<=1<<16)){gumbel::error="Invalid threat solver budget";return 0;}static_cast<gumbel::Tree*>(p)->threat_nodes=int(nodes);return 1;}
 // Writes the placements (q, r) that finish an open game of `count` stones which `winner` wins by fours within `plies` more
 // (Solver::line) to `out`, which holds as many, and returns how many there are: 0 when the threat solver finds no such line,

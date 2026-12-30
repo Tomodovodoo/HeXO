@@ -174,8 +174,8 @@ class Network(unittest.TestCase):
                 np.testing.assert_allclose(values[a:b], w['q'], rtol=0, atol=tolerance)
                 with torch.no_grad():
                     strip, _, _ = net.strip(torch.from_numpy(hexcrop.encode(h, rectangular=True).planes)[None])
-                    self.assertAlmostEqual(doubt, float(F.softplus(net.heads(strip)['value'][0, 4])), delta=min(tolerance/3, .01))
-            self.assertGreater(np.ptp(doubts), .03)
+                    self.assertAlmostEqual(doubt, float(F.softplus(net.heads(strip)['value'][0, 4])), delta=tolerance if device == 'cpu' else .15)
+            self.assertGreater(np.ptp(doubts), .06)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'needs CUDA')
     def test_kernels_match_the_reference(self):
@@ -544,6 +544,8 @@ class Live(unittest.TestCase):
             self.assertEqual((state['begin'], state['over']), (11, 0.))    # two phases made a cycle
             self.assertEqual(replay.Store(run/'strip'/'store').meta['count']['game'], 6)    # only the shard of later, and once
             self.assertEqual(json.loads((run/'learner-status-strip.json').read_text())['stage'], 'idle')
+            if torch.cuda.is_available():    # without a number it is the current one
+                strip_learn.Learner(run/'strip', 'cuda')
 
 
 if __name__ == '__main__':

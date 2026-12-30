@@ -935,7 +935,7 @@ objective(const float *__restrict__ Spatial, const float *__restrict__ Far, cons
         for (int e = Entries[s*3+h]+tid, end = Entries[s*3+h+1]; e < end; e += 256) {
             float *d = DSpatial+Cell[e]*OUTPUTS;
             const float q = Prob[e];
-            d[h] -= pull[h]*q;
+            atomicAdd(d+h, -pull[h]*q);    // a reply can hold the same cell twice
             if (h == 0) d[SOFT] -= pull[SOFT]*softness[0]*fourth_root(q), d[OPTIMISTIC] -= pull[OPTIMISTIC]*q;
         }
 #if LESSON

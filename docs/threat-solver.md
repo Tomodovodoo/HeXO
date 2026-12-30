@@ -106,9 +106,9 @@ are never visited again. The solver gets n nodes for the opponent's win, n for t
 win. A stone never helps the other side, so when the position before had a win for neither, only the side that just placed a
 stone is asked again.
 
-In a search graph the budget grows to n nodes for each visit, and twice as much for the mover's own win. The solver is asked
-again whenever that is four times what it last had, up to 2,048 n (`Tree::due`). Most positions get one short look. The few
-that a choice rests on are searched for wins that take thousands of nodes to find.
+In a search graph the budget grows to n nodes for every fourth visit, and four times as much for the mover's own win. The
+solver is asked again whenever that is four times what it last had, up to 2,048 n (`Tree::due`). Most positions get one short
+look. The few that a choice rests on are searched for wins that take thousands of nodes to find.
 
 A search with a thread to itself, as in a timed turn or on the play page, leaves this work to other threads
 (`src/gumbel_scouts.hpp`). They study a new position while the network evaluates it, so such a search has both answers at the
@@ -160,17 +160,18 @@ with it got 256 simulations and the other 616. The solver's side needed 0.41 tim
 128 nodes instead of 64 were worth +22 ± 27 Elo (226 pairs) and 32 instead of 64 +3 ± 32 (130 pairs). In all these matches
 the solver saw every position at the first visit, which takes more time than asking at the second.
 
-The budget for each visit was tested with the small network described next, at 1,024 simulations a turn against a single
-look of 64 nodes, which the other side had as well.
+The growing budget was tested with the small network described next, at 1,024 simulations a turn against a single look of 64
+nodes, which the other side had as well. The last column is the processor time of a search of 256 simulations without the
+network.
 
-| Nodes a visit | Elo (95 percent) | Pairs | Time of a turn |
+| Nodes a visit | Elo (95 percent) | Pairs | Processor time |
 | ---: | ---: | ---: | ---: |
-| 4 | +5 [-44, 54] | 73 | +1% |
-| 16 | +70 [18, 127] | 75 | +2% |
-| 63 | +93 [34, 159] | 61 | +29% |
+| 4 | +5 [-44, 54] | 73 | |
+| 16 | +70 [18, 127] | 75 | +9% |
+| 63 | +93 [34, 159] | 61 | +49% |
 
-256 nodes a visit took 2.5 times as long as 63. The small network is fast, so the solver's share of the time is much less
-with a large one.
+With 64 nodes a visit, self-play on an RTX 3070 Ti and twelve threads made a third of the positions it made with a single
+look, so a position gets 16.
 
 A small network that runs on the CPU and is weak at tactics gains more. These matches are at equal simulations, and a leaf
 got 64 nodes for each side's win and 128 for defences.

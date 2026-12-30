@@ -2939,11 +2939,11 @@ class ThreatSolver(unittest.TestCase):
                         for p in super().evaluate(histories)]
         # The last stone loses to a win that the first look at the position after it is too short for. Searches of four
         # simulations look no longer at their root either.
-        for before, turn in REFUTED[:2]:
+        for (before, turn), nodes in zip(REFUTED, (256, 64)):
             *history, stone = [*before, *turn]
             for graph in (dict(graph=True), dict(limit=1024)):
                 with self.subTest(stones=len(history), **graph):
-                    tree = NeuralSearch(Keen(stone), 'keen', history, tactics=True, threat_nodes=64, **graph)
+                    tree = NeuralSearch(Keen(stone), 'keen', history, tactics=True, threat_nodes=nodes, **graph)
                     self.addCleanup(tree.close)
                     holds = []
                     for _ in range(48):
