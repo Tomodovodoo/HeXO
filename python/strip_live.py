@@ -34,7 +34,7 @@ import replay
 import strip_learn
 
 POLL_SECONDS = 15.
-WINDOW = 2000000    # positions stored last that a phase draws from
+WINDOW = 10000000    # positions stored last that a phase draws from; with 700,000 a run stopped getting stronger
 
 
 def folder(run):

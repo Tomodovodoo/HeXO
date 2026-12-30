@@ -115,11 +115,11 @@ class Export(unittest.TestCase):
 
     def test_graphs_match_the_reference_path(self):
         model = random_model()
-        strips = hexnet2.keep(hexnet2.convert(model), (0, 2), 4).eval()
+        strips = hexnet2.keep(hexnet2.convert(model), (0, 2), 4, near=False).eval()
         with torch.no_grad():
             for parameter in strips.parameters():    # the inputs and the policy context that a HexNet lacks
                 parameter += .01*torch.randn_like(parameter)
-        for net in (model, strips):
+        for net in (model, strips, hexnet2.keep(strips, (0, 1), 4).eval()):
             with tempfile.TemporaryDirectory() as folder:
                 for name, half, tolerance in (('fp32.onnx', False, 1e-4), ('fp16.onnx', True, .1)):
                     export_web.export_onnx(net, Path(folder)/name, half)
@@ -1150,22 +1150,24 @@ class Loading(unittest.TestCase):
 class Bundle(unittest.TestCase):
     @unittest.skipUnless(BUILT, 'needs node and gumbel.wasm')
     def test_simd_strip_matches_pytorch_on_active_and_far_cells(self):
-        torch.manual_seed(19)
-        net = hexnet2.HexNet2(hexnet2.Config(blocks=2, pools='1')).eval()
-        with torch.no_grad():
-            for parameter in net.parameters():
-                parameter.add_(.025*torch.randn_like(parameter))  # include the line, pool, context and both heads
-        histories = [[], NINE_STONES, [[0, 0], [1, 0], [0, 1], [6, 0]], [[4*i, 0] for i in range(10)]]
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)/export_web.SIMD_FILE
-            self.assertTrue(export_web.export_simd(net, path))
-            results = node(dict(kind='simd', file=str(path), histories=histories))
-        with torch.inference_mode():
-            for history, result in zip(histories, results, strict=True):
-                sample = hexcrop.encode(history, rectangular=True)
-                expected = net(torch.from_numpy(sample.planes[None]).float())
-                np.testing.assert_allclose(result['logits'], expected['policy'][0].numpy()[sample.cells], atol=.01, rtol=0)
-                self.assertAlmostEqual(result['q'], np.tanh(expected['value_logit'].item()/2), delta=.002)
+        histories = [[], NINE_STONES, [[0, 0], [1, 0], [0, 1], [6, 0]], [[4*i, 0] for i in range(10)], [[0, 0], [0, 8], [-8, 3]]]
+        for near in (False, True):
+            torch.manual_seed(19)
+            net = hexnet2.HexNet2(hexnet2.Config(blocks=2, pools='1', near=near)).eval()
+            with torch.no_grad():
+                for parameter in net.parameters():
+                    parameter.add_(.025*torch.randn_like(parameter))  # include the line, pool, context and both heads
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)/export_web.SIMD_FILE
+                self.assertTrue(export_web.export_simd(net, path))
+                results = node(dict(kind='simd', file=str(path), histories=histories))
+            with torch.inference_mode():
+                for history, result in zip(histories, results, strict=True):
+                    with self.subTest(near=near, stones=len(history)):
+                        sample = hexcrop.encode(history, rectangular=True)
+                        expected = net(torch.from_numpy(sample.planes[None]).float())
+                        np.testing.assert_allclose(result['logits'], expected['policy'][0].numpy()[sample.cells], atol=.01, rtol=0)
+                        self.assertAlmostEqual(result['q'], np.tanh(expected['value_logit'].item()/2), delta=.002)
 
     def test_worker_cannot_return_more_endpoints_than_requested(self):
         request=dict(history=[[0,0]],attacker='mover',neural_frontier=1)

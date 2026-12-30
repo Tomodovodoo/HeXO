@@ -1,6 +1,6 @@
 # Strip networks
 
-A strip network (`python/hexnet2.py`) is HexNet's line ResNet made cheap to evaluate. It draws 4 cells around the stones instead of all 8 that are legal, and has 6 blocks instead of 10. In full batches an evaluation takes 0.36 of the GPU time of checkpoint 565000 (10 blocks, 96 channels), so a search in the same GPU time looks at 2.6 times as many positions.
+A strip network (`python/hexnet2.py`) is HexNet's line ResNet made cheap to evaluate. It draws the cells within 4 steps of a stone instead of all 8 that are legal, and has 6 blocks instead of 10. In full batches an evaluation takes 0.36 of the GPU time of checkpoint 565000 (10 blocks, 96 channels), so a search in the same GPU time looks at 2.6 times as many positions.
 
 ## Why small
 
@@ -42,16 +42,29 @@ Both then played other engines with 1,000 ms a turn, in pairs that swap the colo
 - A match ended after 16 games if one side had 85% of the points by then.
 - Lobster plays only on its own server. Bubble thought as long as Lobster's answers took on average, 1.5 to 2 s.
 
+### All games, not the newest
+
+In that night the learner drew only from the newest 40% of its games. Step 605,000 already had +71 Elo (+38 to +106, at 128 simulations a stone) over step 600,000, and the 11,000 steps after it added nothing that could be measured. In the morning 616,000 trained 4,000 more steps, seven minutes, on all 1.86 million searched positions of the night, with the learning rate on a new cosine. These are matches with 264 simulations a stone on both sides:
+
+| Network | Against | Elo | 95% interval | Pairs |
+|---|---|---:|---|---:|
+| 616,000 | 600,000 | +52 | +22 to +83 | 250 |
+| 616,000, 4,000 more steps on all games | 616,000 | +55 | +17 to +94 | 150 |
+| The same, and only the cells near stones | 600,000 | +145 | +110 to +184 | 200 |
+| That one after 8,000 more steps on the same games | itself before them | -4 | -42 to +35 | 150 |
+
+So the learner needs its older games, and after a few passes over them it needs new ones. By its loss on held-out games the network was no better than 616,000 on the newest third and clearly better on the rest. `strip_live.py` draws from the newest 10 million positions.
+
 ## The network
 
-`hexnet2.Config` holds the size. The defaults are the winning ones: 96 channels, 6 blocks of which 2 and 5 are pooled, a margin of 4.
+`hexnet2.Config` holds the size. The defaults are the winning ones: 96 channels, 6 blocks of which 2 and 5 are pooled, the cells within 4 steps of a stone.
 
 What differs from HexNet:
 
 - Batch norms are frozen into scales and biases, so training and play compute the same function.
 - The heads predict five move distributions, the result, three averages of later search values, the error to expect, where stones will stand and the winning line. A search reads the first move distribution and the result; the others only shape the training.
 - `convert` turns a HexNet into the strip network with a margin of 8 that computes the same function, `keep` takes blocks and cells away, `grow` adds blocks and channels.
-- With `near` the network sees only the cells within `margin` steps of a stone, not the whole rectangle around them. The [solo engine](gpu-kernels.md#solo-engine) then computes 104,000 positions a second instead of 75,600 (margin 4, full batches). A network needs some training to play this way. After 6,000 steps from the released one it was not measurably weaker at equal simulations (-22 Elo [-109, 61], 31 pairs). It is not in use, because with the solo engine self-play waits for the processor and not for the GPU.
+- With `near`, the default, the network sees only the cells within `margin` steps of a stone, not the whole rectangle around them. The [solo engine](gpu-kernels.md#solo-engine) then computes 104,000 positions a second instead of 75,600 (margin 4, full batches). A network that was trained on rectangles needs some training to play this way: 4,000 steps were enough for step 616,000. A checkpoint says which kind it is, and `init --no-near` makes one of the older kind.
 
 `hexnet.load_model` reads both kinds. Self-play, matches, timed play and the play page take a strip checkpoint wherever they take a HexNet, and run it on the [solo engine](gpu-kernels.md#solo-engine). `python/export_web.py` writes the same two graphs for the browser.
 

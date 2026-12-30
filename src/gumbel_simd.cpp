@@ -1,5 +1,6 @@
 // Browser inference for a packed 96-channel HexNet2 (python/export_web.py).
-// One board per worker. Only the cells inside the network margin enter the trunk.
+// One board per worker. Only the cells that the network draws enter the trunk.
+#include "gumbel_feed.hpp"
 #include "thread_error.hpp"
 #include <wasm_simd128.h>
 #include <algorithm>
@@ -103,13 +104,14 @@ struct Block {
 };
 
 struct Network {
- int inset;
+ int inset,near;    // a crop without `inset` cells on every side, or only those of its cells within `near` steps of a stone
  Conv stem;
  std::vector<Block> blocks;
  Affine norm;
  Linear context,hidden,policy,far,valueHidden,value;
  std::vector<float> x,y,z,result;
- std::vector<int16_t> q;
+ std::vector<int16_t> q,drawing;
+ std::vector<int> cells,index;    // the drawn cells of the box, and for every cell of the box its number among them
  std::vector<Neighbours> neighbours;
  std::vector<Line> line;
 
@@ -118,48 +120,56 @@ struct Network {
   for(int i=0;i<count;++i)blocks.emplace_back(r,(pools>>i)&1);
   return blocks;
  }
- Network(Reader& r,const uint32_t* h):inset(h[1]),stem(r,inputs),blocks(trunk(r,h[2],h[3])),norm(r),
+ Network(Reader& r,const uint32_t* h,int near):inset(h[1]),near(near),stem(r,inputs),blocks(trunk(r,h[2],h[3])),norm(r),
   context(r,2*channels,h[4]),hidden(r,channels,h[4]),policy(r,h[4],1),far(r,2*channels,1),
   valueHidden(r,2*channels,h[5]),value(r,h[5],1){
   if(r.left)throw std::runtime_error("Unexpected Bubble SIMD weights");
  }
 
- // One index past the board is a zero cell. Build the neighbourhoods
- // once for all blocks, including the three 11-cell depthwise lines.
- void layout(int w,int h){
-  const int n=w*h,padded=(n+tile-1)/tile*tile;
+ // Which cells of the box `board`, with rows `stride` apart, the network draws: returns how many. One index past them is a
+ // zero cell. Build the neighbourhoods once for all blocks, including the three 11-cell depthwise lines.
+ int layout(const uint8_t* board,int stride,int w,int h){
+  index.assign(w*h,near?0:1);cells.clear();
+  if(near)for(int b=0;b<h;++b)for(int a=0;a<w;++a)if(board[b*stride+a]&3)
+   for(int d=std::max(-near,-b);d<=std::min(near,h-1-b);++d)
+    for(int e=std::max({-near,-near-d,-a});e<=std::min({near,near-d,w-1-a});++e)index[(b+d)*w+a+e]=1;
+  for(int i=0;i<w*h;++i)if(index[i])cells.push_back(i);
+  const int n=int(cells.size()),padded=(n+tile-1)/tile*tile;
+  std::replace(index.begin(),index.end(),0,n);
+  for(int i=0;i<n;++i)index[cells[i]]=i;
   x.resize(padded*channels);y.resize((padded+1)*channels);z.resize(padded*channels);
-  q.resize((padded+1)*channels);result.resize(n+2);
+  q.resize((padded+1)*channels);result.resize(w*h+2);
   neighbours.resize(padded);line.resize(n);
-  auto at=[=](int a,int b){return unsigned(a)<unsigned(w) && unsigned(b)<unsigned(h)?b*w+a:n;};
+  auto at=[&](int a,int b){return unsigned(a)<unsigned(w) && unsigned(b)<unsigned(h)?index[b*w+a]:n;};
   for(int i=0;i<n;++i){
-   const int a=i%w,b=i/w;
+   const int a=cells[i]%w,b=cells[i]/w;
    neighbours[i]={at(a,b-1),at(a+1,b-1),at(a-1,b),i,at(a+1,b),at(a-1,b+1),at(a,b+1)};
    for(int d=-reach;d<=reach;++d){
     line[i][5+d]=at(a+d,b);line[i][16+d]=at(a,b+d);line[i][27+d]=at(a+d,b-d);
    }
   }
   for(int i=n;i<padded;++i)neighbours[i].fill(n);
+  return n;
  }
 
  // All 26 nonzero input features are multiples of 1/18. Count each
- // open six-window once, crediting every cell it covers (hexstrip.features).
- void features(const uint8_t* crop,int stride,int w,int h,int remaining){
-  constexpr int unit=18;
-  std::fill_n(q.data(),(w*h+1)*inputs,0);
-  for(int b=0;b<h;++b)for(int a=0;a<w;++a){
-   const auto bits=crop[(b+inset)*stride+a+inset];
-   auto* f=q.data()+(b*w+a)*inputs;
+ // open six-window of drawn cells once, crediting every cell it covers (hexstrip.features).
+ void features(const uint8_t* board,int stride,int w,int h,int remaining){
+  constexpr int unit=18;const int n=int(cells.size());
+  drawing.assign(w*h*inputs,0);
+  for(int i:cells){
+   const auto bits=board[i/w*stride+i%w];
+   auto* f=drawing.data()+i*inputs;
    f[0]=(bits&1)*unit;f[1]=((bits>>1)&1)*unit;f[2]=((bits>>2)&1)*unit;
    f[3]=unit;f[remaining+3]=unit;f[6]=((bits>>3)&1)*unit;f[7]=((bits>>4)&1)*unit;
   }
   for(int axis=0;axis<3;++axis){
    const int dx=axis!=1,dy=axis==0?0:axis==1?1:-1,step=(dy*w+dx)*inputs;
    for(int b=0;b<h;++b)if(unsigned(b+5*dy)<unsigned(h))for(int a=0;a+5*dx<w;++a){
-    auto* f=q.data()+(b*w+a)*inputs;
-    int own=0,other=0;
-    for(int t=0;t<6;++t){own+=f[t*step];other+=f[t*step+1];}
-    if((own==0)==(other==0))continue;
+    auto* f=drawing.data()+(b*w+a)*inputs;
+    int own=0,other=0,drawn=0;
+    for(int t=0;t<6;++t){own+=f[t*step];other+=f[t*step+1];drawn+=f[t*step+3];}
+    if((own==0)==(other==0) || drawn!=6*unit)continue;
     const int side=other!=0,count=(own+other)/unit;
     for(int t=0;t<6;++t){
      auto* cell=f+t*step;
@@ -172,6 +182,8 @@ struct Network {
     }
    }
   }
+  for(int i=0;i<n;++i)std::copy_n(drawing.data()+cells[i]*inputs,inputs,q.data()+i*inputs);
+  std::fill_n(q.data()+n*inputs,inputs,0);
  }
 
  // Affine + ReLU, with a board-local scale (independent of batch order).
@@ -221,9 +233,10 @@ struct Network {
  const float* forward(const uint8_t* crop,int height,int width,int remaining){
   if(!crop || width<1 || height<1 || width>256 || height>256 || (remaining!=1 && remaining!=2))
    throw std::runtime_error("Invalid Bubble SIMD crop");
-  const int w=std::max(0,width-2*inset),h=std::max(0,height-2*inset),n=w*h;
-  layout(w,h);
-  features(crop,width,w,h,remaining);
+  const int w=std::max(0,width-2*inset),h=std::max(0,height-2*inset);
+  const auto* board=crop+inset*width+inset;
+  const int n=layout(board,width,w,h);
+  features(board,width,w,h,remaining);
   stem.apply<inputs,false>(n,neighbours.data(),q.data(),1.f/18,x.data());
   float pooled[2*channels],bias[channels],ctx[256],temp[512];
   for(auto& block:blocks){
@@ -242,9 +255,10 @@ struct Network {
   far.apply(pooled,result.data());
   valueHidden.apply(pooled,temp,nullptr,true);value.apply(temp,result.data()+1);
   context.apply(pooled,ctx);
+  std::fill(result.begin()+2,result.end(),packing::UNSEEN);
   for(int i=0;i<n;++i){
    hidden.apply(z.data()+i*channels,temp,ctx,true);
-   policy.apply(temp,result.data()+2+i);
+   policy.apply(temp,result.data()+2+cells[i]);
   }
   for(float v:result)if(!std::isfinite(v))throw std::runtime_error("Nonfinite Bubble SIMD prediction");
   return result.data();
@@ -257,9 +271,11 @@ extern "C" {
 void* hxnet_new(const uint8_t* data,size_t bytes){
  try {
   Reader r{data,bytes};auto* h=r.take<uint32_t>(6);
-  if(h[0]!=0x31535848 || h[1]>6 || !h[2] || h[2]>32 || !h[4] || h[4]>256 || h[4]%4 || !h[5] || h[5]>512 || h[5]%4)
+  // The second format is that of networks which draw only the cells near stones: it says how near.
+  const uint32_t near=h[0]==0x32535848?*r.take<uint32_t>(1):0;
+  if((h[0]!=0x31535848 && !near) || near>8 || h[1]>6 || !h[2] || h[2]>32 || !h[4] || h[4]>256 || h[4]%4 || !h[5] || h[5]>512 || h[5]%4)
    throw std::runtime_error("Invalid Bubble SIMD weights");
-  return new Network(r,h);
+  return new Network(r,h,int(near));
  }catch(const std::exception& e){gumbel::error=e.what();return nullptr;}
 }
 void hxnet_free(void* p){delete static_cast<Network*>(p);}

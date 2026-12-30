@@ -24,6 +24,7 @@ from torch.nn import functional as F
 import hexcrop
 import hexnet
 import hexnet2
+import hexstrip
 from hexstrip import AXES, TAPS
 
 OPSET = 17
@@ -141,15 +142,14 @@ class WebNet(nn.Module):
 
 
 class StripWebNet(WebNet):
-    """HexNet2 inference over the same graph input. Its boards are the crops without `inset` cells on every side; a legal
-    cell outside them holds its share of the far logit, as in HexNet2.forward."""
+    """HexNet2 inference over the same graph input. Its boards are the crops without `inset` cells on every side, or only
+    their cells near stones; a legal cell outside them holds its share of the far logit, as in HexNet2.forward."""
 
     def __init__(self, model):
         nn.Module.__init__(self)
         c, model = model.config, model.cpu().float().eval()
-        if c.near:
-            raise ValueError('The browser draws whole boards, not only the cells near stones')
         self.inset, self.eps, self.inputs = hexnet2.HALO-c.margin, 1e-5, 28    # 26 features and two zero channels
+        self.near = c.margin if c.near else 0
         hexagon = lambda weight: _hexagon(weight.detach())
         tensors = dict(stem=hexagon(model.stem[..., :self.inputs]), context=model.policy_context.weight,
                        windows=_windows(range(6)).repeat(4, 1, 1, 1), covers=_windows(range(-5, 1)).repeat(12, 1, 1, 1))
@@ -158,6 +158,10 @@ class StripWebNet(WebNet):
             weight, bias = norm()
             tensors.update({f'{name}_mean': torch.zeros_like(bias), f'{name}_var': torch.full_like(bias, 1-self.eps),
                             f'{name}_weight': weight, f'{name}_bias': bias})
+        if self.near:
+            centre = torch.zeros(1, 2*self.near+1, 2*self.near+1)
+            centre[0, self.near, self.near] = 1
+            tensors['ball'] = hexstrip.near(centre, self.near)[:, None].float()
         self.blocks = []
         for i, block in enumerate(model.blocks):
             tensors.update({f'b{i}_conv1': hexagon(block.conv1), f'b{i}_conv2': hexagon(block.conv2), f'b{i}_line': _line_kernel(block.taps)})
@@ -194,6 +198,9 @@ class StripWebNet(WebNet):
         crop, legal = features[:, 3:4], features[:, 2:3]
         inner = (lambda x: x[:, :, d:-d, d:-d]) if d else (lambda x: x)
         board = crop[:, :, :-2*d, :-2*d]*crop[:, :, 2*d:, 2*d:] if d else crop
+        if self.near:
+            stones = inner(features[:, :1]+features[:, 1:2])
+            board = board*F.conv2d(stones, t('ball'), padding=self.near).clamp(max=1)
         scale = 1/board.float().sum((2, 3), keepdim=True).clamp(min=1)
         x = F.conv2d(self.features(inner(features[:, :8])*board, board), self.stem, padding=1)
         for i, _, pooled in self.blocks:
@@ -251,7 +258,7 @@ def export_simd(model, path):
     at its original margin of eight.
     """
     c = model.config
-    if c.channels != 96 or not 1 <= c.blocks <= 32 or getattr(c, 'near', False):
+    if c.channels != 96 or not 1 <= c.blocks <= 32:
         return False
     if not isinstance(model, hexnet2.HexNet2):
         if c.block != 'pre' or c.line_blocks or c.line_length != 11:
@@ -261,6 +268,8 @@ def export_simd(model, path):
     if not (0 < c.policy_hidden <= 256 and 0 < c.value_hidden <= 512) or c.policy_hidden % 4 or c.value_hidden % 4:
         return False
     header = [0x31535848, hexnet2.HALO-c.margin, c.blocks, sum(1 << i for i in c.pooled), c.policy_hidden, c.value_hidden]
+    if c.near:    # another format, with one field more
+        header = [0x32535848, *header[1:], c.margin]
     parts = [np.asarray(header, dtype='<u4').tobytes()]
 
     def floats(*tensors):

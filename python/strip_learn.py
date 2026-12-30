@@ -638,7 +638,7 @@ def quality(out, b):
                 middle_error=(((p[:, 2]-b.value[:, 2])**2*b.value_weight[:, 2]).sum(), b.value_weight[:, 2].sum()))
 
 
-def initialise(run, source, settings, channels, blocks, pools=(), margin=4, near=False, seed=0):
+def initialise(run, source, settings, channels, blocks, pools=(), margin=4, near=True, seed=0):
     """Create a run whose network is `source` (a HexNet or HexNet2 checkpoint), grown or cut to the given size and boards."""
     from hexnet import load_model
     run = Path(run)
@@ -678,7 +678,7 @@ def main():
     q.add_argument('--channels', type=int, default=96), q.add_argument('--blocks', type=int, default=6)
     q.add_argument('--pools', default='', help='blocks to pool besides those of the source, comma-separated')
     q.add_argument('--margin', type=int, default=4, help='cells drawn around the stones')
-    q.add_argument('--near', action='store_true', help='draw only the cells within `margin` steps of a stone, not their whole box')
+    q.add_argument('--near', action=argparse.BooleanOptionalAction, default=True, help='draw only the cells within `margin` steps of a stone, not their whole box')
     q.add_argument('--set', action='append', default=[], metavar='NAME=JSON', help='override a setting')
     q = sub.add_parser('train')
     q.add_argument('run'), q.add_argument('--cycles', type=int, default=1), q.add_argument('--steps', type=int)
