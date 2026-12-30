@@ -22,6 +22,26 @@ Each is one match of 250 pairs, on openings kept for this test; both games of a 
 
 The gain comes from speed. With 340 simulations a stone on both sides and the same search, the 6-block network scored -17 Elo (-49 to +14, 200 pairs). So it helps wherever the network takes most of the time: in batches on the GPU, in the browser and on a processor. A single game on a fast GPU is limited by the one thread that runs its search: in turns of 400 ms on a busy machine the 6-block network searched 1.2 to 1.3 times as many simulations as 565000.
 
+### After a night of self-play
+
+On 30 December 2026 the loop [below](#in-a-training-run) took this network from step 600,000 to 616,000 in 3 hours and 50 minutes on one RTX 3070 Ti, with 56,000 games and 4.5 million searched placements. With 264 simulations a stone on both sides the new network gained 52 Elo (+22 to +83) over the old one, in 250 pairs on openings that neither had trained on.
+
+Both then played other engines with 1,000 ms a turn, in pairs that swap the colours. Each cell has the games won and lost and the difference in Elo:
+
+| Opponent | Step 616,000 | Step 600,000 |
+|---|---|---|
+| Six 1.3.3, on the same GPU | 33-15, +137 (+32 to +275) | 23-8, +183 (+44 to +426) |
+| Checkpoint 565000 with the same search | 13-3, +255 (+95 to +834) | 10-6, +89 (-85 to +330) |
+| Strix 237000 | 15-1 | 16-0 |
+| Seal, Shrimp and Drip, 16 games each | 48-0 | 48-0 |
+| Lobster, online, 512 simulations | 9-3, +191 (+21 to +599) | |
+
+- Every game ended with six in a row, none by a clock.
+- Bubble used 500 to 800 ms a turn on average, since it plays a proven win at once. Six used 970 ms and searched 5,800 positions in a median turn.
+- Strix, Seal, Shrimp and Drip ran on the processor. Strix and Shrimp take an amount of work, not a time, so a controller held their average turn at 1,000 ms.
+- A match ended after 16 games if one side had 85% of the points by then.
+- Lobster plays only on its own server. Bubble thought as long as Lobster's answers took on average, 1.5 to 2 s.
+
 ## The network
 
 `hexnet2.Config` holds the size. The defaults are the winning ones: 96 channels, 6 blocks of which 2 and 5 are pooled, a margin of 4.
