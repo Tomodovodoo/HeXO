@@ -1428,6 +1428,22 @@ struct Tree : Settings {
   study(path,1);heed(path,node);path.report={};
   if(graph && node.exact_winner>=0){learn(node);revise(node);}
  }
+ // One of the positions whose evaluation the searches from this root have asked for, each as likely as another: at a node
+ // of N visits a walk from the root ends with chance 1/N, else it goes on to a child in proportion to its visits. Returns
+ // the stones that lead there, and who has won there if that is proven by now. Without stones the walk has ended at the
+ // root, at a position that the graph has forgotten or at one that needed no evaluation.
+ std::pair<std::vector<Cell>,int> draw(std::mt19937_64& from)const {
+  std::vector<Cell> way;const Node* at=root.get();
+  while(at->exact_winner<0){
+   uint64_t visits=1;for(const auto& e:at->states)visits+=uint64_t(e.visits);
+   uint64_t left=from()%visits;if(!left)break;
+   auto e=at->states.begin();for(--left;left>=uint64_t(e->visits);++e)left-=uint64_t(e->visits);
+   if(!e->child)return {};
+   way.push_back(at->action(e->action));at=e->child.get();
+  }
+  if(!at->expanded || at->blind || !at->prediction)return {};
+  return {std::move(way),at->exact_winner};
+ }
  // The root of a search deserves more: the budget of any other position for every fourth simulation, up to 64 times.
  int attention()const {return std::clamp(budget/4,1,64);}
  // An expanded root of an earlier search. Views below the game's position treat theirs like any other position.

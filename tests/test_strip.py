@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -11,9 +12,10 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+import branches
 import bubble
 import dense_config
-from dense_data import holdout_key, player_at
+from dense_data import holdout_key, player_at, shard_dirs
 import dense_selfplay
 from hexo import Game
 import hexcrop
@@ -547,6 +549,58 @@ class Live(unittest.TestCase):
             self.assertEqual(json.loads((run/'learner-status-strip.json').read_text())['stage'], 'idle')
             if torch.cuda.is_available():    # without a number it is the current one
                 strip_learn.Learner(run/'strip', 'cuda')
+
+    def test_actors_search_positions_beside_their_games_and_the_learner_draws_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run, small = Path(folder)/'run', Path(folder)/'7.pt'
+
+            def learn(*args):
+                with mock.patch('sys.argv', ['strip_live.py', '--run', str(run), *args]):
+                    strip_live.main()
+            actor = dense_config.ActorSettings(
+                games_in_flight=4, hybrid_producers=2, leaf_batch=64, full_sims=96, cheap_sims=8, full_fraction=.5, root_samples=8,
+                branch_fraction=.5, branch_sims=16, search_budget_jitter=.5, max_plies=14, shard_games=2, model_source='newest')
+            dense_config.save(run, dense_config.RunConfig(device='cpu', actor=actor, learner=dense_config.LearnerSettings(samples_per_row=1.)))
+            hexnet2.save_model(small, hexnet2.HexNet2(hexnet2.Config(32, 2, '1', policy_hidden=8, value_hidden=16)))
+            learn('--source', str(small), '--phases', '0')
+            dense_selfplay.worker(SimpleNamespace(run=str(run), worker=0, games=5, initial_model=None))
+            searched = strip_live.pack(run)
+            store = replay.Store(run/'strip'/'store')
+            table = branches.Branches(store)
+            self.assertEqual(store.meta['count']['game'], 5)
+            self.assertGreater(len(table.ply), 5)
+            self.assertEqual(searched, (np.diff(store.offset) > 0).sum()+(np.diff(table.offset) > 0).sum())
+            played = [[*map(tuple, e['moves'])] for path in shard_dirs(run) for e in json.loads((path/'episodes.json').read_text())]
+            rows = np.arange(len(table.ply))
+            mini, plies = table.positions(rows)
+            for k, at in zip(rows, plies):
+                moves = [*map(tuple, mini.moves[mini.start[k]:at].tolist())]
+                own = int(table.way[k+1]-table.way[k])
+                self.assertGreater(own, 0)
+                self.assertIn(moves[:len(moves)-own], [game[:len(moves)-own] for game in played])
+                position = Game(moves)
+                self.assertLess(position.winner, 0)
+                cells = [*map(tuple, mini.cell[mini.offset[at]:mini.offset[at+1]].tolist())]
+                self.assertTrue(all(position.legal(*cell) for cell in cells))
+                if cells:
+                    self.assertAlmostEqual(float(mini.prob[mini.offset[at]:mini.offset[at+1]].sum()), 1, delta=1e-4)
+                    self.assertTrue(8 <= table.sims[k] <= 24)
+                else:    # proven, in the game's search or in its own
+                    self.assertEqual(abs(table.proven[k]), 1)
+                if table.proven[k]:
+                    self.assertEqual(table.value[k], table.proven[k])
+                position.close()
+            held, rest = (set(table.rows(.5, validation).tolist()) for validation in (True, False))
+            self.assertEqual((held | rest, held & rest), (set(rows.tolist()), set()))
+            for strip in mini.render(plies, mini.tighten(plies, np.zeros(len(plies), int)), margin=4):    # nothing of a future
+                self.assertFalse(strip.targets['known'].any() or strip.targets['weight'][:, 1:].any())
+            del store, table, mini
+            file = run/'strip'/'config.json'
+            settings = json.loads(file.read_text())
+            self.assertEqual([p['source'] for p in settings['parts']], ['*', branches.FOLDER])
+            file.write_text(json.dumps(settings | dict(steps=2, check=2, batch=8, warmup=1, held_out=.1, validation=8)))
+            learn('--phases', '1')
+            self.assertEqual(torch.load(run/'strip'/'state.pt', weights_only=True)['step'], 9)
 
 
 if __name__ == '__main__':

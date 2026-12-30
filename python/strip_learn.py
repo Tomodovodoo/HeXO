@@ -34,6 +34,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+import branches
 import hexnet2
 from hexnet2 import POLICIES, VALUES
 import hexstrip
@@ -49,7 +50,7 @@ class Part:
     """A share of every batch: trainable positions of the sources matching `source`, those with the policy of a full search
     (True), with that of a quick one ('quick'), without any (False) or all (None). `policy`, `value` and `teacher` scale the
     losses against the search policy, the values and the teacher for its rows. `newest` limits the part to the positions
-    stored last; 0 takes all."""
+    stored last; 0 takes all. The source 'branches' are positions beside the games (branches.py), which have no teacher."""
     source: str
     share: float
     searched: bool | str | None = True
@@ -63,10 +64,17 @@ class Part:
         """Of its rows in an Item."""
         return self.policy, self.value, self.teacher
 
+    @property
+    def beside(self):
+        """Whether its rows are those of the store's Branches."""
+        return self.source == branches.FOLDER
+
     def rows(self, store, held_out, validation=False, lessons=None):
         """Its training positions, ascending, or the held-out ones of the same period; with a teacher weight only those that
         `lessons` cover, if given."""
         def pick(validation):
+            if self.beside:
+                return branches.Branches(store).rows(held_out, validation, self.searched)
             return np.sort(np.concatenate([np.zeros(0, np.int64)]+[
                 store.rows(s, policy=self.searched, validation=validation, fraction=held_out)
                 for s in store.meta['sources'] if fnmatch.fnmatchcase(s, self.source)]))
@@ -76,7 +84,7 @@ class Part:
         rows = rows[np.searchsorted(rows, first):]
         if self.teacher and lessons is not None:
             rows = rows[lessons.has(rows)]
-        if not len(rows) and not validation:
+        if not len(rows) and not validation and not self.beside:    # a young run has none yet
             raise ValueError(f'No positions for {self}; the store has {store.meta["sources"]}, and strip_lessons.py judges them')
         return rows
 
@@ -138,7 +146,7 @@ class Epochs:
 
     def __init__(self, store, part, held_out, seed, lessons=None, surprise=0.):
         self.rows, self.seed, self.current = part.rows(store, held_out, lessons=lessons), seed, None
-        self.ends = emphasis(store, self.rows, surprise).cumsum() if surprise and part.policy else None
+        self.ends = emphasis(store, self.rows, surprise).cumsum() if surprise and part.policy and not part.beside else None
 
     def epoch(self, k):
         if self.current is None or self.current[0] != k:
@@ -187,19 +195,25 @@ class Feed:
         self.store, self.s, self.config, self.lessons, self.pin = store, s, config, lessons, pin
         parts = [Part(**p) for p in s.parts]
         self.epochs = [Epochs(store, p, s.held_out, (s.seed, i), lessons, s.surprise) for i, p in enumerate(parts)]
-        share = np.cumsum([0]+[p.share for p in parts])/sum(p.share for p in parts)
-        self.counts = np.diff(np.round(share*s.batch).astype(int))
+        share = np.cumsum([0]+[p.share if len(e.rows) else 0. for p, e in zip(parts, self.epochs)])
+        self.counts = np.diff(np.round(share/share[-1]*s.batch).astype(int))
         self.weights = np.repeat([p.weights for p in parts], self.counts, 0).astype(np.float32)
+        self.beside, self.branches = np.repeat([p.beside for p in parts], self.counts), branches.Branches(store)
         self.queue, self.stop = queue.Queue(depth), threading.Event()
         self.thread = threading.Thread(target=self._run, args=(first,), daemon=True)
         self.thread.start()
 
     def batch(self, step):
         rows = np.concatenate([e.take(step*n, n) for e, n in zip(self.epochs, self.counts.tolist())])
-        symmetry = symmetries(self.store, rows, np.random.default_rng((self.s.seed, 1 << 20, step)))
-        weights = self.weights.copy()
-        weights[:, 0] *= self.store.trust[rows]
-        return render(self.store, rows, symmetry, weights, self.config, self.s.max_cells, self.s.min_cells, self.lessons, self.pin)
+        rng, sizes = np.random.default_rng((self.s.seed, 1 << 20, step)), (self.config, self.s.max_cells, self.s.min_cells)
+        own, weights = rows[~self.beside], self.weights[~self.beside]
+        weights[:, 0] *= self.store.trust[own]
+        item = render(self.store, own, symmetries(self.store, own, rng), weights, *sizes, self.lessons, self.pin)
+        if self.beside.any():
+            store, others = self.branches.positions(rows[self.beside])
+            weights = self.weights[self.beside]
+            item.boards += render(store, others, symmetries(store, others, rng), weights, *sizes, pin=self.pin).boards
+        return item
 
     def _run(self, step):
         try:
@@ -598,10 +612,12 @@ class Learner:
             rows = np.sort(rng.permutation(rows)[:s.validation])
             sums = {}
             for k in range(0, len(rows), s.batch):
-                part_rows = rows[k:k+s.batch]
+                table, part_rows = store, rows[k:k+s.batch]
+                if part.beside:
+                    table, part_rows = branches.Branches(store).positions(part_rows)
                 weights = np.repeat(np.array([[1, 1, part.teacher > 0]], np.float32), len(part_rows), 0)
-                for boards in render(store, part_rows, symmetries(store, part_rows, rng), weights, model.config, s.max_cells,
-                                     s.min_cells, lessons).boards:
+                for boards in render(table, part_rows, symmetries(table, part_rows, rng), weights, model.config, s.max_cells,
+                                     s.min_cells, None if part.beside else lessons).boards:
                     b = Batch(boards, weights, self.device)
                     heads = model.heads(b.strip)
                     for name, (total, weight) in {**objective(heads, b, s)[1], **quality(heads, b)}.items():
@@ -648,7 +664,8 @@ def initialise(run, source, settings, channels, blocks, pools=(), margin=4, near
         model = hexnet2.keep(model, range(min(blocks, model.config.blocks)), margin, near)
     if (channels, blocks) != (model.config.channels, model.config.blocks) or pools:
         store, rng = replay.Store(settings.store), np.random.default_rng(seed)
-        rows = np.unique(np.concatenate([Part(**p).rows(store, settings.held_out) for p in settings.parts]))
+        rows = np.unique(np.concatenate([Part(**p).rows(store, settings.held_out) for p in settings.parts
+                                         if not Part(**p).beside]))
         rows = rng.choice(rows, 64, replace=False)
         boards = max(store.render(rows, store.tighten(rows, rng.integers(0, 12, 64)), margin=margin, near=near, max_cells=16000),
                      key=lambda b: len(b.codes))

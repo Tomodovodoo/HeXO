@@ -178,6 +178,11 @@ class ActorSettings:
     fork_early_choices: int = 12
     fork_anywhere_choices: int = 36
     fork_min_choices: int = 3
+    # Positions beside the games (dense_selfplay.Branches): this share of the games in flight are single searches of
+    # branch_sims simulations, with search_budget_jitter, of positions that the full searches have asked the network about.
+    # Only the hybrid scheduler has them; 0 = none.
+    branch_fraction: float = .33
+    branch_sims: int = 192
     net_kernels: str = 'reference'  # opt-in Triton features, normalization and inference LineConv
     cuda_graphs: bool = False  # reuse bounded CUDA graphs for frozen fused actor models
 
@@ -236,6 +241,8 @@ class ActorSettings:
             raise ValueError('root temperatures and their half-life must be finite and positive')
         if self.game_graph < 0 or not 0 <= self.pv_check < .5 or self.pv_check and not self.game_graph:
             raise ValueError('game_graph must be nonnegative and pv_check in [0, 0.5) with a game graph')
+        if not 0 <= self.branch_fraction < 1 or self.branch_sims < 1:
+            raise ValueError('branch_fraction must lie in [0, 1) and branch_sims be positive')
         if self.cheap_root_samples < 1 or self.solver_leaf_nodes < 0:
             raise ValueError('cheap_root_samples must be positive and solver_leaf_nodes nonnegative')
         if self.net_kernels not in ('reference', 'fused'):

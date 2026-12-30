@@ -812,6 +812,12 @@ inline RootEvent Producer::result(int index,uint64_t token,uint64_t sequence){
  for(size_t ply=0;ply<o.focus.size();++ply){auto fact=o.game->outcomes.find(prefixes[ply].first);if(fact!=o.game->outcomes.end()){
   if(count++)out<<',';out<<'['<<ply<<','<<fact->second.winner<<','<<fact->second.distance<<",[";size_t actions=0;
   for(auto& edge:fact->second.edges)if(edge.winner==fact->second.winner && edge.distance==fact->second.distance){if(actions++)out<<',';out<<'['<<edge.action.q<<','<<edge.action.r<<']';}out<<"]]";}}
+ // Two positions from within a search of some size, which self-play searches by themselves (dense_selfplay.Branches).
+ out<<"],\"drawn\":[";
+ if(!sequence && n.exact_winner<0 && o.views[0].completed>=64){
+  std::mt19937_64 from(key.a^token);size_t listed=0;
+  for(int i=0;i<2;++i)if(const auto [way,winner]=t.draw(from);!way.empty()){if(listed++)out<<',';out<<'['<<winner<<',';cells(way);out<<']';}
+ }
  out<<"]}";result.text=out.str();
  return finish(std::move(result));
 }

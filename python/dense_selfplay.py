@@ -24,6 +24,7 @@ import uuid
 import numpy as np
 import torch
 
+import branches as branch_files
 import dense_config
 import dense_data
 import dense_solver
@@ -707,13 +708,15 @@ class SelfPlayGame:
     (metadata, moves) from Forks records origin 'fork' and `fork`; ordinary games record origin 'selfplay'.
     `network_values` stores uncorrected predictions for trained searched plies; record_network_values
     fills missing predictions before the worker saves a completed episode.
+    `branches`, the worker's Branches, gets positions that the game's full searches have asked about, and `beside` what it
+    has learnt of them.
     With adjudicate_proven a proven search (+1: the side to move wins, -1: every legal move loses) plays its
     move and ends the game there (`adjudicate`). With proven_line_rows, an applicable two-stone winning
     certificate may start with either legal stone so its continuation teaches both conditional complements."""
 
     def __init__(self, sides, settings, seed, learner=0, opponent=None, restart=None, book=None, *, fork=None,
-                 hybrid=False):
-        self.hybrid = hybrid
+                 hybrid=False, branches=None):
+        self.hybrid, self.branches, self.beside, self.asked = hybrid, branches, [], 0
         if settings.early_prior_fraction and not hybrid and not hasattr(native, 'hxg_eligible'):
             raise ValueError('Raw-prior moves require native root eligibility')
         if hybrid and (settings.graph_nodes <= 0 or settings.pv_check or settings.proven_line_rows):
@@ -841,6 +844,8 @@ class SelfPlayGame:
             row['policy'] = policy.astype(np.float32)
             if result.get('prior_logits') is not None:
                 row['surprise'] = policy_surprise(row['policy'].astype(np.float64), result['prior_logits'])
+        if self.branches is not None and self.is_full and self.opponent is None:
+            self.branches.offer(self, result['drawn'])
         if dense_solver.active(self.solver, self.schedule) or result.get('proven'):
             row.update(proven=result['proven'], proof_turns=result['proof_turns'], solver_nodes=result['solver_nodes'],
                        solver_budget=result['solver_budget'])
@@ -1019,6 +1024,120 @@ class SelfPlayGame:
         if self.adjudicated:
             episode['adjudicated'] = self.adjudicated
         return episode, self.rows
+
+
+class BranchSearch:
+    """A slot of the actor that searches positions beside the games, one after another in one graph, for as long as `branches`
+    has any and the actor plays the model that the slot began with. It is to hybrid_selfplay what a game is."""
+    hybrid, is_full, solver_free, deep_side, opponent, temperature, rows = True, True, False, None, None, 1., ()
+
+    def __init__(self, branches, position, seed):
+        s = branches.settings
+        self.branches, self.settings, self.model, self.seed, self.reason = branches, s, branches.model, seed, None
+        self.rng, self.values = np.random.default_rng(seed), {}
+        self.aim(position)
+        tree = self.model.tree([tuple(m) for m in self.moves], seed, s.tactics, s.search_graph, s.graph_nodes,
+                               **dense_config.search_options(s))
+        checked(native.hxg_round_barrier(tree.ptr, 1))    # as for a hybrid SelfPlayGame
+        self.trees = {self.model: tree}
+
+    @property
+    def game(self):
+        """What it has of a board: the player to move, and close()."""
+        return self
+
+    def aim(self, position):
+        """Turn to the position (game, ply, way): that of `game` before its placement `ply` and then the stones `way`."""
+        self.position = game, ply, way = position
+        self.moves = game.moves[:ply]+way
+        self.player = dense_data.player_at(len(self.moves))
+        center = self.settings.branch_sims
+        spread = int(center*self.settings.search_budget_jitter)
+        self.budget = int(self.rng.integers(center-spread, center+spread+1))
+        self.samples = min(self.settings.root_samples, self.budget)
+
+    def searched(self, result):
+        """Hand the finished search to the game it belongs to; whether another follows."""
+        game, ply, way = self.position
+        value, policy, cells = root_value(result, self.player), result['policy'], result['actions']
+        self.values = {len(self.moves): value}
+        if policy_target(result, self.player):
+            best = np.argsort(-policy, kind='stable')[:128]
+            best = best[policy[best] >= 1e-4]
+            policy, cells = policy[best]/policy[best].sum(), cells[best]
+        else:
+            policy, cells = (), ()
+        game.beside.append((ply, way, self.budget, value, result['proven'], cells, policy))
+        self.branches.searches += 1
+        self.branches.settle(game)
+        self.position = self.branches.take() if self.branches.model is self.model else None
+        if self.position is not None:
+            self.aim(self.position)
+        return self.position is not None
+
+    def close(self):
+        for tree in self.trees.values():
+            tree.close()
+
+
+class Branches:
+    """One worker's searches of positions beside its games, which take up to branch_fraction of its slots.
+
+    Every full search of a game names two of the positions that it asked the network about, each as likely as any other
+    (Tree::draw in gumbel.cpp). They wait here for a slot; when more come than are searched, those that have waited longest go.
+    One that is proven by then needs no search. Whatever is learnt of them belongs to the game (branches.write), so a game that
+    has ended is held back until none of its positions is open."""
+
+    def __init__(self, settings):
+        self.settings = replace(settings, root_noise=0.)
+        self.room = round(settings.branch_fraction*settings.games_in_flight)
+        self.model = None    # the one that the worker plays now
+        self.waiting, self.slots, self.searches, self.held, self.ready = deque(), 0, 0, {}, []
+
+    def offer(self, game, drawn):
+        """Queue the positions [winner or -1, way] that a search of the game's present position has drawn."""
+        game.asked += len(drawn)
+        self.waiting.extend((game, len(game.moves), winner, way) for winner, way in drawn)
+        while len(self.waiting) > 2*self.room:
+            self.settle(self.waiting.popleft()[0])
+
+    def settle(self, game):
+        """One of the game's positions is no longer open."""
+        game.asked -= 1
+        if not game.asked and game in self.held:
+            self.ready.append((game, self.held.pop(game)))
+
+    def take(self):
+        """(game, ply, way) of the open position that has waited longest, or None. Proven ones on the way go to their games."""
+        while self.waiting:
+            game, ply, winner, way = self.waiting.popleft()
+            if winner < 0:
+                return game, ply, way
+            proven = 1 if winner == dense_data.player_at(ply+len(way)) else -1
+            game.beside.append((ply, way, 0, proven, proven, (), ()))
+            self.settle(game)
+
+    def next(self, seed):
+        """Another slot's searches, or None while none are needed."""
+        position = self.take() if self.slots < self.room else None
+        if position is None:
+            return None
+        self.slots += 1
+        return BranchSearch(self, position, seed)
+
+    def landed(self, slot):
+        """Free a slot that has no more to search or whose search has failed."""
+        slot.close()
+        self.slots -= 1
+        if slot.position is not None:
+            self.settle(slot.position[0])
+
+    def ended(self, game, record):
+        """Hand the record of a game that has ended to `ready`, at once or when its last position is settled."""
+        if game.asked:
+            self.held[game] = record
+        else:
+            self.ready.append((game, record))
 
 
 def record_network_values(slots):
@@ -1371,6 +1490,13 @@ def unsearched(rows):
     return sum(bool(r.get('line')) for r in rows)
 
 
+def write_shard(run, name, beside, *shard):
+    """Save the positions beside a shard's games, if the actor searches any, and then the shard, which has the learner read both."""
+    if beside is not None:
+        branch_files.write(run/branch_files.FOLDER/f'{name}.npz', beside)
+    return dense_data.write_shard(run/'shards'/name, *shard)
+
+
 def shard_name(after=''):
     """Millisecond and process name of a new shard, later than `after` (this process's previous shard) so
     shards queued for the writer within one millisecond never share a directory."""
@@ -1412,6 +1538,8 @@ def worker(args):
     state = dict(published(run, args.worker), error=None)
     target = None if args.games is None else args.games+state['games_completed']
     episodes, rows, started = [], [], 0
+    branches = Branches(settings) if settings.hybrid_scheduler and round(settings.branch_fraction*settings.games_in_flight) else None
+    beside = None if branches is None else []    # (its game's place in `episodes`, a position beside it)
     window = deque([(time.perf_counter(), state['positions'], 0)])
     since = dict(time=time.perf_counter(), positions=state['positions'], evals=0)
 
@@ -1513,15 +1641,18 @@ def worker(args):
         fields.update(book_games=sum(e.get('origin') == 'book' for e in episodes),
                       restart_games=sum(e.get('origin') == 'restart' for e in episodes),
                       fork_games=sum(e.get('origin') == 'fork' for e in episodes),
-                      deep_games=sum(e.get('deep_side') is not None for e in episodes))
+                      deep_games=sum(e.get('deep_side') is not None for e in episodes),
+                      branches=len(beside or ()))
         # The writer thread owns these lists; the launcher keeps the GPU busy meanwhile. At most two
         # shards wait to be written, so a stalled disk holds back the main loop instead of memory.
         while len(writes) >= 2:
             written(wait=1)
-        writes.append((writer.submit(dense_data.write_shard, run/'shards'/name, identity, list(episodes), list(rows), 'actor'),
+        writes.append((writer.submit(write_shard, run, name, None if beside is None else list(beside), identity, list(episodes), list(rows), 'actor'),
                        f'shard {name}: {games} games, {len(rows)} rows', fields))
         since.update(time=now, positions=state['positions'], evals=engine.evals)
         episodes.clear(); rows.clear()
+        if beside:
+            beside.clear()
         refresh_sources()
 
     def written(wait=0):
@@ -1536,8 +1667,15 @@ def worker(args):
 
     def fill_slots():
         nonlocal started
-        while len(engine.slots) < settings.games_in_flight and (args.games is None or started < args.games):
+        if branches:
+            branches.model = model
+        while len(engine.slots) < settings.games_in_flight:
             seed = seeds.spawn(1)[0].generate_state(1, np.uint64)[0].item()
+            if branches and (searches := branches.next(seed)):
+                engine.add(searches)
+                continue
+            if args.games is not None and started >= args.games:
+                break
             book, restart = None, None
             fork = forks.take() if forks else None
             if fork is None and start_rng is not None:
@@ -1555,14 +1693,15 @@ def worker(args):
                                         fork=fork, hybrid=settings.hybrid_scheduler))
             else:
                 engine.add(SelfPlayGame([model, model], settings, seed, restart=restart, book=book, fork=fork,
-                                        hybrid=settings.hybrid_scheduler))
+                                        hybrid=settings.hybrid_scheduler, branches=branches))
             started += 1
 
     writer, writes = ThreadPoolExecutor(1, thread_name_prefix='shard-writer'), deque()
     try:
         last = 0.
         while True:
-            if not engine.slots and not engine.closing and args.games is not None and started >= args.games:
+            if (not engine.slots and not engine.closing and args.games is not None and started >= args.games
+                    and not (branches and branches.waiting)):
                 break
             if gate.paused():
                 if not gate.requests and not token_pause:
@@ -1603,24 +1742,34 @@ def worker(args):
             fill_slots()
             if not engine.slots and not engine.closing:
                 break
-            before = engine.searches
+            placed = lambda: engine.searches-(branches.searches if branches else 0)
+            before = placed()
             finished = engine.step()
+            for slot in [slot for slot in finished if isinstance(slot, BranchSearch)]:
+                finished.remove(slot)
+                branches.landed(slot)
             for size in record_network_values(finished):
                 engine.evals += size; engine.calls += 1; engine.full_calls += size == engine.leaf_batch
-            for slot in finished:
-                episode, items = slot.episode()
+            ended = [(slot, slot.episode()) for slot in finished]
+            if branches:
+                for slot, record in ended:
+                    branches.ended(slot, record)
+                ended, branches.ready = branches.ready, []
+            for slot, (episode, items) in ended:
                 if episode['reason'] == 'span':
                     log_event(run, 'actor', 'error', f'worker {args.worker}: game ended at ply {len(episode["moves"])}, '
                               f'a searched position spans more than the largest crop', process=args.worker)
                 episodes.append(episode)
                 rows.extend(dict(r, game=len(episodes)-1) for r in items)
+                if beside is not None:
+                    beside.extend((len(episodes)-1, *position) for position in slot.beside)
                 if forks:
                     forks.offer(episode, model)
                 state['positions'] += unsearched(items)
                 state['games_completed'] += 1; state['terminal'] += episode['winner'] >= 0; state['plies'] += len(episode['moves'])
                 if len(episodes) >= settings.shard_games:
                     publish()
-            state['positions'] += engine.searches-before
+            state['positions'] += placed()-before
             written()
             if time.perf_counter()-last >= 2:
                 status('playing'); last = time.perf_counter()

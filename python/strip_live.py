@@ -24,6 +24,7 @@ import time
 import torch
 
 from bubble import strip_run
+import branches
 import dense_config
 from dense_data import shard_dirs
 from dense_learn import PhaseHeartbeat, STATUS_SECONDS, checkpoints, status_path
@@ -36,14 +37,16 @@ import strip_learn
 POLL_SECONDS = 15.
 WINDOW = 10000000    # positions stored last that a phase draws from; with 700,000 a run stopped getting stronger
 
+PARTS = strip_learn.Part('*', .65, newest=WINDOW), strip_learn.Part(branches.FOLDER, .35, None, newest=WINDOW)    # of a batch
+
 
 def folder(run):
     return Path(run)/'strip'
 
 
 def pack(run, skip=False):
-    """Append the run's new shards to its store, or have it `skip` them for good; returns how many positions with a search
-    policy it holds."""
+    """Append the run's new shards and the positions beside their games to its store, or have it `skip` them for good; returns
+    how many positions with a search policy it holds."""
     writer = replay.Writer(folder(run)/'store')
     try:
         if skip:
@@ -51,7 +54,7 @@ def pack(run, skip=False):
         replay.import_run(writer, 'games', run)
     finally:
         writer.close()
-    return writer.log['policies']
+    return writer.log['policies']+branches.gather(replay.Store(folder(run)/'store'), run, skip)
 
 
 def begin(run, variant, source):
@@ -62,7 +65,7 @@ def begin(run, variant, source):
     if not isinstance(model, hexnet2.HexNet2):
         raise ValueError(f'{source} is no strip network; strip_learn.py makes one from it')
     used = pack(run, skip=True)
-    settings = strip_learn.Settings(str((folder(run)/'store').resolve()), [asdict(strip_learn.Part('*', 1., newest=WINDOW))], check=1000)
+    settings = strip_learn.Settings(str((folder(run)/'store').resolve()), [asdict(p) for p in PARTS], check=1000)
     strip_learn.create(folder(run), model, settings, next((int(n) for n in (source.stem, source.parent.name) if n.isdigit()), 0))
     write_json(run/dense_config.LIVE_VARIANT, dict(variant=variant))
     write_json(folder(run)/'live.json', dict(used=used))
