@@ -315,9 +315,19 @@ def export_onnx(model, path, half):
                       opset_version=OPSET, dynamo=False, do_constant_folding=True)
 
 
+def difference(name, got, want):
+    """Max abs difference of two arrays. A nonfinite value on either side raises ValueError: its difference can be
+    NaN, which `max(worst, nan)` drops."""
+    for side, values in (('ONNX', got), ('PyTorch', want)):
+        if not np.isfinite(values).all():
+            raise ValueError(f'{side} {name} output is not finite')
+    return float(np.abs(got-want).max())
+
+
 def parity(model, path, positions, half=False, rectangular=False):
     """Max abs differences {policy, far, value} of the ONNX graph at `path` under ONNX Runtime's CPU provider
-    against PyTorch's reference path over `positions`; policy over in-crop legal cells."""
+    against PyTorch's reference path over `positions`; policy over in-crop legal cells. A nonfinite compared value
+    on either side raises ValueError."""
     import onnxruntime
     session = onnxruntime.InferenceSession(str(path), providers=['CPUExecutionProvider'])
     samples = [hexcrop.encode(h, rectangular=rectangular) for h in positions]
@@ -329,9 +339,9 @@ def parity(model, path, positions, half=False, rectangular=False):
             features = inputs(model, planes).numpy()
         policy, far, value = session.run(None, dict(features=features.astype(np.float16 if half else np.float32)))
         legal = np.stack([samples[i].planes[2].reshape(-1) > 0 for i in indices])
-        worst['policy'] = max(worst['policy'], float(np.abs(policy-out['policy'].numpy())[legal].max()))
-        worst['far'] = max(worst['far'], float(np.abs(far-out['far'].numpy()).max()))
-        worst['value'] = max(worst['value'], float(np.abs(value-out['value_logit'].numpy()).max()))
+        worst['policy'] = max(worst['policy'], difference('policy', policy[legal], out['policy'].numpy()[legal]))
+        worst['far'] = max(worst['far'], difference('far', far, out['far'].numpy()))
+        worst['value'] = max(worst['value'], difference('value', value, out['value_logit'].numpy()))
     return worst
 
 

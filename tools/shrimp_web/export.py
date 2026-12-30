@@ -242,9 +242,19 @@ def export_onnx(model, path):
                           opset_version=OPSET, dynamo=False, do_constant_folding=True)
 
 
+def difference(name, got, want):
+    """Max abs difference of two arrays. A nonfinite value on either side raises ValueError: its difference can be
+    NaN, which `max(worst, nan)` drops."""
+    for side, values in (('ONNX', got), ('PyTorch', want)):
+        if not np.isfinite(values).all():
+            raise ValueError(f'{side} {name} output is not finite')
+    return float(np.abs(got - want).max())
+
+
 def parity(model, path, rows, batch=8):
     """Max abs differences {policy (over real nodes), value, moves_left} of the graph at `path` under ONNX Runtime's
-    CPU provider against the evaluator's PyTorch forward, over `rows` in batches of `batch`."""
+    CPU provider against the evaluator's PyTorch forward, over `rows` in batches of `batch`. A nonfinite compared
+    value on either side raises ValueError."""
     import onnxruntime
     session = onnxruntime.InferenceSession(str(path), providers=['CPUExecutionProvider'])
     worst = dict(policy=0., value=0., moves_left=0.)
@@ -255,9 +265,9 @@ def parity(model, path, rows, batch=8):
         real = np.zeros(want[0].shape, bool)
         for i, row in enumerate(chunk):
             real[i, :len(row[0])] = True
-        worst['policy'] = max(worst['policy'], float(np.abs(got[0] - want[0])[real].max()))
-        worst['value'] = max(worst['value'], float(np.abs(got[1] - want[1]).max()))
-        worst['moves_left'] = max(worst['moves_left'], float(np.abs(got[2] - want[2]).max()))
+        worst['policy'] = max(worst['policy'], difference('policy', got[0][real], want[0][real]))
+        worst['value'] = max(worst['value'], difference('value', got[1], want[1]))
+        worst['moves_left'] = max(worst['moves_left'], difference('moves_left', got[2], want[2]))
     return worst
 
 
