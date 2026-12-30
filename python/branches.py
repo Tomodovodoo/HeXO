@@ -47,10 +47,10 @@ def gather(store, run, skip=False):
     good; returns how many positions with a policy the store's folder then holds."""
     from dense_data import index_dir
     folder, run = Path(store.folder)/FOLDER, Path(run)
-    names = store.meta['shards'].get('games', [])
+    names, sources = store.meta['shards'].get('games', []), store.meta['sources']
     meta = folder/'meta.json'
     count = json.loads(meta.read_text()) if meta.exists() else None
-    mine = np.flatnonzero(np.asarray(store.source) == store.meta['sources'].index('games')) if names else []
+    mine = np.flatnonzero(np.asarray(store.source) == sources.index('games')) if 'games' in sources else np.zeros(0, int)
 
     def games(name):
         with np.load(index_dir(run)/f'{name}.npz') as index:

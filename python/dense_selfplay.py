@@ -1671,7 +1671,7 @@ def worker(args):
             branches.model = model
         while len(engine.slots) < settings.games_in_flight:
             seed = seeds.spawn(1)[0].generate_state(1, np.uint64)[0].item()
-            if branches and (searches := branches.next(seed)):
+            if branches and engine.free and (searches := branches.next(seed)):    # the engine has as many slots as games to begin with
                 engine.add(searches)
                 continue
             if args.games is not None and started >= args.games:

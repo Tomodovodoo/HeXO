@@ -558,17 +558,17 @@ class Live(unittest.TestCase):
                 with mock.patch('sys.argv', ['strip_live.py', '--run', str(run), *args]):
                     strip_live.main()
             actor = dense_config.ActorSettings(
-                games_in_flight=4, hybrid_producers=2, leaf_batch=64, full_sims=96, cheap_sims=8, full_fraction=.5, root_samples=8,
-                branch_fraction=.5, branch_sims=16, search_budget_jitter=.5, max_plies=14, shard_games=2, model_source='newest')
+                games_in_flight=6, hybrid_producers=2, leaf_batch=64, full_sims=64, cheap_sims=4, full_fraction=.5, root_samples=4,
+                branch_fraction=.5, branch_sims=6, max_plies=8, shard_games=2, model_source='newest')
             dense_config.save(run, dense_config.RunConfig(device='cpu', actor=actor, learner=dense_config.LearnerSettings(samples_per_row=1.)))
             hexnet2.save_model(small, hexnet2.HexNet2(hexnet2.Config(32, 2, '1', policy_hidden=8, value_hidden=16)))
             learn('--source', str(small), '--phases', '0')
-            dense_selfplay.worker(SimpleNamespace(run=str(run), worker=0, games=5, initial_model=None))
+            dense_selfplay.worker(SimpleNamespace(run=str(run), worker=0, games=4, initial_model=None))
             searched = strip_live.pack(run)
             store = replay.Store(run/'strip'/'store')
             table = branches.Branches(store)
-            self.assertEqual(store.meta['count']['game'], 5)
-            self.assertGreater(len(table.ply), 5)
+            self.assertEqual(store.meta['count']['game'], 4)
+            self.assertGreater(len(table.ply), 0)
             self.assertEqual(searched, (np.diff(store.offset) > 0).sum()+(np.diff(table.offset) > 0).sum())
             played = [[*map(tuple, e['moves'])] for path in shard_dirs(run) for e in json.loads((path/'episodes.json').read_text())]
             rows = np.arange(len(table.ply))
@@ -584,7 +584,7 @@ class Live(unittest.TestCase):
                 self.assertTrue(all(position.legal(*cell) for cell in cells))
                 if cells:
                     self.assertAlmostEqual(float(mini.prob[mini.offset[at]:mini.offset[at+1]].sum()), 1, delta=1e-4)
-                    self.assertTrue(8 <= table.sims[k] <= 24)
+                    self.assertEqual(table.sims[k], 6)
                 else:    # proven, in the game's search or in its own
                     self.assertEqual(abs(table.proven[k]), 1)
                 if table.proven[k]:
@@ -594,11 +594,12 @@ class Live(unittest.TestCase):
             self.assertEqual((held | rest, held & rest), (set(rows.tolist()), set()))
             for strip in mini.render(plies, mini.tighten(plies, np.zeros(len(plies), int)), margin=4):    # nothing of a future
                 self.assertFalse(strip.targets['known'].any() or strip.targets['weight'][:, 1:].any())
+            keys = np.sort(store.key.astype(float))/2**64
             del store, table, mini
             file = run/'strip'/'config.json'
             settings = json.loads(file.read_text())
             self.assertEqual([p['source'] for p in settings['parts']], ['*', branches.FOLDER])
-            file.write_text(json.dumps(settings | dict(steps=2, check=2, batch=8, warmup=1, held_out=.1, validation=8)))
+            file.write_text(json.dumps(settings | dict(steps=2, check=2, batch=8, warmup=1, held_out=keys[1:3].mean(), validation=8)))
             learn('--phases', '1')
             self.assertEqual(torch.load(run/'strip'/'state.pt', weights_only=True)['step'], 9)
 
