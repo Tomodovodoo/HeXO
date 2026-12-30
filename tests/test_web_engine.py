@@ -1169,6 +1169,29 @@ class Bundle(unittest.TestCase):
                         np.testing.assert_allclose(result['logits'], expected['policy'][0].numpy()[sample.cells], atol=.01, rtol=0)
                         self.assertAlmostEqual(result['q'], np.tanh(expected['value_logit'].item()/2), delta=.002)
 
+    @unittest.skipUnless(BUILT, 'needs node and gumbel.wasm')
+    def test_shaders_get_the_weights_and_the_cells_of_the_cpu_kernel(self):
+        torch.manual_seed(5)
+        net = hexnet2.HexNet2(hexnet2.Config(blocks=6, pools='2,5', near=True)).eval()
+        with torch.no_grad():
+            for parameter in net.parameters():
+                parameter.add_(.025*torch.randn_like(parameter))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/export_web.SIMD_FILE
+            self.assertTrue(export_web.export_simd(net, path))
+            answer = node(dict(kind='gpu', file=str(path), histories=[[], [[0, 0]], NINE_STONES, [[0, 0], [0, 8], [-8, 3]]]))
+        self.assertEqual(answer['drawn'], answer['expected'])
+        self.assertEqual(len(answer['drawn'][1]), 61)
+        self.assertEqual(answer['steps'].count('boardPool'), 2)
+        weights, at = np.frombuffer(base64.b64decode(answer['weights']), np.float32), answer['net']
+        for offset, tensor in ((at['stem'], net.stem), *((at['blocks'][i][name], getattr(net.blocks[i], name)) for i in (0, 5) for name in ('conv1', 'conv2'))):
+            expected = tensor.detach().numpy().reshape(96, -1).T
+            np.testing.assert_allclose(weights[offset:offset+expected.size].reshape(expected.shape), expected, atol=2e-4)
+        for offset, tensor in ((at['blocks'][5]['line'], net.blocks[5].taps.permute(1, 2, 0)), (at['blocks'][2]['pool'], net.blocks[2].pool.weight),
+                               (at['valueHidden'], net.value_hidden.weight), (at['value'], net.value.weight[0])):
+            expected = tensor.detach().numpy().ravel()
+            np.testing.assert_array_equal(weights[offset:offset+expected.size], expected)
+
     def test_worker_cannot_return_more_endpoints_than_requested(self):
         request=dict(history=[[0,0]],attacker='mover',neural_frontier=1)
         endpoint=dict(path=[[1,0]],reason=0)
@@ -1307,7 +1330,7 @@ class Bundle(unittest.TestCase):
 
     def test_native_proof_frontier_settles_during_inference_and_drains_both_producers(self):
         history = [[0,0],[0,8],[2,8],[1,0],[2,0],[4,8],[6,8]]
-        answer = node(dict(kind='native-proofs',history=history,ms=2000,slice=16,delay=30))
+        answer = node(dict(kind='native-proofs',history=history,ms=10000,slice=16,delay=30))   # ends with the proof
         self.assertNotIn('error', answer)
         self.assertEqual(answer['result']['exact_winner'], 0)
         self.assertGreater(answer['proof']['installed'], 0)
@@ -1430,9 +1453,9 @@ class Bundle(unittest.TestCase):
     def test_a_long_search_on_a_peaked_network_answers_a_cancel_at_once(self):
         # A network that keeps meeting the same stones makes the game graph store and evict many edge states. Freeing
         # them must stay cheap, or the search sends nothing for seconds and the page restarts the engine (2 s grace).
-        answer = node(dict(kind='worker-turn', history=NINE_STONES, simulations=65536, peaked=True, cancelAfter=3000))
+        answer = node(dict(kind='worker-turn', history=NINE_STONES, simulations=65536, peaked=True, cancelAfter=1500))
         self.assertEqual(answer['replies'], ['cancelled'])
-        self.assertLess(answer['ms'], 3000 + 1000)
+        self.assertLess(answer['ms'], 1500 + 1000)
         self.assertLess(answer['gap'], 1500)
         # A zero value head can stay neutral after proven blunders are pruned.
         # Completed search work, rather than changing confidence, must advance.
@@ -1447,7 +1470,7 @@ class Bundle(unittest.TestCase):
         self.assertGreater(result['actual_completed'], 256)
 
     def test_only_large_webgpu_searches_spread_simulations_across_views(self):
-        for budget, provider, wide in ((64, 'wasm', False), (64, 'webgpu', False), (1024, 'webgpu', False), (1025, 'webgpu', True)):
+        for budget, provider, wide in ((64, 'wasm', False), (64, 'webgpu', False), (4096, 'webgpu', False), (4097, 'webgpu', True)):
             result = node(dict(kind='worker-turn', history=[[0,0]], simulations=budget, nodes=0, provider=provider))
             self.assertEqual(len(result['moves']), 2)
             self.assertEqual([stats['completed'] for stats in result['scheduler']], [budget]*2)

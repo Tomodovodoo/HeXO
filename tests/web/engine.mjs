@@ -152,6 +152,21 @@ if (job.kind === 'encode') {
     const leaves = job.histories.map(history => ({history, actions: native.legal(history)}));
     answer = (await network.evaluate(leaves)).map(({logits, q}) => ({logits: Array.from(logits), q: q[0]}));
   } finally { network.close(); }
+} else if (job.kind === 'gpu') {
+  // What the shaders read, without a GPU: the unpacked weights, and for each history the cells they draw beside those
+  // that the CPU kernel gives a policy.
+  const {unpack, draw, program} = await import('../../web/engine/gpu.mjs'), {Kernel} = await import('../../web/engine/simd.mjs');
+  const {compact} = await import('../../web/engine/encode.mjs');
+  const bytes = Uint8Array.from(readFileSync(job.file)).buffer, {net, weights} = unpack(bytes), kernel = new Kernel(native, bytes);
+  const boards = job.histories.map(history => compact(history, native.legal(history), net.inset)), meta = new Uint32Array(1 << 16);
+  const {cells, words} = draw(meta, boards, net), drawn = boards.map(() => []);
+  for (let n = 0; n < cells; n++) {
+    const [board, cell, bits] = meta.subarray(6 * boards.length + 3 * n), {crop, width} = boards[board], w = width - 2 * net.inset;
+    drawn[board].push(cell);
+    if (meta[meta[6 * board + 2] + cell] !== n + 1 || bits !== crop[((cell / w | 0) + net.inset) * width + cell % w + net.inset]) throw new Error('Wrong grid');
+  }
+  answer = {net, words, steps: program(net).map(step => step.entry), weights: Buffer.from(weights.slice().buffer).toString('base64'), drawn,
+    expected: boards.map(board => Array.from(kernel.output(board, kernel.forward(board)).subarray(2), (x, i) => x > -1e29 ? i : -1).filter(i => i >= 0))};
 } else if (job.kind === 'native-features') {
   answer = [];
   for (const history of job.histories) {

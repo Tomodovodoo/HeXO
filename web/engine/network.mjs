@@ -1,5 +1,5 @@
-/* Bubble exports (python/export_web.py) run on WebGPU or on CPU through
- * the packed SIMD kernel and, for other architectures, ONNX Runtime Web. */
+/* Bubble exports (python/export_web.py) run on kernels of our own, on WebGPU (gpu.mjs) and on CPU (simd.mjs). Other
+ * architectures run in ONNX Runtime Web. */
 import {encode, features, CHANNELS} from './encode.mjs';
 import {cached, json, moduleUrl, pins} from './assets.mjs';
 import {LIMITS, stall} from './stages.mjs';
@@ -200,15 +200,16 @@ export function session(ort, graph, provider, stages) {
     graphOptimizationLevel: 'all', enableCpuMemArena: true, logSeverityLevel: 3}));
 }
 
-/** The network files a load may read. A SIMD-capable export needs no ONNX
- * runtime on CPU, including the fallback from a WebGPU session. */
+/** The network files a load may read, and whether `own` kernels run them, which then needs no ONNX runtime: the CPU
+ * kernel takes any strip export, the shaders a near one of 6 blocks of 96 channels, from the same file. */
 export async function modelFiles(precisions, model = 'model/manifest.json', provider, fallback = false) {
-  const {data, local} = await json(model), folder = model.slice(0, model.lastIndexOf('/') + 1);
-  const simd = Boolean(data.files['bubble-simd.bin']);
+  const {data, local} = await json(model), folder = model.slice(0, model.lastIndexOf('/') + 1), {strip, files} = data;
+  const simd = Boolean(files['bubble-simd.bin']);
+  const own = simd && (provider === 'wasm' || Boolean(strip?.near && strip.blocks === 6 && strip.channels === 96));
   const cpu = simd ? 'bubble-simd.bin' : 'bubble-fp32.onnx';
-  const names = provider === 'wasm' ? [cpu] : precisions.map(precision => `bubble-${precision}.onnx`);
+  const names = provider === 'wasm' || own ? [cpu] : precisions.map(precision => `bubble-${precision}.onnx`);
   if (fallback && !names.includes(cpu)) names.push(cpu);
-  return {manifest: data, simd, files: names.map(name => {
+  return {manifest: data, simd, own, files: names.map(name => {
     const {sha256, bytes} = data.files[name];
     return {path: folder + name, sha256, bytes, local};
   })};
@@ -222,11 +223,12 @@ export class Network {
    */
   static async create({model = 'model/manifest.json', device, ort, stages, native, threads, getRuntime}) {
     stages.enter('download');
-    const {manifest, files, simd} = await modelFiles(device.precisions, model, device.provider);
-    if (simd && device.provider === 'wasm') {
-      const [{SimdNetwork}, bytes] = await Promise.all([import('./simd.mjs'), cached(files[0], stages.file(files[0].path))]);
-      stages.enter('session', 'wasm');
-      return stall('session', () => SimdNetwork.create(native, bytes, threads ?? deviceThreads(), manifest.model_version));
+    const {manifest, files, own} = await modelFiles(device.precisions, model, device.provider), version = manifest.model_version;
+    if (own) {
+      const gpu = device.provider === 'webgpu';
+      const [{GpuNetwork, SimdNetwork}, bytes] = await Promise.all([import(gpu ? './gpu.mjs' : './simd.mjs'), cached(files[0], stages.file(files[0].path))]);
+      stages.enter('session', device.provider);
+      return stall('session', () => gpu ? GpuNetwork.create({native, bytes, version}) : SimdNetwork.create(native, bytes, threads ?? deviceThreads(), version));
     }
     ort ??= await getRuntime();
     stages.enter('download');

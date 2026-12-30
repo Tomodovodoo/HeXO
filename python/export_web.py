@@ -30,7 +30,7 @@ from hexstrip import AXES, TAPS
 OPSET = 17
 CHANNELS = 20
 SIMD_FILE = 'bubble-simd.bin'
-EXPORT_VERSION = 2
+EXPORT_VERSION = 3
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -352,7 +352,8 @@ def export(checkpoint, out):
                     parity=dict(positions=len(positions), fp32=parity(model, out/'bubble-fp32.onnx', positions),
                                 fp16=parity(model, out/'bubble-fp16.onnx', positions, half=True)))
     if isinstance(model, hexnet2.HexNet2) and SIMD_FILE in files:
-        manifest['strip'] = dict(blocks=model.config.blocks, channels=model.config.channels, margin=model.config.margin)
+        c = model.config
+        manifest['strip'] = dict(blocks=c.blocks, channels=c.channels, margin=c.margin, near=c.near)
     (out/'manifest.json').write_text(json.dumps(manifest, indent=1)+'\n', encoding='utf-8')
     return manifest
 
