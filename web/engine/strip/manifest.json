@@ -1,0 +1,17 @@
+{
+ "schema": "bubble-web-v1",
+ "strip": {
+  "blocks": 6,
+  "channels": 96,
+  "margin": 4,
+  "near": true
+ },
+ "model_version": "e3bdf9df16048b7df30da2d12e6d3cb349a0a0c0f053aba9761b1fb56dfaa325",
+ "source_sha256": "18e20be724d0b61836a7b498b30af1095d3cf42c095b17bdee47a5510cfd84ff",
+ "files": {
+  "bubble-simd.bin": {
+   "sha256": "d614a52e48c6f4873ff8ecc3b6a89575993ce074eb0913872ba8ad8b6e282ce8",
+   "bytes": 1967912
+  }
+ }
+}

@@ -1,6 +1,6 @@
 // Node runner for tests/test_web_engine.py: reads one JSON job from stdin, writes one JSON answer to stdout.
 // {kind: 'encode', positions: [{history, actions}]} -> [{size, cells, far, ones: [flat plane indices], features: base64 float32}]
-// {kind: 'search', cases: [{history, seed, tactics, q_range_floor, root_noise, limit, steps: [{simulations, root_samples, batch_size, marks, at}], batches}]}
+// {kind: 'search', cases: [{history, seed, tactics, settings, limit, steps: [{simulations, root_samples, batch_size, marks, at}], batches}]}
 //   replays the recorded evaluations batch by batch, a step's `marks` ([q, r, winner, distance]) settled before its search;
 //   with `limit` the tree is a GameGraph and a step's `at` (a history) moves its root before the search, else each step
 //   advances by the previous step's action -> [[{action, policy, visits, completed, proven, unmarked}] per step]
@@ -29,7 +29,7 @@ import {pathToFileURL} from 'node:url';
 import {runInNewContext} from 'node:vm';
 import {encode, features} from '../../web/engine/encode.mjs';
 import {Native, NeuralSearch, EvaluationCache, GameGraph, GameGraphs, NativeOwner, NativeProofs} from '../../web/engine/search.mjs';
-import {principalVariation, topRows, Proofs, answered, settled, proofTurns, proofKey, proofEvidence, winningLine, proven} from '../../web/engine/proof.mjs';
+import {principalVariation, topRows, Proofs, answered, continuation, settled, proofTurns, proofKey, proofEvidence, winningLine, proven} from '../../web/engine/proof.mjs';
 import createModule from '../../web/engine/gumbel.mjs';
 import {OfflineSession} from '../../web/engine/offline.mjs';
 import {defaultThreads, Network} from '../../web/engine/network.mjs';
@@ -38,7 +38,7 @@ import {BrowserSession, review} from '../../web/engine/play-session.mjs';
 import {PlayStorage} from '../../web/engine/storage.mjs';
 import {OpeningBook} from '../../web/engine/openings.mjs';
 import {exportGame, readGame} from '../../web/engine/notation.mjs';
-import {loadTactical, proofAnswer} from '../../web/engine/tactical.mjs';
+import {compile, loadTactical, proofAnswer} from '../../web/engine/tactical.mjs';
 
 const job = JSON.parse(readFileSync(0, 'utf8'));
 const native = new Native(await createModule());
@@ -81,8 +81,8 @@ async function drive(tree, {simulations = 128, rootSamples = null, batchSize = 1
 }
 
 async function search(item) {
-  const options = {seed: item.seed, tactics: item.tactics, qRangeFloor: item.q_range_floor ?? 0, rootNoise: item.root_noise ?? 0,
-    history: item.history};
+  const options = {seed: item.seed, tactics: item.tactics, history: item.history, ...Object.fromEntries(
+    Object.entries(item.settings ?? {}).map(([name, value]) => [name.replace(/_(.)/g, (_, c) => c.toUpperCase()), value]))};
   const batches = item.batches.slice(), tree = item.limit == null ? new NeuralSearch(native, options) : new GameGraph(native, {...options, limit: item.limit});
   const cache = new EvaluationCache(), out = [];
   const evaluate = async leaves => {
@@ -145,6 +145,28 @@ if (job.kind === 'encode') {
     s.planes.forEach((v, i) => { if (v) ones.push(i); });
     return {size: s.size, cells: Array.from(s.cells), far: s.far, ones, features: Buffer.from(features(s).buffer).toString('base64')};
   });
+} else if (job.kind === 'simd') {
+  const {SimdNetwork} = await import('../../web/engine/simd.mjs');
+  const network = await SimdNetwork.create(native, Uint8Array.from(readFileSync(job.file)).buffer, 1, 'test');
+  try {
+    const leaves = job.histories.map(history => ({history, actions: native.legal(history)}));
+    answer = (await network.evaluate(leaves)).map(({logits, q}) => ({logits: Array.from(logits), q: q[0]}));
+  } finally { network.close(); }
+} else if (job.kind === 'gpu') {
+  // What the shaders read, without a GPU: the unpacked weights, and for each history the cells they draw beside those
+  // that the CPU kernel gives a policy.
+  const {unpack, draw, program} = await import('../../web/engine/gpu.mjs'), {Kernel} = await import('../../web/engine/simd.mjs');
+  const {compact} = await import('../../web/engine/encode.mjs');
+  const bytes = Uint8Array.from(readFileSync(job.file)).buffer, {net, weights} = unpack(bytes), kernel = new Kernel(native, bytes);
+  const boards = job.histories.map(history => compact(history, native.legal(history), net.inset)), meta = new Uint32Array(1 << 16);
+  const {cells, words} = draw(meta, boards, net), drawn = boards.map(() => []);
+  for (let n = 0; n < cells; n++) {
+    const [board, cell, bits] = meta.subarray(6 * boards.length + 3 * n), {crop, width} = boards[board], w = width - 2 * net.inset;
+    drawn[board].push(cell);
+    if (meta[meta[6 * board + 2] + cell] !== n + 1 || bits !== crop[((cell / w | 0) + net.inset) * width + cell % w + net.inset]) throw new Error('Wrong grid');
+  }
+  answer = {net, words, steps: program(net).map(step => step.entry), weights: Buffer.from(weights.slice().buffer).toString('base64'), drawn,
+    expected: boards.map(board => Array.from(kernel.output(board, kernel.forward(board)).subarray(2), (x, i) => x > -1e29 ? i : -1).filter(i => i >= 0))};
 } else if (job.kind === 'native-features') {
   answer = [];
   for (const history of job.histories) {
@@ -459,10 +481,14 @@ if (job.kind === 'encode') {
   [third[1],third[9]] = [third[9],third[1]];[third[2],third[10]] = [third[10],third[2]];
   const bounded = new GameGraph(native, {history: original, seed: 7, limit: 1, archiveBytes: 65536});
   try {
-    for (const history of [original,second,third]) {
+    // Other positions fill the archive; the verdicts on the third history's moves then also go to its two dormant peers. Each
+    // is another one, because moves of one verdict share their state.
+    const fillers = [1,-1].flatMap(r => [4,5,6,7,8,9,10].map(q => [...original.slice(0,10),[q,r]]));
+    for (const history of [...fillers,original,second,third]) {
       bounded.at(history);await drive(bounded, {simulations:1,rootSamples:1,batchSize:1,evaluate,cache});
     }
     bounded.at(third);const before = bounded.archive(), winner = 1-native.game(third).player;
+    await bounded.settle(new Map(native.legal(third).slice(0,200).map((action,i) => [action.join(),{action,winner,distance:5+i}])),{evaluate,cache});
     bounded.proveLoss(winner,7);
     const after = bounded.archive();
     bounded.at(original);
@@ -541,12 +567,12 @@ if (job.kind === 'encode') {
   const glimpsing = job.kind === 'glimpse', mover = native.game(job.history).player;
   let prepares = 0, constructed = 0;
   let graph = null;
-  const context = {Native, EvaluationCache, GameGraph, NativeOwner, createModule, principalVariation, topRows,
+  const context = {Native, EvaluationCache, GameGraph, NativeOwner, createModule, compile, principalVariation, topRows,
     GameGraphs: class extends GameGraphs { graph(...args) { return graph = super.graph(...args); } },
-    Proofs, answered, settled, proofTurns, proofKey, proofEvidence, winningLine, proven,
+    Proofs, answered, continuation, settled, proofTurns, proofKey, proofEvidence, winningLine, proven,
     URL, performance, setTimeout, clearTimeout, onmessage: null,
     postMessage: message => messages.push({...message, root: graph?.history.map(p => [...p]), at: performance.now()}),
-    probe: async () => ({provider: 'wasm', precisions: ['fp32']}), runtime: async () => ({env: {wasm: {numThreads: 1}}}),
+    probe: async () => ({provider: job.provider ?? 'wasm', precisions: ['fp32']}), runtime: async () => ({env: {wasm: {numThreads: 1}}}),
     Stages, errorReport, stall,
     Network: {create: async () => ({version: 'uniform', precision: 'fp32', threads: 1,
       evaluateNative: Network.prototype.evaluateNative, maxBatch: 64,
@@ -584,7 +610,8 @@ if (job.kind === 'encode') {
       terminate() {}
     }};
   const source = readFileSync(workerUrl, 'utf8').replace(/^import .*;\r?$/gm, '')
-    .replaceAll('import.meta.url', JSON.stringify(workerUrl.href));
+    .replaceAll('import.meta.url', JSON.stringify(workerUrl.href))
+    .replace('threatNodes: 64', `threatNodes: ${job.threatNodes ?? 64}`);
   runInNewContext(source, context);
   await context.onmessage({data: {type: 'load', options: {prefer: 'wasm'}}});
   if (job.adapter) {
@@ -606,13 +633,13 @@ if (job.kind === 'encode') {
       presets: job.preset ? PRESETS : {...PRESETS, standard: {simulations: job.simulations, solver_nodes: job.nodes}}};
     // Use the page's adapter and Bubble result recorder, so a worker result must also survive publication.
     const seat = readFileSync(new URL('../../web/engine/seat.mjs', import.meta.url), 'utf8');
-    const bubbleContext = {BubbleEngine: class {}, NETWORKS: [], PRESETS: entry.presets, turnTimes: () => ({}), NEURAL_PRESET: 'standard'};
+    const bubbleContext = {BubbleEngine: class {}, NETWORKS: [], PRESETS: entry.presets, turnTimes: () => ({}), NEURAL_PRESET: 'standard', FAST_CPU: false};
     runInNewContext(seat.slice(seat.indexOf('const BUBBLE ='), seat.indexOf('const ENGINES =')) + '\nglobalThis.item = bubble;', bubbleContext);
     const page = {entry, engine: adapter, record: bubbleContext.item.record};
     adapter.load = async () => ({provider: 'wasm'}); adapter.prepare = async () => {};
     const mount = readFileSync(new URL('../../web/engine/browser-play.mjs', import.meta.url), 'utf8');
     runInNewContext(mount.slice(mount.indexOf('const adapt ='), mount.indexOf('    session.registerEngine')) + '\nglobalThis.adapter = adapt(engine);',
-      Object.assign(page, {tag: () => {}, notePace: () => {}, deviceLabel: () => 'CPU', performance}));
+      Object.assign(page, {session, tag: () => {}, notePace: () => {}, deviceLabel: () => 'CPU', performance}));
     session.registerEngine(entry, page.adapter);
     const imported = await session.request('/import', {text: JSON.stringify({history: job.history, records: job.restore ? [] : job.records || []})}, 'POST');
     if (imported[0] !== 200) throw Error(JSON.stringify(imported));

@@ -299,6 +299,25 @@ class RefreshTests(unittest.TestCase):
             self.assertNotEqual(starts.digest, digest)
             self.assertEqual(starts.draw(np.random.default_rng(0))[0]['training_start']['source'], dict(game=2))
 
+    def test_starts_follow_the_book_and_leave_an_unchanged_one_alone(self):
+        with tempfile.TemporaryDirectory() as run:
+            book = self.book(run)
+            first = opening(book, [(0, 0), (7, 0), (8, 0)])
+            first['off_policy'] = True
+            book.save()
+            starts = dense_selfplay.BookStarts(run, 10)
+            digest = starts.digest
+            with unittest.mock.patch.object(dense_openings, 'Book', wraps=dense_openings.Book) as read:
+                starts.load()
+                self.assertEqual(read.call_count, 0)
+                second = opening(book, [(0, 0), (1, 0), (8, 0)])
+                second['off_policy'] = True
+                book.save()
+                starts.load()
+                self.assertEqual(read.call_count, 1)
+            self.assertEqual({n['key'] for n in starts.nodes}, {first['key'], second['key']})
+            self.assertNotEqual(starts.digest, digest)
+
     def test_actor_only_starts_reject_illegal_terminal_and_labelled_prefixes(self):
         winning = [[0, 0], [0, 1], [0, 2], [5, 5], [5, 6], [0, 3], [0, 4], [6, 5], [6, 6], [0, 5], [0, 6]]
         base = dict(key=dense_openings.canonical([[0, 0]])[0], moves=[[0, 0]], source={})

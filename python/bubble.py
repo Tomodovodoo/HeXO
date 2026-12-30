@@ -36,25 +36,34 @@ def resolve_device(device):
     return 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
-def commands(run, actors=4, dashboard_port=8766, seal=False, kernels=None, proof=True):
+def commands(run, actors=1, dashboard_port=8766, seal=False, kernels=None, proof=True):
     """The command line of every service for `run`, as argument lists starting with the interpreter; the proof pass
     only when `proof`, since it needs the tactical solver build. `kernels` overrides the run's configured network
-    kernels only when given."""
+    kernels only when given. A run with a strip network (strip_live.py) gets its learner, which shares the GPU with the
+    actors; they never wait for it."""
     python = [sys.executable, '-u']
     net = ['--net-kernels', kernels] if kernels else []
     graphs = ['--no-cuda-graphs'] if kernels == 'reference' else []   # CUDA graphs exist only for fused kernels
     evaluator = [*python, str(PYTHON / 'dense_eval.py'), 'loop', '--run', str(run), *net]
     if not seal:
         evaluator += ['--eval-anchor-games', '0', '--no-eval-anchor-on-promotion', '--eval-anchor-target-halfwidth', '0']
+    strip = strip_run(run)
+    learner = ['strip_live.py', '--run', str(run)] if strip else ['dense_learn.py', '--run', str(run), *net]
     plan = dict(
-        learner=[*python, str(PYTHON / 'dense_learn.py'), '--run', str(run), *net],
-        actors=[*python, str(PYTHON / 'dense_selfplay.py'), '--run', str(run), '--processes', str(actors), *net, *graphs],
+        learner=[*python, str(PYTHON / learner[0]), *learner[1:]],
+        actors=[*python, str(PYTHON / 'dense_selfplay.py'), '--run', str(run), '--processes', str(actors), *net, *graphs,
+                *(['--no-phase-follow', '--yield-below', '0'] if strip else [])],
         evaluator=evaluator,
         proof=[*python, str(PYTHON / 'dense_solve.py'), '--run', str(run)],
         dashboard=[*python, str(PYTHON / 'dashboard.py'), '--run', str(run), '--port', str(dashboard_port)])
     if not proof:
         del plan['proof']
     return plan
+
+
+def strip_run(run):
+    """Whether strip_live.py trains the network of `run`."""
+    return (Path(run) / 'strip' / 'live.json').exists()
 
 
 def tactical_built():
@@ -247,6 +256,8 @@ class Launcher:
             if not tactical and any(budgets):
                 raise RuntimeError(f'{self.run} uses solver budgets but the tactical solver is not built; '
                                    'run python tools/build_tactical.py or set the solver_*_nodes settings to 0')
+        if strip_run(self.run):    # strip_live.py keeps the training state there and exports the first checkpoint
+            return
         # Play-only installs (variant `play`, weights without optimizer state) never count as a learner checkpoint.
         exports = (self.run / 'checkpoints' / self.variant()).glob('*/ema.pt')
         learner_files = ('model.pt', 'optimizer.pt', 'manifest.json')
@@ -410,15 +421,15 @@ def download(run, fetch=fetch):
     step = int(re.search(r'(\d+)', tag).group(1))
     import tempfile
     (Path(run) / 'checkpoints').mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix='download.', dir=Path(run) / 'checkpoints'))
-    (staging / 'ema.pt').write_bytes(fetch(f'{RELEASES}download/{tag}/ema.pt')[0])
-    try:
-        (staging / 'manifest.json').write_bytes(fetch(f'{RELEASES}download/{tag}/manifest.json')[0])
-    except HTTPError:
-        pass
-    target = install(run, staging / 'ema.pt', step)
-    shutil.rmtree(staging)
-    return target
+    with tempfile.TemporaryDirectory(prefix='download.', dir=Path(run) / 'checkpoints',
+                                     ignore_cleanup_errors=True) as staging:
+        staging = Path(staging)
+        (staging / 'ema.pt').write_bytes(fetch(f'{RELEASES}download/{tag}/ema.pt')[0])
+        try:
+            (staging / 'manifest.json').write_bytes(fetch(f'{RELEASES}download/{tag}/manifest.json')[0])
+        except HTTPError:
+            pass
+        return install(run, staging / 'ema.pt', step)
 
 
 def positive(text):
@@ -546,7 +557,8 @@ def main():
                        help='the run directory; play defaults to runs/play, where released weights are installed')
     train = sub.choices['train']
     train.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
-    train.add_argument('--actors', type=positive, default=4, help='self-play processes')
+    train.add_argument('--actors', type=positive, default=1,
+                       help='self-play processes, each with a search thread for every second logical processor (default: 1)')
     train.add_argument('--dashboard-port', type=int, default=8766)
     train.add_argument('--seal', action='store_true', help='rate champions against Seal (needs the Seal build)')
     train.add_argument('--net-kernels', choices=['reference', 'fused'], help="override the run's configured kernels")

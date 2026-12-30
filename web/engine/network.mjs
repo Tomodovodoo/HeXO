@@ -1,4 +1,5 @@
-/* The exported network (python/export_web.py) under ONNX Runtime Web: WebGPU when the device has it, else WebAssembly. */
+/* Bubble exports (python/export_web.py) run on kernels of our own, on WebGPU (gpu.mjs) and on CPU (simd.mjs). Other
+ * architectures run in ONNX Runtime Web. */
 import {encode, features, CHANNELS} from './encode.mjs';
 import {cached, json, moduleUrl, pins} from './assets.mjs';
 import {LIMITS, stall} from './stages.mjs';
@@ -199,11 +200,17 @@ export function session(ort, graph, provider, stages) {
     graphOptimizationLevel: 'all', enableCpuMemArena: true, logSeverityLevel: 3}));
 }
 
-/** The model graphs for `precisions` that the Bubble manifest at `model` (a path under web/engine) pins. */
-export async function modelFiles(precisions, model = 'model/manifest.json') {
-  const {data, local} = await json(model), folder = model.slice(0, model.lastIndexOf('/') + 1);
-  return {manifest: data, files: precisions.map(precision => {
-    const name = `bubble-${precision}.onnx`, {sha256, bytes} = data.files[name];
+/** The network files a load may read, and whether `own` kernels run them, which then needs no ONNX runtime: the CPU
+ * kernel takes any strip export, the shaders a near one of 6 blocks of 96 channels, from the same file. */
+export async function modelFiles(precisions, model = 'model/manifest.json', provider, fallback = false) {
+  const {data, local} = await json(model), folder = model.slice(0, model.lastIndexOf('/') + 1), {strip, files} = data;
+  const simd = Boolean(files['bubble-simd.bin']);
+  const own = simd && (provider === 'wasm' || Boolean(strip?.near && strip.blocks === 6 && strip.channels === 96));
+  const cpu = simd ? 'bubble-simd.bin' : 'bubble-fp32.onnx';
+  const names = provider === 'wasm' || own ? [cpu] : precisions.map(precision => `bubble-${precision}.onnx`);
+  if (fallback && !names.includes(cpu)) names.push(cpu);
+  return {manifest: data, simd, own, files: names.map(name => {
+    const {sha256, bytes} = data.files[name];
     return {path: folder + name, sha256, bytes, local};
   })};
 }
@@ -214,9 +221,17 @@ export class Network {
    * runtime() for its provider), reporting to `stages`. With two candidate precisions it times a batch of 16 under each
    * and keeps fp16 only when it is at least FASTER times quicker, since fp32 reproduces the server's evaluations.
    */
-  static async create({model = 'model/manifest.json', device, ort, stages}) {
+  static async create({model = 'model/manifest.json', device, ort, stages, native, threads, getRuntime}) {
     stages.enter('download');
-    const {manifest, files} = await modelFiles(device.precisions, model);
+    const {manifest, files, own} = await modelFiles(device.precisions, model, device.provider), version = manifest.model_version;
+    if (own) {
+      const gpu = device.provider === 'webgpu';
+      const [{GpuNetwork, SimdNetwork}, bytes] = await Promise.all([import(gpu ? './gpu.mjs' : './simd.mjs'), cached(files[0], stages.file(files[0].path))]);
+      stages.enter('session', device.provider);
+      return stall('session', () => gpu ? GpuNetwork.create({native, bytes, version}) : SimdNetwork.create(native, bytes, threads ?? deviceThreads(), version));
+    }
+    ort ??= await getRuntime();
+    stages.enter('download');
     const graphs = (await Promise.all(files.map(file => cached(file, stages.file(file.path))))).map(rectangularGraph);
     const networks = [];
     for (const [i, precision] of device.precisions.entries()) {

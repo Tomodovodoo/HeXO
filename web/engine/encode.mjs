@@ -30,12 +30,7 @@ function choose([low, high], halo) {
   return [best, side];
 }
 
-/**
- * Encodes a non-terminal position: `history` [[q, r], ...], `actions` its legal moves in native order. Returns
- * {planes Uint8Array [8*size*size], size, cells Int32Array (flat crop index per action, -1 when far), far}.
- */
-export function encode(history, actions, rectangular = false) {
-  const n = history.length, player = ((n + 1) >> 1) % 2, remaining = n % 2 ? 2 : 1;
+function geometry(history, actions) {
   let box = bounds(history, actions), halo = 0, [k, side] = choose(box, 0);
   if (side > BUCKETS[BUCKETS.length - 1]) {
     halo = HALO;
@@ -49,6 +44,38 @@ export function encode(history, actions, rectangular = false) {
     low[j] = (POSITIVE[k][j] ? box[0][a] : -box[1][a]) - halo;
     extent[j] = (POSITIVE[k][j] ? box[1][a] : -box[0][a]) + halo - low[j] + 1;
   }
+  return {size, m, low, extent, halo};
+}
+
+/** gumbel::draw for an explicit evaluation outside the graph. Index moves
+ * directly in the network's inner board, sharing the far logit outside it. */
+export function compact(history, actions, inset) {
+  const {m, low, extent: [width, height]} = geometry(history, actions);
+  const crop = new Uint8Array(width * height), cells = new Int32Array(actions.length);
+  const at = ([q, r]) => [q * m[0][0] + r * m[1][0] - low[0], q * m[0][1] + r * m[1][1] - low[1]];
+  const n = history.length, player = ((n + 1) >> 1) % 2, remaining = n % 2 ? 2 : 1;
+  const start = remaining === 2 || !n ? n : n - 1;
+  history.forEach((point, i) => {
+    const [x, y] = at(point);
+    crop[y * width + x] = (((i + 1) >> 1) % 2 === player ? 1 : 2) | (i >= start ? 8 : i >= start - 2 ? 16 : 0);
+  });
+  let far = 0;
+  actions.forEach((point, i) => {
+    const [x, y] = at(point);
+    if (x < inset || x >= width - inset || y < inset || y >= height - inset) { cells[i] = -1; far++; return; }
+    crop[y * width + x] = 4;
+    cells[i] = (y - inset) * (width - 2 * inset) + x - inset;
+  });
+  return {crop, height, width, remaining, cells, far};
+}
+
+/**
+ * Encodes a non-terminal position: `history` [[q, r], ...], `actions` its legal moves in native order. Returns
+ * {planes Uint8Array [8*size*size], size, cells Int32Array (flat crop index per action, -1 when far), far}.
+ */
+export function encode(history, actions, rectangular = false) {
+  const n = history.length, player = ((n + 1) >> 1) % 2, remaining = n % 2 ? 2 : 1;
+  const {size, m, low, extent, halo} = geometry(history, actions);
   const width = rectangular ? Math.max(24, 8 * Math.ceil(extent[0] / 8)) : size;
   const height = rectangular ? Math.max(24, 8 * Math.ceil(extent[1] / 8)) : size;
   const ox = Math.floor((width - extent[0]) / 2), oy = Math.floor((height - extent[1]) / 2);

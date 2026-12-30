@@ -17,6 +17,7 @@ bind('hxgf_gather', C.c_int, ptr, ptr, ptr)
 bind('hxgf_layout', C.c_int, ptr, C.c_int, ptr)
 bind('hxgf_take', C.c_int, ptr, C.c_int, ptr, ptr, ptr, ptr, ptr, C.c_int64)
 bind('hxgf_install', C.c_int, ptr, ptr, C.c_int, ptr, ptr, ptr, ptr, ptr, C.c_int)
+bind('hxgf_install_rows', C.c_int, ptr, ptr, C.c_int, ptr, ptr, C.c_int)
 bind('hxgf_detach', None, ptr, ptr)
 bind('hxgf_root_value', C.c_int, ptr, ptr, ptr)
 bind('hxgf_stats', None, ptr, ptr)
@@ -106,14 +107,19 @@ class NativeFeed:
         if rows.count != len(ids):
             raise ValueError('Incomplete native feed batch')
         try:
-            return self._install(ids, *rows.outputs())
+            return self._install_rows(ids, rows.ptr)
         finally:
             rows.close()
 
-    def _install(self, ids, offsets, actions, logits, values):
+    def _install(self, ids, *arrays):
+        return self._stopped(native.hxgf_install, ids, *arrays)
+
+    def _install_rows(self, ids, batch):
+        return self._stopped(native.hxgf_install_rows, ids, batch)
+
+    def _stopped(self, call, ids, *predictions):
         stopped = np.empty(len(self.trees), np.uintp)
-        count = native.hxgf_install(self.ptr, ids.ctypes.data, len(ids), offsets, actions,
-                                   logits, values, stopped.ctypes.data, len(stopped))
+        count = call(self.ptr, ids.ctypes.data, len(ids), *predictions, stopped.ctypes.data, len(stopped))
         if count < 0:
             checked(False)
         for tree in stopped[:count]:

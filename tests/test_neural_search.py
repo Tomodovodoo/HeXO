@@ -3,9 +3,10 @@ from pathlib import Path
 import unittest
 import numpy as np
 from hexo import Game
-from neural_search import NeuralSearch, EvaluationCache, GameGraph, Recheck, SearchCoordinator, edge_bytes, native
+from neural_search import NeuralSearch, EvaluationCache, GameGraph, Recheck, SearchCoordinator, edge_bytes, forced_line, threats, native
 from tests import PATIENCE, slow
 from tests.reference import Reference
+from tests.test_leaf_tactics import REFUTED
 
 
 def legal_count(history):
@@ -25,6 +26,14 @@ class Uniform:
             out.append(dict(actions=actions, logits=np.zeros(len(actions)), q=np.zeros(len(actions))))
             game.close()
         return out
+
+class Keen(Uniform):
+    """All but certain of one stone."""
+    def __init__(self, stone):
+        self.stone = stone
+
+    def evaluate(self, histories):
+        return [dict(p, logits=np.where((p['actions'] == self.stone).all(1), 20., 0.)) for p in super().evaluate(histories)]
 
 class Spread(Uniform):
     """Uniform logits. Below the root [(0, 0)] every position values the root mover's first stone (q, r) at
@@ -53,6 +62,17 @@ class Tiered(Uniform):
     def evaluate(self, histories):
         return [dict(p, logits=np.array([0., -7., -16.])[self.tier(np.arange(len(p['actions'])))])
                 for p in super().evaluate(histories)]
+
+class Favour(Uniform):
+    """Logit 10 for two cells that are one turn after [(0,0),(1,2),(2,1)], so both orders of it are searched, 0 for the rest."""
+    history, cells = [(0,0),(1,2),(2,1)], [(-1,-1),(-2,1)]
+
+    def evaluate(self, histories):
+        predictions = super().evaluate(histories)
+        for prediction in predictions:
+            for cell in self.cells:
+                prediction['logits'][(prediction['actions'] == cell).all(axis=1)] = 10.
+        return predictions
 
 def take_owed(service, limit, *out):
     """hxb_take for a batch the producers owe: retries its 1 s wait until a batch or an error, or PATIENCE runs out."""
@@ -555,19 +575,10 @@ class NeuralTree(unittest.TestCase):
         self.assertEqual(result['actions'][np.flatnonzero(result['policy'])].tolist(), [[5,0]])
         self.assertEqual(result['action'], [5,0])
     def test_graph_search_shares_both_orders_of_a_turn(self):
-        # The prior favours the same two cells for either stone, so the tree expands the turn twice.
-        history = [(0,0),(1,2),(2,1)]
-        favoured = [(-1,-1),(-2,1)]
-        class Favour(Uniform):
-            def evaluate(self, histories):
-                predictions = super().evaluate(histories)
-                for prediction in predictions:
-                    for cell in favoured:
-                        prediction['logits'][(prediction['actions'] == cell).all(axis=1)] = 10.
-                return predictions
+        # The tree expands the favoured turn twice.
         found = {}
         for graph in (False, True):
-            search = NeuralSearch(Favour(), 'orders', history, 3, tactics=True, graph=graph)
+            search = NeuralSearch(Favour(), 'orders', Favour.history, 3, tactics=True, graph=graph)
             self.addCleanup(search.close)
             found[graph] = search.search(24, root_samples=2, batch_size=1), search.census()
         (tree, tree_census), (shared, graph_census) = found[False], found[True]
@@ -960,8 +971,8 @@ class SharedGraph(unittest.TestCase):
             for _ in range(40):
                 result = graph.search(32, root_samples=8, batch_size=16)
                 memory = graph.memory()
-                # An Edge is 40 bytes; the rest pays for the visited edges' states.
-                self.assertLessEqual(memory['bytes'], 64*memory['edges'], memory)
+                # A move, its logit and its state's number take ten bytes; the rest pays for the states of visited moves.
+                self.assertLessEqual(memory['bytes'], 2048*memory['nodes']+32*memory['edges'], memory)
                 self.assertEqual(edge_bytes()-before, memory['bytes'])
                 graph.advance(tuple(int(v) for v in result['action']))
         finally:
@@ -1067,10 +1078,13 @@ class SharedGraph(unittest.TestCase):
     def test_view_sessions_resume_without_inheriting_another_roots_credits(self):
         history = recorded_position(11)
         graph = self.graph(Uniform(), history)
-        graph.search(16, root_samples=4, batch_size=4)
+        result = graph.search(16, root_samples=4, batch_size=4)
         credits = graph.credits().copy()
         counters = graph.counters()
-        graph.at([*history, tuple(graph.result(0, 0, 0, 0)['action'])])
+        graph.at([*history, tuple(result['action'])])
+        graph.at(history)
+        np.testing.assert_array_equal(graph.result(0, 0, 0, 0)['scores'], result['scores'])
+        graph.at([*history, tuple(result['action'])])
         self.assertEqual(int(graph.credits().sum()), 0)
         graph.search(8, root_samples=4, batch_size=4)
         graph.at(history)
@@ -1359,6 +1373,22 @@ class SharedGraph(unittest.TestCase):
             candidates.append(result['actions'][graph.credits() > 0].tolist())
         self.assertEqual(candidates[0], candidates[1])
 
+    def test_a_playout_ends_where_another_order_has_searched_more(self):
+        # Without the shared turn every playout ends on a position of its own.
+        apart = self.graph(Ranked(), Favour.history).search(24, root_samples=2, batch_size=1)
+        graph = self.graph(Favour(), Favour.history)
+        shared = graph.search(24, root_samples=2, batch_size=1)
+        ended = lambda r: r['evaluated']+r['cache_hits']-1   # apart from the root's own evaluation
+        self.assertEqual((ended(apart), apart['completed'], shared['completed']), (24, 24, 24))
+        self.assertLess(ended(shared), 24)
+        # The reused position is worth the same by either order.
+        first, second = Favour.cells
+        values = {}
+        for x, y in (first, second), (second, first):
+            graph.at([*Favour.history, x])
+            values[x] = float(graph.result(0, 0, 0, 0)['completed_q'][self.edge(graph.result(0, 0, 0, 0), y)])
+        self.assertAlmostEqual(values[first], values[second])
+
     def test_a_search_counts_toward_the_order_of_its_own_history(self):
         # Both orders of A's turn reach C; a search at C reached by one order counts at that order's first stone only.
         a = recorded_position(11)
@@ -1511,7 +1541,6 @@ class HybridScheduler(unittest.TestCase):
                 parent = graph.view(history) if limit == 1 else None
                 try:
                     pool = self.pool([graph], quantum=32, views=8, depth=8, work=64, seed=1740, cache=4096)
-                    pool.proof_mode(0, False)
                     finish(pool, evaluator)
                     game = pool.games[0]
                     expected = a if len(history)%2 else b
@@ -1826,6 +1855,45 @@ class HybridScheduler(unittest.TestCase):
                 service.abandon_fenced(batch[0])
             service.close()
 
+    def test_a_batch_that_is_not_full_waits_while_the_device_has_two_others(self):
+        import time
+        from types import SimpleNamespace
+        from hybrid_scheduler import InferenceService
+        from neural_search import checked, native
+        pool = self.pool([self.graph() for _ in range(5)], quantum=16, views=1, work=4096, cache=0)
+        service = InferenceService([pool], [SimpleNamespace(model_version='scheduler')], batch_size=2, pending=8,
+                                   flights=4)
+        batches = []
+
+        def search(game, rows=1):
+            service.retarget(0, game, [(0, 0), (game+1, -1), (game+1, 1)], work=4096, views=1)
+            until = time.monotonic()+PATIENCE
+            while service.supply()['ready_rows'] < rows and time.monotonic() < until:
+                time.sleep(.001)
+
+        def taken(wait):
+            if (batch := service.take(wait)) is not None:
+                batches.append(batch)
+            return batch and batch[2].count
+        try:
+            service.start(continuous=True)
+            for game in range(2):    # each search asks for its root and waits for it
+                search(game)
+                self.assertEqual(taken(1000.), 1)
+            search(2)
+            self.assertIsNone(taken(20.))
+            checked(native.hxb_landed(service.ptr, batches[0][0]))
+            self.assertEqual(taken(1000.), 1)
+            search(3)
+            self.assertIsNone(taken(20.))
+            search(4, rows=2)    # a full one leaves at once
+            self.assertEqual(taken(1000.), 2)
+        finally:
+            service.cancel()
+            for token, _, _ in batches:
+                service.abandon_fenced(token)
+            service.close()
+
     def test_native_service_delivers_zero_row_root_and_release_without_batch_wait(self):
         import ctypes as C
         import time
@@ -1920,7 +1988,7 @@ class HybridScheduler(unittest.TestCase):
         import time
         from neural_search import bind, ptr
         bind('hxgp_groups', C.c_int, ptr)
-        bind('hxgp_group', C.c_int, ptr, C.c_int, ptr)
+        bind('hxgp_shape', C.c_int, ptr, C.c_int, ptr)
         bind('hxgp_decode', C.c_int, ptr, C.c_int, C.c_int, C.c_int, ptr, C.c_int64)
         bind('hxgp_outputs', C.c_int, ptr, ptr)
         bind('hxgp_free', None, ptr)
@@ -1958,10 +2026,10 @@ class HybridScheduler(unittest.TestCase):
                 models.add(model.value)
                 value = .25 if model.value==0 else -.5
                 for group in range(native.hxgp_groups(snapshot)):
-                    size = np.empty(2, np.int64)
-                    self.assertTrue(native.hxgp_group(snapshot, group, size.ctypes.data))
-                    side, rows = map(int,size)
-                    output = np.zeros((rows,side*side+2), np.float32)
+                    shape = np.empty(3, np.int64)
+                    self.assertTrue(native.hxgp_shape(snapshot, group, shape.ctypes.data))
+                    height, width, rows = map(int,shape)
+                    output = np.zeros((rows,height*width+2), np.float32)
                     output[:,-1] = 2*np.arctanh(value)
                     self.assertTrue(native.hxgp_decode(snapshot, group, 0, rows, output.ctypes.data, output.size))
                 outputs = (ptr*4)()
@@ -2334,6 +2402,23 @@ class HybridScheduler(unittest.TestCase):
         self.finish(pool)
         self.assertEqual(pool.games[0].stats()['completed'], 16)
 
+    def test_a_search_keeps_to_its_limit_of_pending_evaluations(self):
+        for limit, most in ((0, 16), (5, 5)):
+            graph = GameGraph(Uniform(), 'scheduler', [(0, 0)], limit=512, round_barrier=True, in_flight=limit)
+            self.addCleanup(graph.close)
+            pool = self.pool([graph], quantum=128, views=1, work=128, cache=0)
+            pending = []
+            while not pool.done():
+                pool.step()
+                pending.append(pool.feed.stats()['pending_requests'])
+                batch = pool.feed.take(256)
+                if batch is not None:
+                    self.answer(pool, batch)
+            self.assertEqual(pool.games[0].stats()['root_completed'], 128)
+            self.assertGreaterEqual(max(pending), most)
+            if limit:
+                self.assertLessEqual(max(pending), limit)
+
     def test_model_and_illegal_retarget_rejection_do_not_change_existing_search(self):
         from hybrid_scheduler import SearchPool
         a, b = self.graph(version='a'), self.graph(version='b')
@@ -2455,16 +2540,20 @@ class HybridScheduler(unittest.TestCase):
         self.assertTrue(all(g.stats()['deadline'] for g in pool.games))
         self.assertEqual((pool.feed.queued(), pool.feed.stats()['pending_requests']), (0, 0))
 
-    def test_full_ready_queue_retires_a_cold_root_proved_by_another_producer(self):
+    def test_full_ready_queue_ends_a_cold_root_proved_lost_by_another_producer_with_its_policy(self):
         graph = self.graph()
         pool = self.pool([graph], quantum=16, views=1, work=64)
         pool.limit_ready(1)
         pool.step()
         self.assertEqual(pool.feed.queued(), 1)
-        # Caller-verified defender evidence reaches the shared cold node.
+        # Caller-verified defender evidence reaches the shared cold node, which still needs a move to play.
         self.assertTrue(native.hxg_prove_loss(graph.ptr, 0, 7))
         pool.step()
+        self.assertFalse(pool.done())
+        self.answer(pool)
+        pool.step()
         self.assertTrue(pool.done())
+        self.assertEqual(pool.feed.stats()['new_rows'], 1)
         self.assertEqual((pool.feed.queued(), pool.feed.stats()['pending_requests']), (0, 0))
         self.assertEqual(pool.games[0].records()[-1]['root_estimate'], -1.)
         game = Game([(0, 0)])
@@ -2798,6 +2887,193 @@ class HybridScheduler(unittest.TestCase):
             allow_cancel.set();release.set()
             if thread is not None:thread.join(PATIENCE)
             if service is not None:service.close()
+
+
+class ThreatSolver(unittest.TestCase):
+    """The threat solver in the tree (threat_nodes). tests/threat_search.cpp checks its proofs themselves."""
+    def search(self, history, simulations=8, **options):
+        tree = NeuralSearch(Uniform(), 'uniform', history, tactics=True, **options)
+        self.addCleanup(tree.close)
+        return tree, tree.search(simulations, 8)
+
+    def test_a_position_the_rust_solver_proved_won_is_proven_and_played_out(self):
+        for graph in (dict(), dict(graph=True), dict(limit=256)):
+            for before, turn in REFUTED:
+                with self.subTest(stones=len(before)+len(turn), **graph):
+                    history = [*before, *turn]
+                    self.assertEqual(self.search(history, **graph)[1]['proven'], 0)
+                    tree, result = self.search(history, threat_nodes=2048, **graph)
+                    winner = (len(history)+1)//2 % 2
+                    self.assertGreater(result['proof_plies'], 0)
+                    while True:
+                        game = Game(tree.history)
+                        side, over = game.player, game.winner
+                        game.close()
+                        if over >= 0:
+                            break
+                        self.assertEqual(result['proven'], 1 if side == winner else -1)
+                        self.assertLessEqual(len(tree.history)-len(history), 80)
+                        tree.advance(result['action'])
+                        result = tree.search(8, 8)
+                    self.assertEqual(over, winner)
+
+    def test_the_chosen_stone_gets_a_last_look(self):
+        from hybrid_scheduler import SearchPool
+
+        def play(history, stone, nodes, work=1, ms=0):
+            network = Keen(stone)
+            graph = GameGraph(network, 'keen', history, tactics=True, limit=256, puct=1.8, gumbel_scale=0.,
+                              threat_nodes=nodes)
+            self.addCleanup(graph.close)
+            pool = SearchPool([graph], quantum=16, views=1, work=work)
+            self.addCleanup(lambda: (pool.abandon_fenced(), pool.close()))
+            if ms:
+                pool.retarget(0, history, ms=ms)
+            while not pool.done():
+                pool.step()
+                while (batch := pool.feed.take(64)) is not None:
+                    answers = network.evaluate([h.tolist() for _, _, h in batch[1]])
+                    pool.feed.install(batch[0], [(p['actions'], p['logits'], p['q']) for p in answers])
+            evidence = pool.games[0].evidence()
+            return pool.games[0].choice(), evidence['eligible'][(evidence['actions'] == stone).all(1)].tolist()
+        # The turn's last stone loses to fours that the search itself is too short to see.
+        for before, turn in REFUTED:
+            *history, stone = [*before, *turn]
+            with self.subTest(stones=len(history)):
+                self.assertEqual(play(history, stone, 0, work=32), (list(stone), [True]))
+                for limit in (dict(work=32), dict(ms=1000)):
+                    chosen, eligible = play(history, stone, 64, **limit)
+                    self.assertNotEqual(chosen, list(stone))
+                    self.assertEqual(eligible, [False])
+
+    def test_helpers_take_the_last_look_for_games_that_share_a_thread(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import native_dense
+        from hybrid_scheduler import InferenceService, SearchPool
+        from tests.test_turn_search import Answer
+        evaluator = SimpleNamespace(model_version='made up', max_batch=64, flat=None)
+        histories = [[*before, *turn][:-1] for before, turn in REFUTED]*3
+
+        def play(nodes, together):
+            """(chosen stone, exact winner, simulations) of each history, searched in one pool or each in its own."""
+            graphs = [GameGraph(evaluator, 'made up', h, tactics=True, limit=256, puct=1.8, gumbel_scale=0., threat_nodes=nodes)
+                      for h in histories]
+            pools = [SearchPool(group, quantum=16, views=1, work=32) for group in ([graphs] if together else [[g] for g in graphs])]
+            # Answer looks at a row's canvas, which must not depend on what else is in the batch.
+            service, found = InferenceService(pools, [evaluator], batch_size=64, merge_cells=0), {}
+            try:
+                service.start(continuous=True)
+                service.launch()
+                places = [(0, i) if together else (i, 0) for i in range(len(histories))]
+                for place, history in zip(places, histories):
+                    service.retarget(*place, history, work=32, samples=16, views=1, in_flight=1)
+                end = time.monotonic()+60
+                while len(found) < len(places) and time.monotonic() < end:
+                    service.wait(50.)
+                    while (event := service.event()) is not None:
+                        found[event['producer'], event['game']] = event['action'], event['exact_winner'], event['completed']
+            finally:
+                service.close()
+                for item in (*pools, *graphs):
+                    item.close()
+            return [found[place] for place in places]
+
+        def lose(results):
+            return [threats([*history, action], attack=1 << 16).winner == (len(history)//2+1) % 2
+                    for history, (action, _, _) in zip(histories, results)]
+        with patch.object(native_dense, 'submit', lambda evaluator, rows: Answer(rows)):
+            self.assertTrue(all(lose(play(0, True))))
+            shared = play(64, True)
+            self.assertFalse(any(lose(shared)))
+            self.assertEqual(shared, play(64, False))
+
+    def test_a_question_of_its_own_finds_wins_and_what_stops_them(self):
+        for before, turn in REFUTED:
+            history = [*before, *turn]
+            with self.subTest(stones=len(history)):
+                found = threats(history, attack=1 << 16)
+                self.assertEqual((found.winner, found.refuted), ((len(history)+1)//2 % 2, 0))
+                line = forced_line([*history, *map(tuple, found.turn)], found.winner, found.plies-len(found.turn))
+                game = Game([*history, *map(tuple, found.turn), *line])
+                self.assertEqual(game.winner, found.winner)
+                game.close()
+        # O has to meet X's four in a row with a stone in each window that has room for six.
+        four = [(0, 0), (0, 6), (3, 5), (1, 0), (2, 0), (0, 7), (4, 6), (3, 0), (8, 3)]
+        found = threats(four, attack=256, threat=256, defence=1024)
+        self.assertEqual((found.winner, found.turn), (-1, []))
+        self.assertGreater(found.refuted, 0)
+        self.assertLessEqual(set(map(tuple, found.keep)), {(-2, 0), (-1, 0), (4, 0), (5, 0)})
+
+    def test_a_turn_with_a_stone_from_each_of_two_looks_is_not_passed_over(self):
+        """The first look at this turn's start and the root's go by different wins of the opponent's. Every first stone that
+        both name loses. (-6, 6), which only the later one names, holds with (-4, 1), which only the earlier one does."""
+        history = [(0, 0), (-2, 3), (-3, 5), (-2, 4), (-1, 2), (-3, 6), (-4, 4), (-3, 3), (-4, 7), (-6, 5), (-7, 6), (-8, 7),
+                   (-5, 6), (-7, 5), (-7, 4), (-7, 3), (-5, 5), (-6, 3), (-6, 4), (-5, 4), (-5, 3), (-5, 2), (-5, 8)]
+        earlier, later = ({*map(tuple, threats(history, attack=4*n, threat=n, defence=n).keep)} for n in (64, 2048))
+        self.assertIn((-4, 1), earlier-later)
+        self.assertIn((-6, 6), later-earlier)
+        for stone in earlier & later:
+            self.assertEqual(threats([*history, stone], threat=4096, defence=1 << 15).winner, 1)
+        self.assertEqual(threats([*history, (-6, 6), (-4, 1)], attack=1 << 16).winner, -1)
+        graph = GameGraph(Keen(history[-1]), 'keen', history[:-1], tactics=True, limit=1024, gumbel_scale=0., threat_nodes=64)
+        self.addCleanup(graph.close)
+        graph.search(4, 4)
+        graph.advance(history[-1])
+        result = graph.search(256, 16)
+        self.assertEqual((result['proven'], result['action']), (0, [-6, 6]))
+
+    def test_a_forced_line_plays_a_win_out(self):
+        for before, turn in REFUTED:
+            history = [*before, *turn]
+            winner = (len(history)+1)//2 % 2
+            plies = self.search(history, threat_nodes=2048)[1]['proof_plies']
+            with self.subTest(stones=len(history)):
+                played = []
+                for _ in range(2):  # from the won position, and from the one after the winner's turn
+                    line = forced_line([*history, *played], winner, plies-len(played))
+                    self.assertLessEqual(len(line), plies-len(played))
+                    game = Game([*history, *played, *line])
+                    self.assertEqual(game.winner, winner)
+                    game.close()
+                    played += line[:2]
+                self.assertEqual(forced_line(history, winner, 4), [])
+        self.assertEqual(forced_line([(0, 0), (5, 0), (6, 0)], 0, 40), [])
+
+    def test_a_won_root_needs_no_evaluation_and_a_lost_one_plays_the_networks_move(self):
+        class Counted(Ranked):
+            asked = 0
+            def evaluate(self, histories):
+                self.asked += len(histories)
+                return super().evaluate(histories)
+        history = [stone for part in REFUTED[0] for stone in part]
+        for proven in (1, 1, -1):  # both stones of the winning turn, then the answer to it
+            network = Counted()
+            tree = NeuralSearch(network, 'ranked', history, tactics=True, limit=256, threat_nodes=2048, gumbel_scale=0.)
+            self.addCleanup(tree.close)
+            result = tree.search(8, 8)
+            with self.subTest(stones=len(history)):
+                self.assertEqual((result['proven'], result['completed']), (proven, 0))
+                self.assertEqual(network.asked, 0 if proven > 0 else 1)
+            history = [*history, result['action']]
+        self.assertEqual(result['action'], result['actions'][result['eligible']][0].tolist())
+
+    def test_the_search_under_a_threat_keeps_to_the_moves_that_answer_it(self):
+        # The opponent's three in a row, open at both ends, wins unless a stone goes near it.
+        history = [(0, 0), (6, 0), (7, 0), (-3, 5), (-4, 6), (8, 0), (4, 5)]
+        free, bound = (self.search(history, 64, limit=256, threat_nodes=nodes)[1] for nodes in (0, 256))
+        self.assertTrue(free['eligible'].all())
+        self.assertEqual(bound['proven'], 0)
+        near = bound['actions'][bound['eligible']]
+        self.assertTrue(0 < len(near) < len(bound['actions'])/4)
+        self.assertTrue((bound['visits'][~bound['eligible']] == 0).all())
+        self.assertEqual(bound['policy'][~bound['eligible']].sum(), 0)
+
+    def test_the_budget_is_checked(self):
+        for nodes in (-1, 1 << 20, float('nan')):
+            with self.assertRaisesRegex(ValueError, 'threat solver'):
+                NeuralSearch(Uniform(), 'uniform', threat_nodes=nodes)
 
 
 class NativeProofs(unittest.TestCase):
@@ -3609,12 +3885,10 @@ class NativeProofs(unittest.TestCase):
 
     @slow
     def test_owner_budget_holds_back_admission_under_load(self):
-        import time
         def run(budget):
             pool = self.pool([self.graph(self.opening) for _ in range(16)], quantum=16, views=1, work=1 << 30)
             proofs = pool.enable_proofs(slice_ms=2, table_mb=1, workers=8, owner_budget=budget)
-            end = time.perf_counter() + 1.5
-            while time.perf_counter() < end:
+            for _ in range(40):    # as many for both: nearly every step ends in an exit, so their number follows the steps
                 pool.step();self.answer(pool);proofs.step()
             stats = proofs.stats()
             pool.cancel();proofs.drain();pool.abandon_fenced()

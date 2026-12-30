@@ -12,9 +12,6 @@ from urllib.error import URLError
 from hexo import Game, library
 from time_control import allowance
 
-PROOF_WORKERS = 2   # hybrid timed turns: proof workers of the turn's private loop (solver.workers)
-PROOF_BUDGET = 1.   # share of the graph owner's time proof steps may take (solver.budget, ProofLoop owner_budget)
-
 
 def precise_timer():
     """Request precise Windows waits in this process; the owner must release it."""
@@ -28,53 +25,45 @@ def precise_timer():
     return timer
 
 
-def proof_settings(solver):
-    """The checked proof workers and owner budget of a timed Bubble's `solver` settings."""
-    workers, budget = solver.get('workers', PROOF_WORKERS), solver.get('budget', PROOF_BUDGET)
-    if type(workers) is not int or not 1 <= workers <= 64:
-        raise ValueError('solver.workers must be an integer from 1 to 64')
-    if type(budget) not in (int, float) or not 0 < budget <= 1:
-        raise ValueError('solver.budget must lie in (0, 1]')
-    return workers, float(budget)
-
-
 READY_ROWS = 24  # queued rows at which a turn's owner stops gathering views and exports a batch
-SETTINGS = dict(search={'enabled', 'simulations', 'max_simulations', 'root_samples', 'q_range_floor', 'choice', 'views',
-                        'pass_simulations', 'round_overlap'},
-                solver={'enabled', 'stamps', 'workers', 'budget'})
-
-
-# A turn's graph owner runs `views` searches, its root and positions below it, each in passes of at most
-# `pass_simulations`; a pass is one Gumbel sequential halving, and only the root view's visits are root visits.
-VIEWS, PASS_SIMULATIONS = 8, 64
+# How Bubble's searches in play select below their root, and what the threat solver spends on a new position (neural_search)
+BELOW = dict(puct=1.8, urgency=.7, threat_nodes=64)
+# A clocked turn's search a stone (hybrid_turn). Its graph owner runs `views` searches, its root and positions below it,
+# each in passes of at most `pass_simulations`; a pass is one Gumbel sequential halving from `root_samples` moves, and
+# only the root view's visits are root visits. `choice` plays the improved policy's best move or, with 'gumbel', the last
+# pass's winner. TREE holds the graph's own settings (neural_search).
+TREE = dict(BELOW, gumbel_scale=1., q_range_floor=0., round_overlap=0, in_flight=0)
+STONES = dict(views=8, pass_simulations=64, root_samples=16, choice='policy')
+SEARCH = TREE | STONES
+WHOLE = 4096    # simulations a turn from which whole turns compete (dense_turn)
+SETTINGS = dict(search={'enabled', 'simulations', 'max_simulations', *SEARCH},
+                solver={'enabled', 'stamps'})
 
 
 def check_settings(search, solver):
-    """Raise ValueError unless `search` and `solver` hold only timed Bubble SETTINGS with valid values. Proof
-    workers and budget apply only while both search and solver are on."""
+    """Raise ValueError unless `search` and `solver` hold only timed Bubble SETTINGS with valid values."""
     for group, options in (('search', search), ('solver', solver)):
         if not isinstance(options, dict) or options.keys()-SETTINGS[group]:
             raise ValueError(f'Unsupported {group} settings: {options}')
     cap = search.get('max_simulations', search.get('simulations'))
     if cap is not None and (type(cap) is not int or cap <= 0):
         raise ValueError('simulation cap must be a positive integer')
-    if search.get('choice', 'gumbel') not in ('gumbel', 'policy'):
+    chosen = SEARCH | search
+    if chosen['choice'] not in ('gumbel', 'policy'):
         raise ValueError('search.choice must be gumbel or policy')
-    views, passes = search.get('views', VIEWS), search.get('pass_simulations', PASS_SIMULATIONS)
+    views, passes, overlap = chosen['views'], chosen['pass_simulations'], chosen['round_overlap']
     if type(views) is not int or not 1 <= views <= 64 or type(passes) is not int or not 4 <= passes <= 1 << 20:
         raise ValueError('search.views must lie in [1, 64] and search.pass_simulations in [4, 2^20]')
-    overlap = search.get('round_overlap', 0)
     if type(overlap) is not int or not 0 <= overlap <= 1024:
         raise ValueError('search.round_overlap must be an integer in [0, 1024]')
-    if search.get('enabled', True) and solver.get('enabled', True):
-        proof_settings(solver)
-    elif {'workers', 'budget'} & solver.keys():
-        raise ValueError('Proof workers and budget apply to searching turns with the solver on')
+    for name in TREE:
+        if type(chosen[name]) not in (int, float) or not 0 <= chosen[name] < float('inf'):
+            raise ValueError(f'search.{name} must be a finite nonnegative number')
 
 
 SAVED_IDS = dict(kind=('native', 'drip'), engine=('native:Native', 'drip:Drip'), id=('native:Native', 'drip:Drip'),
                  name=('Native', 'Drip'), checkpoint=('native', 'drip'), badge=('native', 'drip'))
-RETIRED = dict(search=('hybrid_scheduler', 'native_scheduler'), solver=('nodes', 'leaf'))
+RETIRED = dict(search=('hybrid_scheduler', 'native_scheduler'), solver=('nodes', 'leaf', 'workers', 'budget'))
 
 
 def saved_ids(record):
@@ -180,11 +169,73 @@ def complete_candidate(history, prefix):
 
 
 def dense_turn(player, history, limits, cancel, publish=lambda result: None):
-    """One complete timed Bubble turn: a hybrid search (`hybrid_turn`), or the raw policy (`policy_turn`) when
-    search is off."""
-    if player.options['search']:
-        return hybrid_turn(player, history, limits, cancel, publish)
-    return policy_turn(player, history, limits, cancel, publish)
+    """One complete timed Bubble turn: the raw policy (`policy_turn`) when search is off, else a search of whole turns
+    (`whole_turn`) where `turns_compete`, else one a stone (`hybrid_turn`)."""
+    turn = (policy_turn if not player.options['search'] else
+            whole_turn if turns_compete(player, limits) else hybrid_turn)
+    return turn(player, history, limits, cancel, publish)
+
+
+def turns_compete(player, limits):
+    """Whether whole turns compete for the time: on a GPU, with room for WHOLE simulations and no settings for a search
+    a stone (STONES)."""
+    cap = limits.get('simulations')
+    return player.evaluator.cuda and (cap is None or cap >= WHOLE) and not limits.keys() & STONES.keys()
+
+
+def whole_turn(player, history, limits, cancel, publish=lambda result: None):
+    """A clocked turn in which complete turns compete for the time (turn_search.TurnSearch). Its graphs stay on
+    `player._whole_turn` for the game while the settings (TREE) agree. A position whose search finds no turn, such as a
+    lost one, gets what is left of the clock from `hybrid_turn`, which plays the longest defence."""
+    from turn_search import TurnSearch
+    started = time.monotonic()
+    turn_deadline = limits.get('hard_deadline', started + max(0, limits['hard_ms'])/1000)
+    normal = min(turn_deadline-limits['reserve_ms']/1000,
+                 limits.get('search_deadline', started + limits['normal_ms']/1000))
+    game = Game(history)
+    side, remaining = game.player, game.remaining
+    game.close()
+    result = dict(moves=legal_turn(history), backend='dense', checkpoint=player.checkpoint,
+                  model_sha256=player.model_sha256, player=side, win_probability=None, suggestions=[], winning_line=[],
+                  threat=None, proof_status='UNKNOWN', settings=dict(player.options),
+                  completed=0, scheduler_completed=0, evaluated=0, stones=[], root_searches=[])
+
+    def stopped():
+        return cancel.is_set() or time.monotonic() >= normal
+
+    def emit(moves, complete=False, **updates):
+        result.update(updates, moves=legal_turn(history, moves), turn_complete=complete,
+                      elapsed_ms=(time.monotonic()-started)*1000)
+        publish(dict(result))
+    emit(result['moves'])
+    settings = {name: limits[name] for name in TREE if name in limits}
+    kept = getattr(player, '_whole_turn', None)
+    if kept is None or kept[0] != settings:
+        if kept is not None:
+            kept[1].close()
+        kept = player._whole_turn = settings, TurnSearch(player.evaluator, player.model_sha256, history,
+                                                         cache=player.cache, **settings)
+
+    def show(race):
+        turn = race.best() or race.turns[0]
+        emit(turn.stones, win_probability=(turn.value+1)/2)
+    found = kept[1].search(history, side, remaining, end=normal, simulations=limits.get('simulations'),
+                           stopped=lambda race: stopped(), publish=show)
+    result.update(completed=found.spent, scheduler_completed=found.spent, evaluated=found.evaluated)
+    if found.stones is None:
+        if stopped():
+            result.update(stop_reason='stop' if cancel.is_set() else 'deadline')
+            return result
+        rest = limits | dict(hard_deadline=turn_deadline, search_deadline=normal)
+        return hybrid_turn(player, history, rest, cancel, publish)
+    best = {}
+    for turn in sorted((t for t in found.turns if t.simulations), key=lambda t: (-t.rung, -t.value)):
+        best.setdefault(tuple(turn.stones[0]), (turn.value+1)/2)
+    emit(complete_candidate(history, found.stones), complete=True, win_probability=(found.value+1)/2,
+         proof_status='PROVEN_WIN' if found.exact_winner == side else 'UNKNOWN',
+         suggestions=[dict(move=list(stone), probability=p) for stone, p in list(best.items())[:5]],
+         stop_reason='stop' if cancel.is_set() else 'deadline' if stopped() else 'budget')
+    return result
 
 
 def policy_turn(player, history, limits, cancel, publish=lambda result: None):
@@ -241,10 +292,17 @@ def policy_turn(player, history, limits, cancel, publish=lambda result: None):
         game.close()
 
 
+def graph_key(player, limits):
+    """What a later turn must share with a turn of `limits` to go on with its graph and pool."""
+    limits = SEARCH | limits
+    return player.model_sha256, limits['views'], limits['pass_simulations'], *(limits[name] for name in TREE)
+
+
 def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
-    """A clocked hybrid turn: native graph owner, batched inference and concurrent proof slices. The graph and
-    its proof pool stay on `player._timed_hybrid` for the next turn while the model and settings agree."""
+    """A clocked hybrid turn: native graph owner and batched inference, with SEARCH for the search settings `limits`
+    leaves out. The graph and its pool stay on `player._timed_hybrid` for the next turn while `graph_key` agrees."""
     started = time.monotonic()
+    limits = SEARCH | limits
     import numpy as np
     from neural_search import GameGraph
     from hybrid_scheduler import SearchPool, InferenceService
@@ -252,17 +310,14 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
     hard = limits.get('response_deadline', turn_deadline)
     normal = min(turn_deadline-limits['reserve_ms']/1000,
                  limits.get('search_deadline', started + limits['normal_ms']/1000))
-    workers, budget = limits.get('proof_workers', PROOF_WORKERS), limits.get('proof_budget', PROOF_BUDGET)
     game = Game(history)
     side, remaining = game.player, game.remaining
     result = dict(moves=legal_turn(history), backend='dense', checkpoint=player.checkpoint,
                   model_sha256=player.model_sha256, player=side, win_probability=None,
                   suggestions=[], winning_line=[], threat=None,
-                  proof_status='UNKNOWN', solver_status='concurrent' if player.options['solver'] else 'off',
-                  settings=dict(player.options) | dict(simulations=limits.get('simulations'), solver_slice_ms=8,
-                      search_choice=limits.get('choice', 'gumbel'),
-                      proof_workers=workers, proof_budget=budget),
-                  completed=0, scheduler_completed=0, evaluated=0, solver_nodes=0, stones=[], root_searches=[])
+                  proof_status='UNKNOWN',
+                  settings=dict(player.options) | dict(simulations=limits.get('simulations'), search_choice=limits['choice']),
+                  completed=0, scheduler_completed=0, evaluated=0, stones=[], root_searches=[])
     service = None
     def stopped():
         return cancel.is_set() or time.monotonic() >= normal
@@ -285,10 +340,8 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
         value = (1. if winner == side else -1.) if winner >= 0 else float(edges[:, 5] @ edges[:, 4])
         probability = (value+1)/2
         action = found['action']
-        # The policy target includes every eligible action, with imputed Q for
-        # unsearched moves. The native action honors the completed Gumbel round's
-        # finalists; do not replace that winner with the target's global argmax.
-        if winner < 0 and limits.get('choice', 'gumbel') == 'policy' and edges[:, 5].sum() > 0:
+        # The improved policy weighs every visit of the position, the pass's winner its last comparison.
+        if winner < 0 and limits['choice'] == 'policy' and edges[:, 5].sum() > 0:
             action = edges[np.argmax(edges[:, 5]), :2].astype(np.int64).tolist()
         witness = found.get('winning_turn', [])
         if witness:
@@ -298,7 +351,7 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
         elif winner == side and game.remaining == 2:
             raise ValueError('Winning root has no complete turn witness')
         row = dict(history=current, move=action, win_probability=probability,
-                   selection='verified_proof' if winner >= 0 else limits.get('choice', 'gumbel'),
+                   selection='verified_proof' if winner >= 0 else limits['choice'],
                    exact_winner=winner, completed=found['root_completed'],
                    scheduler_completed=found['completed'],
                    root_completed=found['root_completed'], context=found['context'])
@@ -321,36 +374,26 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
         if stopped():
             result['stop_reason'] = 'stop' if cancel.is_set() else 'deadline'
             return result
-        views, passes = limits.get('views', VIEWS), limits.get('pass_simulations', PASS_SIMULATIONS)
-        overlap = limits.get('round_overlap', 0)
-        signature = (player.model_sha256, player.options['solver'],
-                     bool(getattr(player.prover, 'stamps', False)), limits.get('q_range_floor', 0.), workers, budget,
-                     views, passes, overlap)
+        views, passes = limits['views'], limits['pass_simulations']
+        key = graph_key(player, limits)
         kept = getattr(player, '_timed_hybrid', None)
-        if kept is not None and kept[2] != signature:
+        if kept is not None and kept[2] != key:
             player.set_history(history)
             kept = None
         if kept is None:
             graph = GameGraph(player.evaluator, player.model_sha256, history, seed=1740,
-                              cache=player.cache, tactics=True, q_range_floor=signature[3], round_barrier=True,
-                              round_overlap=overlap)
-            pool = None
+                              cache=player.cache, tactics=True, round_barrier=True,
+                              **{name: limits[name] for name in TREE})
             try:
                 pool = SearchPool([graph], quantum=passes, views=views, depth=8, work=1, seed=1740)
-                if player.options['solver']:
-                    pool.enable_proofs(player.tactical_package, workers=workers, queue=8*workers,
-                                       slice_ms=8, stamps=signature[2], owner_budget=budget)
             except BaseException:
-                if pool is not None:
-                    pool.close()
                 graph.close()
                 raise
-            kept = player._timed_hybrid = graph, pool, signature
+            kept = player._timed_hybrid = graph, pool, key
         _, pool, _ = kept
         # The preceding service stopped the pool. Re-arm its retained graph only
         # while detached, before a new service takes exclusive ownership.
         pool.retarget(0, history, work=1)
-        before = pool.proofs.stats() if pool.proofs is not None else None
         # The views' leaves split into batches of about READY_ROWS, several in flight, so the GPU runs one batch
         # while the producer installs another (Play turns at 1 s, quiet GPU: 3.3k -> 3.7k evaluations/s).
         service = InferenceService([pool], [player.evaluator], batch_size=128, quantum=min(128, max(64, passes)),
@@ -377,7 +420,7 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
                                queued_ms=(time.monotonic()-started)*1000)
             result['root_searches'].append(root_search)
             service.retarget(0, 0, current, expected=token, work=work, ms=ms,
-                             samples=limits.get('root_samples', 16), views=views)
+                             samples=limits['root_samples'], views=views)
             found = progress_candidate = None
             progress_sequence = 0
             progress_context = None
@@ -514,11 +557,6 @@ def hybrid_turn(player, history, limits, cancel, publish=lambda result: None):
                 service.close()
                 result['inference'] = service.stats()
                 result['evaluated'] = result['inference']['launched_rows']
-                if pool.proofs is not None:
-                    after = pool.proofs.stats()
-                    result['proof_work'] = {key: after[key]-before[key] for key in
-                        ('submitted', 'finished', 'installed', 'unknown', 'fresh_nodes', 'missing_fresh', 'worker_service_ms')}
-                    result['solver_nodes'] = result['proof_work']['fresh_nodes']
         finally:
             game.close()
     result['elapsed_ms'] = (time.monotonic()-started)*1000
@@ -567,21 +605,22 @@ def _worker(connection, cancellation, config):
                     milliseconds=(time.monotonic()-started)*1000,
                     incremental_bytes=player.evaluator.graph.incremental_reserved_bytes,
                     budget_exhausted=player.evaluator.graph.budget_exhausted)
-            search_limits = dict(simulations=search.get('max_simulations', search.get('simulations')),
-                                 root_samples=search.get('root_samples', 16),
-                                 views=search.get('views', VIEWS),
-                                 pass_simulations=search.get('pass_simulations', PASS_SIMULATIONS),
-                                 round_overlap=search.get('round_overlap', 0),
-                                 choice=search.get('choice', 'gumbel'),
-                                 q_range_floor=search.get('q_range_floor', 0.))
-            search_limits['proof_workers'], search_limits['proof_budget'] = proof_settings(solver)
+            elif hasattr(player.evaluator.model, 'launch'):
+                started = time.monotonic()
+                player.evaluator.model.engine.prepare(player.evaluator.model)
+                identity['kernel_preparation'] = dict(milliseconds=(time.monotonic()-started)*1000)
+            search_limits = {name: value for name, value in search.items() if name in SEARCH}
+            search_limits['simulations'] = search.get('max_simulations', search.get('simulations'))
             if player.options['search'] and player.evaluator.cuda:
-                # CUDA capture alone does not initialize packed inference,
-                # its launcher thread or the proof pool. Exercise that path
-                # before accepting short clocks, then discard its searches.
+                # CUDA capture alone does not initialize packed inference
+                # or its launcher thread. Exercise that path before
+                # accepting short clocks, then discard its searches.
                 started = time.monotonic()
                 prepared = hybrid_turn(player, [[0, 0]], allowance(movetime=1000) |
                     search_limits | dict(simulations=64), cancellation)
+                if turns_compete(player, search_limits):
+                    prepared = whole_turn(player, [[0, 0]], allowance(movetime=1000) |
+                        search_limits | dict(simulations=WHOLE), cancellation)
                 player.set_history()
                 identity['scheduler_preparation'] = dict(milliseconds=(time.monotonic()-started)*1000,
                     completed=prepared['completed'], evaluated=prepared['evaluated'])

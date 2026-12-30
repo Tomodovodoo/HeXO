@@ -2,9 +2,24 @@
  * owner (src/gumbel_owner.cpp, the hybrid scheduler) that schedules their searches and proof frontier. */
 import {nextTask} from './tasks.mjs';
 
-export const GRAPH_LIMIT = 4096;  // expanded nodes a GameGraph keeps between searches (neural_search.GRAPH_LIMIT)
+export const GRAPH_LIMIT = 4096;  // expanded nodes a GameGraph keeps between searches, about 6 KB each
 
 export class Native {
+  /** The static page, search and inference workers can all instantiate one
+   * compiled module. Each instance still owns its heap. */
+  static async load(createModule, compiled) {
+    if (!compiled) {
+      const url = new URL('./gumbel.wasm', import.meta.url);
+      if (url.protocol === 'file:') return new Native(await createModule());
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`gumbel.wasm: ${response.status}`);
+      compiled = response.headers.get('Content-Type') === 'application/wasm'
+        ? await WebAssembly.compileStreaming(response) : await WebAssembly.compile(await response.arrayBuffer());
+    }
+    const native = new Native(await createModule({instantiateWasm: (imports, ready) => ready(new WebAssembly.Instance(compiled, imports))}));
+    native.compiled = compiled;
+    return native;
+  }
   /** Wraps an instantiated gumbel.mjs module. */
   constructor(module) {
     this.m = module;
@@ -32,6 +47,18 @@ export class Native {
     const data = this.view(BigInt64Array, pointer, 2 * count), out = new Array(count);
     for (let i = 0; i < count; i++) out[i] = [Number(data[2 * i]), Number(data[2 * i + 1])];
     return out;
+  }
+  /** neural_search.forced_line: the placements that finish an open game which `winner` wins by fours within `plies`, or []. */
+  forcedLine(history, winner, plies) {
+    const stones = this.cells(history), out = this.alloc(16 * Math.max(0, plies));
+    try {
+      const count = this.m._hxg_forced_line(stones, history.length, winner, plies, out);
+      this.checked(count >= 0);
+      return this.pairs(out, count);
+    } finally {
+      this.m._free(stones);
+      this.m._free(out);
+    }
   }
   board(history, read) {
     const board = this.m._hx_new();
@@ -86,19 +113,25 @@ export class EvaluationCache {
   }
 }
 
+/** Leaves that a second batch must have while the first is evaluated: a GPU takes about as long for one as for these. */
+const FULL = 16;
+
+/** The settings of how a tree searches, with their native setters: python/neural_search.py's of the same names. */
+const SETTINGS = {qRangeFloor: '_hxg_q_range_floor', gumbelScale: '_hxg_gumbel_scale', puct: '_hxg_puct', urgency: '_hxg_urgency',
+  threatNodes: '_hxg_threat_nodes', rootNoise: '_hxg_root_noise', roundBarrier: '_hxg_round_barrier', inFlight: '_hxg_in_flight'};
+
 /**
- * One persistent search tree, read and settled from JavaScript and searched by a NativeOwner. `qRangeFloor` is
- * the least Q range of the completed-Q rescale (0 keeps mctx's) and `rootNoise` the uniform share of the root's
- * candidate sampling (0 samples by the prior), as python/neural_search.py's q_range_floor and root_noise. `limit`,
- * when given, makes the tree a shared game graph keeping at most that many expanded nodes (see GameGraph).
+ * One persistent search tree, read and settled from JavaScript and searched by a NativeOwner. `settings` are those
+ * of `configure`. `limit`, when given, makes the tree a shared game graph keeping at most that many expanded nodes (see GameGraph).
  * `archiveBytes` optionally retains up to 256 dormant expansions under a payload/index allowance of at least 64 KiB;
  * active nodes and allocator residency are separate. `archiveForward` releases permanent colour conflicts with
  * the primary played board at safe owner points; leave it false to retain analysis for undo.
  */
 export class NeuralSearch {
-  constructor(native, {seed = 1740, tactics = false, graph = false, qRangeFloor = 0, rootNoise = 0, history = [], limit = null, archiveBytes = 0, archiveForward = false, roundBarrier = false} = {}) {
+  constructor(native, {seed = 1740, tactics = false, graph = false, history = [], limit = null, archiveBytes = 0, archiveForward = false, model = null, ...settings} = {}) {
     this.n = native;
     this.m = native.m;
+    this.model = model;
     this.ptr = this.m._hxg_new(BigInt(seed));
     if (!this.ptr) throw new Error('Native tree allocation failed');
     this.history = [];
@@ -107,10 +140,15 @@ export class NeuralSearch {
     if (limit !== null) native.checked(this.m._hxg_share(this.ptr, BigInt(limit)));
     if (archiveBytes) native.checked(this.m._hxg_archive(this.ptr, BigInt(archiveBytes)));
     if (archiveForward) native.checked(this.m._hxg_archive_forward(this.ptr, 1));
-    native.checked(this.m._hxg_q_range_floor(this.ptr, qRangeFloor));
-    native.checked(this.m._hxg_root_noise(this.ptr, rootNoise));
-    native.checked(this.m._hxg_round_barrier(this.ptr, roundBarrier ? 1 : 0));
+    this.configure(settings);
     for (const point of history) this.advance(point);
+  }
+  /** Changes how the tree searches, from its next search on; its other settings stay. */
+  configure(settings) {
+    for (const [name, value] of Object.entries(settings)) {
+      if (!(name in SETTINGS)) throw new TypeError(`Unknown search setting ${name}`);
+      this.n.checked(this.m[SETTINGS[name]](this.ptr, Number(value)));
+    }
   }
   close() {
     if (this.nativeOwner) throw new Error('Close the native owner before its graph');
@@ -327,6 +365,26 @@ export class NativeBatch {
       throw error;
     } finally { this.m._free(trees); this.m._free(requests); }
   }
+  /** Borrow the byte crops until this batch is closed. Keep offsets, since
+   * the graph or network can grow the heap between evaluations. */
+  crops() {
+    if (!this.ptr) throw new Error('Native batch is closed');
+    const info = this.n.alloc(12), rows = [];
+    try {
+      for (let row = 0; row < this.count; row++) {
+        const pointer = this.m._hxgp_crop(this.ptr, row, info);
+        if (!pointer) continue;  // already completed, outside the encoder's span
+        const [height, width, remaining] = this.n.view(Int32Array, info, 3);
+        rows.push({row, pointer, height, width, remaining});
+      }
+    } finally { this.m._free(info); }
+    return rows;
+  }
+  decodeBoard(row, inset, result) {
+    if (!this.ptr) throw new Error('Native batch is closed');
+    const [far, value] = this.n.view(Float32Array, result, 2);
+    this.n.checked(this.m._hxgp_board_decode(this.ptr, row, inset, result + 8, far, value));
+  }
   features(group, start, count) {
     if (!this.ptr) throw new Error('Native batch is closed');
     const {height, width} = this.groups[group];
@@ -351,12 +409,9 @@ export class NativeBatch {
   }
   install() {
     if (!this.ptr) throw new Error('Native batch is closed');
-    const pointers = this.n.alloc(16);
-    try {
-      this.n.checked(this.m._hxgp_outputs(this.ptr, pointers));
-      const [offsets, actions, logits, values] = this.n.view(Uint32Array, pointers, 4);
-      this.n.checked(this.m._hxgm_install(this.owner.pool, this.ids, this.count, offsets, actions, logits, values));
-    } finally { this.m._free(pointers); }
+    // The feed can take the batch's immutable predictions directly. Expanding
+    // them into a second legal list and broadcasting every Q is unnecessary.
+    this.n.checked(this.m._hxgm_install_rows(this.owner.pool, this.ids, this.count, this.ptr));
     this.installed = true; this.close();
   }
   close() {
@@ -369,16 +424,17 @@ export class NativeBatch {
 }
 
 /** The desktop C++ scheduler in one browser graph-owner worker. JavaScript
- * crosses the boundary per neural batch or immutable proof slice. */
+ * crosses the boundary per neural batch or immutable proof slice. A root comparison spends
+ * `quantum` simulations on up to `samples` candidates. */
 export class NativeOwner {
-  constructor(graph, {capacity = 4096, quantum = 32, views = 8, depth = 8, work = 0, ms = 1000, seed = 1740} = {}) {
+  constructor(graph, {capacity = 4096, quantum = 32, views = 8, depth = 8, samples = 16, work = 0, ms = 1000, seed = 1740} = {}) {
     if (!(graph instanceof GameGraph) || !graph.ptr || graph.nativeOwner) throw new Error('A free game graph is required');
     if (!work && !(ms > 0)) throw new Error('A work allowance or positive clock is required');
     this.graph = graph; this.n = graph.n; this.m = graph.m; this.batches = new Set(); this.busy = false; this.proofs = null;
     const source = this.n.alloc(4), version = new TextEncoder().encode(String(graph.model || 'web') + '\0'), name = this.n.alloc(version.length);
     try {
       this.n.view(Uint32Array, source, 1)[0] = graph.ptr; this.n.view(Uint8Array, name, version.length).set(version);
-      this.pool = this.m._hxgm_new(source, 1, capacity, quantum, views, depth, BigInt(work || quantum), name, BigInt(seed));
+      this.pool = this.m._hxgm_new(source, 1, capacity, quantum, views, depth, BigInt(work || quantum), name, BigInt(seed), samples);
       this.n.checked(this.pool);
       if (ms && work) {
         const history = this.n.cells(graph.history);
@@ -463,50 +519,63 @@ export class NativeOwner {
     // advances, so permanent colour conflicts follow the played position.
     this.graph.at(this.graph.history);
   }
+  /** Completes this owner's work with `network`. The tree goes on choosing leaves while a batch is evaluated, and a second
+   * batch follows at once when the network takes one (`inFlight`) and FULL leaves or more wait for it. */
   async search({network, batchSize = 64, stop = () => false, onBatch = () => {}, choice = 'gumbel', proofs = null}) {
     if (this.busy || !this.ptr) throw new Error('Native owner is closed or already running');
     if (!(batchSize > 0)) throw new Error('Positive native batch size required');
-    const frontier = proofs ? new NativeProofs(this, {...proofs, stop}) : null;
-    this.busy = true; const started = performance.now(); let batches = 0, largest = 0, networkMs = 0, batch = null, flight = null;
-    const inference = {rows: 0, physical: 0, forwards: 0};
+    const frontier = proofs ? new NativeProofs(this, {...proofs, stop}) : null, started = performance.now();
+    const flights = [];   // the batches under way, the oldest first
+    this.busy = true; let batches = 0, largest = 0, networkMs = 0;
+    const inference = {rows: 0, physical: 0, forwards: 0}, waiting = () => Number(this.m._hxgf_queued(this.feed));
+    const choose = () => { const found = this.step(batchSize); frontier?.pump(); frontier?.check(); return found; };
+    const launch = () => {
+      const batch = this.take(batchSize);
+      if (!batch) return;
+      const flight = {batch, settled: false, whole: false, error: null};
+      flights.push(flight);
+      // Its rejection is kept at once, while the tree still works on the next batch. Every flight is awaited before its
+      // buffers are released.
+      flight.done = Promise.resolve(network.evaluateNative(batch, {stop: () => {
+        if (stop()) this.cancel();
+        return !this.admit();
+      }})).then(whole => { flight.whole = whole !== false; }, error => { flight.error = error; }).then(() => { flight.settled = true; });
+    };
+    const land = async () => {
+      const flight = flights[0], begin = performance.now();
+      await flight.done;
+      networkMs += performance.now() - begin;
+      if (flight.error) throw flight.error;
+      if (flight.batch.inference) for (const key of Object.keys(inference)) inference[key] += flight.batch.inference[key];
+      await nextTask();
+      if (stop()) this.cancel();
+      // A batch that was cut short, or that a cancelled or proven view no longer waits for, is not installed.
+      if (!flight.whole || !this.admit()) { this.cancel(); return false; }
+      flight.batch.install(); flights.shift();
+      batches++; largest = Math.max(largest, flight.batch.count);
+      onBatch(this.stats());
+      return true;
+    };
     try {
       while (!this.done()) {
         if (stop()) { this.cancel(); break; }
-        this.step(batchSize); frontier?.pump(); frontier?.check();
+        choose();
         if (this.done()) break;
-        batch = this.take(batchSize);
-        if (batch) {
-          const begin = performance.now();
-          let settled = false;
-          flight = network.evaluateNative(batch, {stop: () => {
-            if (stop()) this.cancel();
-            return !this.admit();
-          }});
-          // Observe rejection immediately while the owner prepares useful work
-          // for the next batch. Await the same promise before releasing buffers.
-          const observed = flight.then(() => { settled = true; }, () => { settled = true; });
-          while (!settled && !this.done() && this.m._hxgf_queued(this.feed) < BigInt(batchSize)) {
-            if (stop()) { this.cancel(); break; }
-            const progress = this.step(batchSize); frontier?.pump(); frontier?.check();
-            await nextTask();
-            if (!progress) break;
-          }
-          await observed; const evaluated = await flight; flight = null;
-          if (batch.inference) for (const key of Object.keys(inference)) inference[key] += batch.inference[key];
-          networkMs += performance.now() - begin;
+        if (!flights.length) launch();
+        if (!flights.length) { await nextTask(); continue; }
+        while (!flights[0].settled && !this.done() && waiting() < batchSize) {
+          if (stop()) { this.cancel(); break; }
+          const found = choose();
           await nextTask();
-          if (stop()) this.cancel();
-          if (evaluated === false || !this.admit()) {
-            // Incomplete or no-longer-admitted batches cannot be installed.
-            // The active forward has settled before their storage is released.
-            this.cancel(); batch.close(); batch = null; break;
-          }
-          // Detached subscribers cannot install into a changed/cancelled view.
-          batch.install(); batches++; largest = Math.max(largest, batch.count); batch = null;
-          onBatch(this.stats());
+          if (!found) break;
         }
-        await nextTask();
+        if (flights.length < (network.inFlight ?? 1) && !flights[0].settled && !this.done() && waiting() >= FULL) launch();
+        if (!this.done() && !await land()) break;
       }
+      await Promise.all(flights.map(flight => flight.done));
+      const failed = flights.find(flight => flight.error);
+      if (failed) throw failed.error;
+      while (flights.length) flights.shift().batch.close();
       if (this.done()) this.n.checked(this.m._hxgf_abandon_all(this.feed));
       if (frontier) await frontier.close();
       return {...this.result(choice), scheduler: this.stats(), elapsed_ms: performance.now() - started,
@@ -515,10 +584,9 @@ export class NativeOwner {
     } catch (error) {
       this.cancel(); throw error;
     } finally {
-      // evaluateNative resolves/rejects only after its current forward settles.
-      // A host callback/phase can also throw while that forward is still live.
-      if (flight) await flight.catch(() => {});
-      try { batch?.close(); } finally {
+      // A callback can throw while a batch is still being evaluated from the tree's memory.
+      await Promise.all(flights.map(flight => flight.done));
+      try { for (const flight of flights) flight.batch.close(); } finally {
         try { if (frontier) await frontier.close(); } finally {
           this.busy = false;
           if (this.done()) this.n.checked(this.m._hxgf_abandon_all(this.feed));

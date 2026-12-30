@@ -7,8 +7,9 @@ marks an exact win) and >= `high`, t is not a tactical book position (its manual
 and one of the loser's next `turns` turn starts has a value <= `low` (an exact loss counts); a game gives its latest
 collapse point, the last turn the loser still thought it was fine. A shard gives at most `fraction` of its policy rows.
 
-Search. The champion searches every point for `sims` simulations with `root_samples` (a transposition graph and
-the actors' tactics), `batch` trees at a time, and pauses while a phased learner trains (dense_selfplay.Yield).
+Search. The champion searches every point for `sims` simulations with `root_samples` (a transposition graph with the
+actors' tactics and dense_config.SEARCH settings), `batch` trees at a time, and pauses while a phased learner trains
+(dense_selfplay.Yield).
 
 Output. Shard <source>1 of origin 'reanalysis' (dense_data): one episode per point holding the whole source game,
 so its outcome and future targets are the source's, with root value and full_search set only at the point and
@@ -170,11 +171,12 @@ class Reanalysis:
             return 0
         self.refresh_model()
         model, out_episodes, rows, actor = self.model, [], [], self.config.actor
+        options = dense_config.search_options(actor)
         started = time.monotonic()
         for k in range(0, len(found), self.s.batch):
             chunk = found[k:k+self.s.batch]
             trees = [NeuralSearch(model.evaluator, model.sha, [tuple(m) for m in episodes[g]['moves'][:t]], seed(name, g, t),
-                                  model.cache, actor.tactics, graph=True) for g, t in chunk]
+                                  model.cache, actor.tactics, graph=True, **options) for g, t in chunk]
             try:
                 results = SearchCoordinator(model.evaluator, model.sha, model.cache).search_many(
                     trees, self.s.sims, self.s.root_samples, actor.leaf_batch, choice='policy')

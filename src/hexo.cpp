@@ -137,6 +137,12 @@ struct WindowTable {
         }
         slots[hole]={};--count;
     }
+    // Keeps the windows near the origin in the flat table from now on.
+    void flatten() {
+        const auto old=std::move(slots);slots=std::vector<Slot>(128);count=0;
+        dense.resize(dense_size);dense_used.resize(dense_size/64);
+        for(const auto& s:old) if(s.hash) get(s.key())=s.data;
+    }
 };
 // Search restores the board before this guard reinstates the original sparse
 // layout. Only current line counts are stored; no search values survive.
@@ -146,13 +152,7 @@ struct DenseWindows {
     size_t count=0;
     bool enabled=false;
     DenseWindows(WindowTable& table,bool use):table(table),enabled(use && table.dense.empty()) {
-        if(!enabled) return;
-        WindowTable next;
-        next.dense.resize(WindowTable::dense_size);next.dense_used.resize(WindowTable::dense_size/64);
-        for(const auto& slot:table.slots) if(slot.hash) next.get(slot.key())=slot.data;
-        saved=std::move(table.slots);count=table.count;
-        table.slots=std::move(next.slots);table.count=next.count;
-        table.dense=std::move(next.dense);table.dense_used=std::move(next.dense_used);
+        if(enabled) {saved=table.slots;count=table.count;table.flatten();}
     }
     ~DenseWindows() {
         if(!enabled) return;
@@ -219,6 +219,62 @@ struct Pressure {
     int64_t excess() const {return raw-weight[4]*blocks();}
 };
 struct Undo { Cell c; int player,remaining,winner; };
+// The legal moves after the placements `history`, unless somebody has won, in sorted order and each as `move(q, r)`.
+template<class Placed,class Check,class Make> auto moves_after(const std::vector<Placed>& history,int winner,Check check,Make move) {
+    std::vector<decltype(move(int64_t(0),int64_t(0)))> result;
+    check();
+    if(winner>=0) return result;
+    if(history.empty()) {result.push_back(move(0,0));return result;}
+    constexpr int64_t limit=1000000000000LL;
+    int64_t q0=limit,q1=-limit,r0=limit,r1=-limit;
+    for(const auto& stone:history) {const Cell c=stone.c;check();q0=std::min(q0,c.q);q1=std::max(q1,c.q);r0=std::min(r0,c.r);r1=std::max(r1,c.r);}
+    const int64_t width=q1-q0+17,height=r1-r0+17;
+    if(width<=int64_t(1)<<22 && height<=int64_t(1)<<22 && width*height<=int64_t(1)<<22) {
+        // A bit per cell of the stones' box plus radius 8, in rows of whole words by q: the sorted order.
+        const size_t words=size_t(height+63)/64;
+        std::vector<uint64_t> open(size_t(width)*words);
+        for(const auto& stone:history) {
+            const Cell c=stone.c;check();
+            for(int q=-8;q<=8;++q) {
+                const int low=std::max(-8,-q-8),length=std::min(8,-q+8)-low+1;
+                const size_t from=size_t(c.r-r0+8+low),shift=from%64;
+                auto* row=open.data()+size_t(c.q-q0+8+q)*words+from/64;
+                const uint64_t run=(uint64_t(1)<<length)-1;
+                row[0]|=run<<shift;if(shift+length>64) row[1]|=run>>(64-shift);
+            }
+        }
+        for(const auto& stone:history) {const auto r=size_t(stone.c.r-r0+8);open[size_t(stone.c.q-q0+8)*words+r/64]&=~(uint64_t(1)<<(r%64));}
+        size_t count=0;for(auto word:open) count+=size_t(std::popcount(word));
+        result.reserve(count);
+        for(int64_t i=0;i<width;++i) {
+            check();const int64_t q=q0-8+i;if(std::abs(q)>limit) continue;
+            for(size_t w=0;w<words;++w) for(auto bits=open[size_t(i)*words+w];bits;) {
+                // Runs of neighbouring cells: adding its lowest bit carries through the first one.
+                const int from=std::countr_zero(bits),length=std::countr_one(bits>>from);
+                int64_t r=r0-8+int64_t(64*w)+from;const int64_t end=std::min(r+length,limit+1);
+                for(r=std::max(r,-limit);r<end;++r) result.push_back(move(q,r));
+                bits&=bits+(uint64_t(1)<<from);
+            }
+        }
+        return result;
+    }
+    std::unordered_set<Cell,CellHash> out;
+    for(const auto& stone:history) for(int q=-8;q<=8;++q) {
+        check();
+        for(int r=std::max(-8,-q-8);r<=std::min(8,-q+8);++r) {
+            const Cell p=stone.c+Cell{q,r};
+            if(std::abs(p.q)<=limit && std::abs(p.r)<=limit) out.insert(p);
+        }
+    }
+    for(const auto& stone:history) out.erase(stone.c);
+    std::vector<Cell> found;found.reserve(out.size());
+    size_t work=0;
+    for(auto cell:out) {if(!(++work&255)) check();found.push_back(cell);}
+    std::sort(found.begin(),found.end(),[&](Cell a,Cell z){if(!(++work&255)) check();return a<z;});
+    check();result.reserve(found.size());
+    for(auto cell:found) result.push_back(move(cell.q,cell.r));
+    return result;
+}
 struct Center {
     std::array<int32_t,3> codes{};
     std::array<int32_t,32> sum{};
@@ -555,48 +611,7 @@ struct Board {
         auto v=std::clamp<int64_t>(evaluation+learned_score+residual,-500000,500000);
         return int(p==0?v:-v);
     }
-    template<class Check> std::vector<Cell> legal_moves(Check check) const {
-        check();
-        if(winner>=0) return {};
-        if(cells.empty()) return {{0,0}};
-        constexpr int64_t limit=1000000000000LL;
-        int64_t q0=limit,q1=-limit,r0=limit,r1=-limit;
-        for(auto [c,_]:cells) {check();q0=std::min(q0,c.q);q1=std::max(q1,c.q);r0=std::min(r0,c.r);r1=std::max(r1,c.r);}
-        const int64_t width=q1-q0+17,height=r1-r0+17;
-        if(width<=int64_t(1)<<22 && height<=int64_t(1)<<22 && width*height<=int64_t(1)<<22) {
-            // Dense (q, r)-major grid over the stones' box plus radius 8: row-major scanning is the sorted order.
-            std::vector<uint8_t> grid(size_t(width*height));
-            for(auto [c,_]:cells) for(int q=-8;q<=8;++q) {
-                check();
-                auto row=grid.data()+(c.q-q0+8+q)*height+(c.r-r0+8);
-                for(int r=std::max(-8,-q-8);r<=std::min(8,-q+8);++r) row[r]=1;
-            }
-            for(auto [c,_]:cells) {check();grid[size_t((c.q-q0+8)*height+c.r-r0+8)]=0;}
-            std::vector<Cell> result;
-            for(int64_t i=0;i<width;++i) for(int64_t j=0;j<height;++j) {
-                if(!(j&255)) check();
-                if(grid[size_t(i*height+j)]) {
-                    Cell p{q0-8+i,r0-8+j};
-                    if(std::abs(p.q)<=limit && std::abs(p.r)<=limit) result.push_back(p);
-                }
-            }
-            return result;
-        }
-        std::unordered_set<Cell,CellHash> out;
-        for(auto [c,_]:cells) for(int q=-8;q<=8;++q) {
-            check();
-            for(int r=std::max(-8,-q-8);r<=std::min(8,-q+8);++r) {
-                Cell p=c+Cell{q,r};
-                if(at(p)<0 && std::abs(p.q)<=1000000000000LL && std::abs(p.r)<=1000000000000LL) out.insert(p);
-            }
-        }
-        std::vector<Cell> result;result.reserve(out.size());
-        size_t work=0;
-        for(auto cell:out) {if(!(++work&255)) check();result.push_back(cell);}
-        std::sort(result.begin(),result.end(),[&](Cell a,Cell z){if(!(++work&255)) check();return a<z;});
-        check();
-        return result;
-    }
+    template<class Check> std::vector<Cell> legal_moves(Check check) const {return moves_after(history,winner,check,[](int64_t q,int64_t r){return Cell{q,r};});}
     std::vector<Cell> legal_moves() const {return legal_moves([]{});}
     std::vector<Cell> empty(Window w) const {
         std::vector<Cell> result;
@@ -754,9 +769,9 @@ struct CandidatePause {
     explicit CandidatePause(Board& board,bool pause=true):b(board),saved(b.candidates) {if(pause) b.candidates=nullptr;}
     ~CandidatePause(){b.candidates=saved;}
 };
-struct Restore {
-    Board& b; size_t size;
-    explicit Restore(Board& b):b(b),size(b.history.size()){}
+template<class Any> struct Restore {
+    Any& b; size_t size;
+    explicit Restore(Any& b):b(b),size(b.history.size()){}
     ~Restore(){ while(b.history.size()>size) b.undo(); }
 };
 struct Turn {
