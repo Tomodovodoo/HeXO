@@ -37,8 +37,8 @@ version starts with `hybrid`, so the page does not reuse evaluations an older pa
 ```sh
 python tools/build_web.py wasm                      # gumbel, native, tactical and six wasm (committed)
 python tools/build_web.py ort                       # onnxruntime-web 1.30.0 into web/engine/ort
-python tools/build_web.py model                     # every bubble-<step> release, or --checkpoint path/to/ema.pt
-python tools/build_web.py six                       # Six's networks (pinned) into web/engine/six/networks
+python tools/build_web.py model                     # the latest bubble-<step> release, or --checkpoint path/to/ema.pt
+python tools/build_web.py six                       # Six's network (pinned) into web/engine/six/networks
 python -m unittest tests.test_web_engine tests.test_web_tactical tests.test_web_six
 ```
 
@@ -94,17 +94,20 @@ preserved all 153 records exactly. This is a large analysis study, not a typical
 
 ## Bubble networks
 
-`build_web.py model` downloads every GitHub release named `bubble-<step>` that carries an `ema.pt` and exports each
-into `model/<step>/` (both graphs, a manifest and packed weights when supported). `--release TAG` takes one release and `--checkpoint path/ema.pt`
-a local file, named by its step folder (`checkpoints/<variant>/<step>/ema.pt`) or else by the first 12 hex digits of
-its SHA-256. Exports are reused when complete and current. `model/networks.json` lists the exported networks
-newest step first, and the seat and analysis pickers offer them in the network select, as for Six. A new release
-reaches the site with the next push to `main`, whose Pages build fetches all releases. A bundle with only the older
-single `model/manifest.json` still loads it, with no select.
+`build_web.py model` downloads the latest GitHub release and exports its `ema.pt` into `model/<step>/` (both graphs, a
+manifest and packed weights when supported). `--release TAG` takes another release and `--checkpoint path/ema.pt` a
+local file, named by its step folder (`checkpoints/<variant>/<step>/ema.pt`) or else by the first 12 hex digits of its
+SHA-256. Exports are reused when complete and current. `model/networks.json` lists every network in the folder, newest
+step first. With more than one, as after exporting two checkpoints to compare, the seat and analysis pickers offer them
+in a network select.
+
+The site has only the latest release. A new one reaches it with the next Pages build, after a push to `main` or started
+by hand. A seat that was saved with a network the site no longer has gets the present one. A bundle with only the older
+single `model/manifest.json` still loads it.
 
 On CPU the picker puts the latest six-block 96-channel margin-four export first, falling back to
 `web/engine/strip/manifest.json`. Saved selections still take priority. The bundled weights are the packed
-output of `python python/export_web.py p6u.pt OUT` for the source SHA-256 in that manifest. Only the CPU file
+output of `python python/export_web.py ema.pt OUT` for the source SHA-256 in that manifest, release `bubble-628000`. Only the CPU file
 is bundled. The same exporter packs ten-block strips and compatible 96-channel pre-activation HexNets,
 preserving each network's own margin. Other architectures keep their ONNX graphs.
 
@@ -503,18 +506,15 @@ turn at its next batch, `six_score` and `six_nodes`. Both seats and the analysis
 shows its turn: the first stone as the top move, both stones as the line, the win chance from its score (100% when
 its threat solver proves a win, whose distance Six does not report) and the positions searched; the presets give it the server's
 Six positions (lightning 120 to dangerous 2,000,000), or a custom Positions or Time (Six's movetime, the positions
-then a ceiling), and the network select lists the site's networks, newest
-first. It plays like the server's Six (`python/six_engine.py` driving `sixengine`): Six's default search settings,
+then a ceiling). It plays like the server's Six (`python/six_engine.py` driving `sixengine`): Six's default search settings,
 radius 8, mirrored coordinates, `go nodes N` with no time limit, and the tree kept while the game continues.
 
-`build_web.py six` downloads Six v1.3.3's smallest archive (macOS, 90 MB) for gen-0455 and gen-0400, 0300, 0200 and 0100 from Six's
-`networks` release, checks each against the SHA-256 pinned in `tools/build_web.py`, and rewrites each graph as Six's
-`engine/web/prepare_net.py` does for its site, so WebGPU runs all of it: masks become numbers, And becomes Mul, the
+`build_web.py six` downloads Six v1.3.3's smallest archive (macOS, 90 MB) for its network gen-0455, checks both against
+the SHA-256 pinned in `tools/build_web.py`, and rewrites the graph as Six's `engine/web/prepare_net.py` does for its site, so WebGPU runs all of it: masks become numbers, And becomes Mul, the
 policy reshape gets a fixed shape and the unused opponent head is dropped. The build fails when the rewritten graph's
-outputs differ from the original's under onnxruntime. The networks are 24 MB each (gen-0100 18 MB), fp32, and kept in
-the Cache API under their SHA-256 after the first load. Six's site runs an fp16 export of its newest network; the
-releases publish only fp32 graphs, so this build stays fp32. The engine is MIT, and so are the networks (the release
-notes of `networks` and Six's `NOTICE.txt`).
+outputs differ from the original's under onnxruntime. The network is 24 MB, fp32, and kept in the Cache API under its
+SHA-256 after the first load. Six's site runs an fp16 export; the releases publish only fp32 graphs, so this build stays
+fp32. The engine is MIT, and so is the network (Six's `NOTICE.txt`).
 
 `tests/test_web_six.py` plays recorded positions with the browser search in node (ONNX Runtime Web's WebAssembly
 build, one thread) and with `sixengine --cpu` through `SixEngine`, at 48 and 160 nodes, and three turns of one game on
