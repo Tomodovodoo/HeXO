@@ -14,8 +14,8 @@
 
 // The mutex and condition variables of short sections that many threads enter often. On Windows they are the system's own: a
 // thread that finds the mutex taken spins for a moment before it sleeps. Those of MinGW's runtime sleep at once, and need several
-// calls to the system for every thread they wake.
-namespace sync {
+// calls to the system for every thread they wake. (POSIX has a function sync, so the namespace cannot have that name.)
+namespace locks {
 #ifdef _WIN32
 class Mutex {
  friend class Condition;SRWLOCK state=SRWLOCK_INIT;

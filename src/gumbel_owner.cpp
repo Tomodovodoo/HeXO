@@ -357,8 +357,8 @@ namespace owner {
 // What the thread of one pool sleeps on, with the mutex of its broker. A helper or a solver's worker can keep the signal after
 // the pool has left the broker: it leads to no graph, producer or broker.
 struct Signal {
- const std::shared_ptr<sync::Mutex> mutex;sync::Condition wake;
- explicit Signal(std::shared_ptr<sync::Mutex> shared):mutex(std::move(shared)){}
+ const std::shared_ptr<locks::Mutex> mutex;locks::Condition wake;
+ explicit Signal(std::shared_ptr<locks::Mutex> shared):mutex(std::move(shared)){}
  void notify(){std::lock_guard lock(*mutex);wake.notify_one();}
 };
 struct Pool {

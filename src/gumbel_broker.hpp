@@ -89,7 +89,7 @@ struct Producer:std::enable_shared_from_this<Producer> {
  std::vector<bool> requested,reported,released;
  std::vector<RootEvent> progress;std::vector<uint64_t> progress_sequence;
  const std::shared_ptr<owner::Signal> signal;bool nudged=false;   // what its thread sleeps on, and whether Broker::nudge woke it
- Producer(Broker& b,owner::Pool& p,int m,int i,std::shared_ptr<sync::Mutex> mutex):broker(b),pool(p),model(m),index(i),epochs(p.games.size()),requested(p.games.size()),reported(p.games.size(),true),released(p.games.size()),progress(p.games.size()),progress_sequence(p.games.size()),signal(std::make_shared<owner::Signal>(std::move(mutex))){}
+ Producer(Broker& b,owner::Pool& p,int m,int i,std::shared_ptr<locks::Mutex> mutex):broker(b),pool(p),model(m),index(i),epochs(p.games.size()),requested(p.games.size()),reported(p.games.size(),true),released(p.games.size()),progress(p.games.size()),progress_sequence(p.games.size()),signal(std::make_shared<owner::Signal>(std::move(mutex))){}
  void run()noexcept;
  RootEvent result(int index,uint64_t token,uint64_t sequence=0);
  RootEvent unsearched(const Command& command);
@@ -97,10 +97,10 @@ struct Producer:std::enable_shared_from_this<Producer> {
 // The service owns only immutable snapshots and prediction messages. Producers
 // exclusively mutate their pools. No GPU callback dereferences a graph node.
 struct Broker {
- const std::shared_ptr<sync::Mutex> shared=std::make_shared<sync::Mutex>();sync::Mutex& mutex=*shared;
+ const std::shared_ptr<locks::Mutex> shared=std::make_shared<locks::Mutex>();locks::Mutex& mutex=*shared;
  // Everyone sleeps on what concerns them alone, for waking a thread costs more than most messages do: a producer on its signal, a
  // launcher that cannot take a batch on `launchable`, a caller on `news`, the reclaimer on `waste`.
- sync::Condition launchable,news,waste;std::atomic<int> listeners=0;   // launchers whose caller handles root events too
+ locks::Condition launchable,news,waste;std::atomic<int> listeners=0;   // launchers whose caller handles root events too
  // The launcher that watches the clock does so without the mutex, and looks again once `changes` has moved.
  std::atomic<uint64_t> changes=0;bool watched=false;int batch_rows=1;   // the last launcher's limit
  // Stable registry slots; old immutable jobs can retain a joined producer.
