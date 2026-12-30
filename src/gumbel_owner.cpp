@@ -123,7 +123,9 @@ struct Owner {
   if(v.depth==0 && t.completed){last_root=t.root_edges;last_members=t.round.members;}
   discover(v);
  }
+ // Lists the continuations of a view that may become views of their own.
  void discover(View& v){
+  if(max_views<2)return;
   auto begin=std::chrono::steady_clock::now();auto& t=*v.tree;auto& node=*t.root;
   if(!node.expanded || node.blind || node.exact_winner>=0 || v.depth>=max_depth)return;
   if(candidates.size()>=14336)reclaimed+=candidates.drop(2048);
