@@ -44,16 +44,22 @@ def canonical(moves):
     """(key, representative) of a position's class under the 12 hex symmetries about the origin. Per symmetry the
     image's turns as sorted stone tuples; key is the least of them as text 'q,r q,r|...' (turns joined by '|') and
     the representative is the image of `moves` under the first symmetry attaining it, in the play order of `moves`
-    (a legal order stays legal)."""
+    (a legal order stays legal). The latest results are kept, which suits the short lines of a book."""
     return _canonical(tuple(tuple(int(v) for v in m) for m in moves))
 
 
 @lru_cache(maxsize=1 << 16)
 def _canonical(moves):
-    images = [np.asarray(moves, np.int64).reshape(-1, 2) @ m for m in hexcrop.SYMMETRIES]
-    forms = [tuple(tuple(sorted(map(tuple, turn.tolist()))) for turn in turns(image)) for image in images]
-    k = min(range(len(forms)), key=forms.__getitem__)
-    return '|'.join(' '.join(f'{q},{r}' for q, r in turn) for turn in forms[k]), images[k].tolist()
+    return least_image(moves)
+
+
+def least_image(moves):
+    """`canonical` without keeping the result."""
+    images, end = np.asarray(moves, np.int64).reshape(-1, 2) @ hexcrop.SYMMETRIES, len(moves)-(len(moves) % 2 == 0)
+    stones = images[..., 0]*2**32+images[..., 1]    # numbers in the order of (q, r)
+    stones[:, 1:end] = np.sort(stones[:, 1:end].reshape(len(images), -1, 2)).reshape(len(images), -1)
+    image = images[min(range(len(images)), key=stones.tolist().__getitem__)].tolist()
+    return '|'.join(' '.join(f'{q},{r}' for q, r in sorted(turn)) for turn in turns(image)), image
 
 
 def parents(moves):
@@ -127,13 +133,14 @@ class Line:
     """A dense_selfplay.Engine slot that continues `start` by `sims`-simulation Gumbel searches of `model`, each
     placement sampled from the root visit counts at `temperature` (from the search policy when no visit was made),
     until it holds `plies` placements; `shares` holds each sampled placement's visit share (None without visits).
-    Book lines are searched without the tactical solver (`solver` None); `graph` selects graph search."""
+    Book lines are searched without the tactical solver (`solver` None); `graph` selects graph search and `options` are
+    further tree settings (dense_config.search_options)."""
 
-    def __init__(self, model, start, plies, sims, samples, tactics, temperature, seed, graph=False):
+    def __init__(self, model, start, plies, sims, samples, tactics, temperature, seed, graph=False, **options):
         self.model, self.plies, self.temperature, self.reason, self.solver = model, plies, temperature, None, None
         self.budget, self.samples = sims, min(samples, sims)
         self.rng, self.moves, self.shares = np.random.default_rng(seed), [tuple(m) for m in start], []
-        self.tree = model.tree(list(self.moves), seed, tactics, graph=True) if graph else model.tree(list(self.moves), seed, tactics)
+        self.tree = model.tree(list(self.moves), seed, tactics, graph=graph, **options)
 
     def searched(self, result):
         visits = result['visits'].astype(np.float64)
@@ -159,9 +166,9 @@ def continuations(model, starts, settings, rng, leaf_batch=256):
                 line.append(list(p)[rng.choice(len(p), p=tempered(list(p.values()), s.book_temperature))])
         return lines, [[None]*(len(line)-n) for line, n in zip(lines, grown)]
     from dense_selfplay import Engine  # torch loads only where a search runs; readers such as the dashboard skip it
-    engine = Engine(leaf_batch)
+    engine, options = Engine(leaf_batch), dense_config.search_options(s)
     slots = [Line(model, line, s.book_plies, s.book_sims, s.root_samples, s.tactics, s.book_temperature,
-                  int(rng.integers(2**31)), s.search_graph) if len(line) < s.book_plies else None for line in lines]
+                  int(rng.integers(2**31)), s.search_graph, **options) if len(line) < s.book_plies else None for line in lines]
     for slot in filter(None, slots):
         engine.add(slot)
     while engine.slots:

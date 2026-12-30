@@ -363,26 +363,27 @@ def geometry_summary(episodes):
     """Played-stone geometry only. Reconstructed frames never restrict legal actions or training targets."""
     groups, extremes = {}, {}
     for game, episode in enumerate(episodes):
-        moves = np.asarray(episode['moves'], np.int64).reshape(-1, 2)
-        forced = forced_plies(episode)
-        line = (episode.get('adjudicated') or {}).get('ply', len(moves))
-        for ply, action in enumerate(moves):
-            source = 'forced-prefix' if ply < forced else 'proof-line' if ply >= line else 'played'
-            phase = 'opening' if ply < 16 else 'middle' if ply < 64 else 'late'
+        measured, plies = hexcrop.game_geometry(episode['moves']), np.arange(len(episode['moves']))
+        line = (episode.get('adjudicated') or {}).get('ply', len(plies))
+        sources = np.where(plies < forced_plies(episode), 0, 1+(plies >= line))
+        phases = np.searchsorted((16, 64), plies, side='right')
+        for kind in np.unique(3*sources+phases).tolist():
+            source, phase = ('forced-prefix', 'played', 'proof-line')[kind//3], ('opening', 'middle', 'late')[kind % 3]
+            chosen = np.flatnonzero(3*sources+phases == kind)
             group = groups.setdefault(f'{source}/{phase}', dict(placements=0, nearest=Counter(), extension=Counter(),
                                                                tensor_edge=Counter(), crop_edge=Counter(), tensor_shape=Counter()))
-            measured = hexcrop.move_geometry(moves[:ply], action)
-            group['placements'] += 1
-            for key in ('nearest', 'extension', 'tensor_edge', 'crop_edge'):
-                if measured[key] is not None:
-                    group[key][str(measured[key])] += 1
-            if measured['tensor_shape']:
-                group['tensor_shape']['x'.join(map(str, measured['tensor_shape']))] += 1
-            if measured['nearest'] is not None:
-                examples = extremes.setdefault(source, [])
-                examples.append(dict(game=game, ply=ply, action=action.tolist(), source=source, **measured))
-                examples.sort(key=lambda x: (x['nearest'], x['extension']), reverse=True)
-                del examples[8:]
+            group['placements'] += len(chosen)
+            near, framed = chosen[measured['nearest'][chosen] >= 0], chosen[measured['side'][chosen] > 0]
+            for key, those in (('nearest', near), ('extension', chosen), ('tensor_edge', framed), ('crop_edge', framed)):
+                group[key].update(map(str, measured[key][those].tolist()))
+            group['tensor_shape'].update(f'{side}x{side}' for side in measured['side'][framed].tolist())
+            # The placements farthest from all stones, of equals the earliest.
+            farthest = near[np.lexsort((-measured['extension'][near], -measured['nearest'][near]))[:8]].tolist()
+            examples = extremes.setdefault(source, []) if farthest else []
+            examples += [dict(game=game, ply=ply, action=list(episode['moves'][ply]), source=source,
+                              **hexcrop.placement(measured, ply)) for ply in farthest]
+            examples.sort(key=lambda x: (x['nearest'], x['extension']), reverse=True)
+            del examples[8:]
     return dict(games=len(episodes), groups=groups, extremes=extremes,
                 tensor_frame='reconstructed deterministic square crop, not a GPU submission receipt',
                 effect='measurement only; legal radius, model inputs and targets unchanged')
@@ -402,7 +403,7 @@ def write_shard(path, identity, episodes, rows, origin='actor'):
     for r, p in zip(rows, policies):
         if not 0 <= r['game'] < len(episodes) or (r.get('target') is not None and not 0 <= r['target'] <= 1):
             raise ValueError('Malformed shard row')
-        if len(p) and (not np.isfinite(p).all() or np.any(p < 0) or not np.isclose(p.sum(), 1, atol=1e-4)):
+        if len(p) and (not abs(p.sum()-1) <= 1e-4 or np.any(p < 0)):
             raise ValueError('Invalid policy target')
     keys = ('game', 'ply', 'player', 'remaining', 'target', 'weight', 'legal_sha256', 'proven', 'proof_turns', 'proof_plies',
             'solver_nodes', 'solver_budget', 'line', 'proof_action', 'search', 'surprise')
@@ -642,6 +643,22 @@ def index_dir(run_dir):
     return Path(run_dir)/'cache'/'shards'
 
 
+def quarantine_path(run_dir, name):
+    return Path(run_dir)/'quarantine'/f'{name}.json'
+
+
+def quarantined(run_dir, name, files):
+    """Ascending rows of shard `name` whose saved prediction belongs to another position (dense_audit), none without a
+    quarantine file; raises when that file was written for other shard contents than `files`."""
+    try:
+        found = json.loads(quarantine_path(run_dir, name).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return np.zeros(0, np.int64)
+    if found['files'] != files:
+        raise ValueError(f'Quarantine file does not match its shard: {name}')
+    return np.array(found['rows'], np.int64)
+
+
 def label_keys(game, ply, labels):
     """Bool mask of the rows (arrays `game`, `ply`) whose (game, ply) is a key of `labels`."""
     if not labels:
@@ -830,6 +847,9 @@ class ReplayWindow:
     per-row search audit dictionaries from this window; targets do not use them. Raw shards and index caches retain
     them, and windows include them by default for diagnostics.
 
+    Quarantine: rows dense_audit listed in <run>/quarantine when their shard was loaded are in neither index, their
+    root values are null and they are no row's `following`. Pacing and window sizes still count them.
+
     Policies: on first use a shard's policy vector is written uncompressed as raw float32 to
     `policy_dir`/<shard>.f32 (default <run>/cache/policies; written under a temporary name and hard-linked into
     place, never over an existing file, so a present file is complete), and each row's slice is read from it, so
@@ -853,7 +873,7 @@ class ReplayWindow:
         self.policy_dir = self.run_dir/'cache'/'policies' if policy_dir is None else Path(policy_dir)
         self.shards = {}; self.values = OrderedDict()
         self.admitted = self.indexed = None
-        self.unlabelled = set(); self.deblunders = {}
+        self.unlabelled = set(); self.deblunders = {}; self.quarantine = {}
         self.regret_mtime = None; self.regret_entries = {}; self.exact_regret = {}
         self.refresh()
         self.refresh_regret()
@@ -895,6 +915,10 @@ class ReplayWindow:
             self.unlabelled.add(name)
         shard = Shard(**{k: x[k] for k in Shard._fields if k != 'held'}, held=held_out(x['holdout'], self.validation_fraction))
         label(shard, labels)
+        bad = self.quarantine[name] = quarantined(self.run_dir, name, self.manifests[name]['files'])
+        if len(bad):
+            shard.roots[shard.start[shard.game[bad]]+shard.ply[bad]] = np.nan
+            shard.following[np.isin(shard.following, bad)] = -1
         self.exact_regret[name] = exact_errors(name, shard.proven, x['network'], x['has_network'])
         return shard
 
@@ -923,6 +947,7 @@ class ReplayWindow:
         for name in set(self.shards) - {n for n, _ in admitted}:
             del self.shards[name]; self.unlabelled.discard(name)
             del self.deblunders[name]
+            del self.quarantine[name]
             del self.exact_regret[name]
             for key in [k for k in self.values if k[0] == name]:
                 del self.values[key]
@@ -952,7 +977,7 @@ class ReplayWindow:
             s = self.shards[name]; full = np.diff(s.offsets) > 0; positions = np.flatnonzero(full)
             start = self.starts[name] = 0 if take >= len(positions) else int(positions[-take]) if take else len(s.game)
             i = np.arange(start, len(s.game), dtype=np.int32)
-            i = i[trained_rows(s.side, s.game[i], s.ply[i])]
+            i = i[trained_rows(s.side, s.game[i], s.ply[i]) & ~np.isin(i, self.quarantine[name])]
             self.proven_rows += int(np.count_nonzero(s.proven[i]))
             held = s.held[s.game[i]]
             train = i[~held]; candidates += len(train)

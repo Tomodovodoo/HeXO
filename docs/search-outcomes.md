@@ -3,8 +3,9 @@
 How Bubble's placement search (`src/gumbel.cpp`) represents, propagates and reuses proven game results, and what it
 takes from chess and Go engines. HeXO differs from those games in three ways that shape every rule below: a turn is
 two placements by the same player (the opening turn is one), so consecutive plies often share a mover; an exact
-one-turn tactics oracle (`classify`) proves immediate wins and forced blocks for every legal placement at once; and an
-external certificate solver (`tools/tactical`) proves continuous-threat wins against every defence.
+one-turn tactics oracle (`classify`) proves immediate wins and forced blocks for every legal placement at once; and two
+solvers prove continuous-threat wins against every defence: one inside the tree, at every new position
+([threat-solver.md](threat-solver.md)), and an external one with certificates (`tools/tactical`).
 
 ## What other engines do
 
@@ -24,8 +25,8 @@ within which the winner can complete six from this position against any defence,
 (edge distance = 1 + child distance). Terminal nodes have distance 0. `classify` distances are exact: a completing
 edge is 1, a first stone of a two-cell completion is 2, and a forced loss adds the opponent's fastest uncovered
 completion after the mover's best remaining cover. Certificates give an upper bound from `proof_turns`: the first
-turn's placements plus `4 * (proof_turns - 1)` from the certificate's root. A `bound` flag marks distances that are
-only upper bounds and travels with them.
+turn's placements plus `4 * (proof_turns - 1)` from the certificate's root. The solver in the tree reports an upper bound
+as well. A `bound` flag marks distances that are only upper bounds and travels with them.
 
 **Propagation.** A node is won when any edge is won for its mover, with the least winning distance: the shortest
 guaranteed win. It is lost when every legal edge is lost, with the largest distance. The same-mover case needs nothing
@@ -33,10 +34,11 @@ special because winners are absolute. Upper bounds cannot rank losses by themsel
 hide a faster loss. So a lost node keeps as candidates every loss whose distance reaches the largest lower bound
 among its losses. An exact distance is its own lower bound. A bounded loss that `classify` did not mark is not a
 one-turn loss, so it resists at least the mover's remaining placements, the opponent's turn, the mover's next turn and
-one more opponent stone: `remaining + 5`. Without tactics a bound's lower bound is 1.
+one more opponent stone: `remaining + 5`, or its bound if that is smaller. Without tactics a bound's lower bound is 1.
 
-**Selection.** Proven-lost edges are ineligible while an alternative exists; a won node offers only its shortest
-winning edges; an exact node or edge ends the descent without inference; an exact root stops the search. Completed Q
+**Selection.** Proven-lost edges are ineligible while an alternative exists, and so are the *spare* first stones, which
+start no turn that another edge does not start too ([threat-solver.md](threat-solver.md)); a won node offers only its
+shortest winning edges; an exact node or edge ends the descent without inference; an exact root stops the search. Completed Q
 is taken over eligible edges only.
 
 **Final move and targets.** A won root plays a shortest guaranteed win. A lost root plays among the losses that may
@@ -104,19 +106,20 @@ The reuse rules:
 
 One bias remains. The completed-Q visit scale `50 + max visits` counts retained visits, so a root that inherits many visits gets a sharper improved policy than a fresh root at the same budget. Counting only this search's visits would remove it.
 
-**Memory.**
-- **Per node.** An `Edge` is 88 bytes and a `Node` 80 bytes. An expanded node owns one edge per legal move: 640 on average in recent games (median 635, 90th percentile 980). So an expanded node costs about 56 KB.
-- **Per game.** Expanded nodes held by a game's tree are roughly the root's visits: up to about 170 right after a 128-simulation search (43 retained plus 128), about 55 after a 12-simulation one. With the actors' 25% full searches that averages about 60 to 100 nodes, 3 to 6 MB per game.
-- **Per actor process** (128 games): 0.4 to 0.7 GB at today's budgets, 0.8 to 1.4 GB at 2x and 1.6 to 2.8 GB at 4x. The live actor processes hold about 1.3 to 1.4 GB working set, which includes torch.
-- **Evaluation cache.** About 19 KB per entry (int64 actions, float64 logits and values for 640 moves), so 78 MB per model per process at 4096 entries.
-- **Keeping every node a game ever expanded** (118 placements at about 41 nodes each) would cost about 270 MB per game and 35 GB per actor process. Unreachable nodes must therefore be pruned.
-- **Analytics** need only a compact summary per played position: the top 16 children's visits, Q and prior, the proof winner and distance, and the principal line. That is under 1 KB per placement, about 100 KB per game.
-- **VRAM** is unaffected: network outputs are copied to host memory when a batch is collected, and nothing is kept on the device.
+**Memory.** An actor's games hold most of its memory. These are the parts of one game's graph, as a mean over 24 recorded games, each played on for 40 placements with the actor's searches (384 or 32 simulations, a third of them large) and at most 256 expanded nodes between them. The positions have 670 legal moves, and the network sees those within four steps of a stone.
 
-**Where the gains are.** Retained search is already free in self-play and gives the next search 24 to 34% extra visits. Remaining gains, in order:
-1. **Transposition sharing** (the graph search above): 11% fewer evaluations per simulation at 64 simulations and 14% at 128.
-2. **A persistent tree in the play server**, which today searches every placement from scratch. The same tree would give the dashboard per-position visit counts, principal lines and proof status for the whole game, at no extra search.
-3. **Compact edges** (int32 offsets, float32 priors, statistics only for visited edges, about 16 bytes per legal move). This would cut node memory about five times, which is what makes 2x to 4x budgets affordable.
+| Part | KB a game | How it is kept |
+|---|---:|---|
+| Evaluations | 465 | Four bytes for the logit of a move that the network sees and one logit for all others, with the sums that selection reads |
+| Actions | 209 | 64 bytes for each action that search has tried, and for each verdict that untried actions share: a threat that refutes six hundred moves takes them once |
+| Nodes | 151 | 592 bytes each |
+| Legal moves | 151 | Runs along r of eight bytes, a dozen moves each |
+| Summaries of evicted nodes | 152 | At most four times as many as nodes |
+| Proven outcomes | 53 | At most sixteen times as many as nodes. Eight bytes for a move whose proof differs from that of most moves |
+| Earlier roots | 24 | What a search leaves for its return: the seed of its Gumbel draws and what it did to the actions it tried |
+| Free | 587 | The graph's pool keeps what its largest search has needed |
+
+The evaluation cache shares its entries with the nodes that use them.
 
 Reuse yields nothing for the moves not played, nothing across two different networks, and little for the 12-simulation cheap searches: their own 12 simulations add little, but they still read what the previous full search retained.
 

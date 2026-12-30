@@ -8,16 +8,17 @@
 import createModule from './gumbel.mjs';
 import {Native, EvaluationCache, GameGraph, GameGraphs, NativeOwner} from './search.mjs';
 import {Network, probe, runtime} from './network.mjs';
+import {compile} from './tactical.mjs';
 import {Stages, errorReport, stall} from './stages.mjs';
-import {principalVariation, topRows, Proofs, answered, settled, proofTurns, proofKey, proofEvidence, winningLine, proven} from './proof.mjs';
+import {principalVariation, topRows, Proofs, answered, continuation, settled, proofTurns, proofKey, proofEvidence, winningLine, proven} from './proof.mjs';
 
 const VERDICTS = new Set(['no verified strategy', 'quiet defender unsupported', 'defender counterwin',
   'candidate has unproved defender continuation', 'candidate defense expansion budget', 'candidate certificate size limit',
   'free-second coverage work limit', 'no fallback strategy', 'zone proof budget', 'zone certificate byte limit', 'proof zone size limit']);
-let native, ort, network, cache, games, device, solver = null, solverCalls = 0;
+let native, ort, threads, network, cache, games, device, solver = null, solverCalls = 0;
 /** The proof workers, and the error that kept them from starting: a browser that cannot start them once is not asked
  * again, so no later turn waits on their startup. */
-let frontierWorkers = null, frontierFailure = null;
+let frontierWorkers = null, frontierFailure = null, tacticalModule;
 /** The latest game-tree turn: they run one at a time, so a cancelled turn still awaiting the network settles before
  * another turn advances, searches or evicts a game tree. */
 let gameTurn = Promise.resolve();
@@ -30,6 +31,19 @@ class Cancelled extends Error {}
 /** Rows per network batch when a turn names none: a WebGPU forward costs about the same at 16 rows as at 64, while
  * WebAssembly time grows with the rows, so a cancel there still lands within a short batch. */
 const BATCH = {webgpu: 64, wasm: 16};
+/** The least time between two progress messages of a search, in ms. Each takes the search half a millisecond. */
+const FRAME = 50;
+
+/** How a stone's simulations are spent, in slices of `quantum`, `most` a stone at the largest. In a FOCUSED search
+ * (python/play.py) they all compare the position's best moves, and a visit knows nearly all before it. That is best for
+ * each simulation, but it asks the network for few positions at a time, and a GPU answers 16 almost as fast as one. So
+ * there BATCHED keeps up to 16 evaluations under way, or 32 from 1,024 simulations on. In the same time it completes
+ * four times as many simulations, which is worth more than what each loses (docs/web-engine.md). A still larger budget
+ * is WIDE (python/play.py) and searches `views` positions at once. */
+const BELOW = {puct: 1.8, urgency: .7, threatNodes: 64};
+const FOCUSED = {quantum: 128, views: 1, samples: 8, tree: {...BELOW, roundBarrier: false, gumbelScale: 0, inFlight: 0}};
+const BATCHED = {most: 4096, quantum: 128, views: 1, samples: 8, tree: {...BELOW, roundBarrier: true, gumbelScale: 0, inFlight: 32}};
+const WIDE = {quantum: 32, views: 8, samples: 16, tree: {...BELOW, roundBarrier: true, gumbelScale: 1, inFlight: 0}};
 
 /** `promise`, or a Cancelled rejection as soon as job `id` is cancelled; the promise itself runs on. */
 function unlessCancelled(id, promise) {
@@ -47,7 +61,10 @@ const unknown = reason => ({status: 'UNKNOWN', native_verified: false, moves: []
 /** One outstanding slice per worker. Ordinary cancellation drains its short
  * query and retains the resident table; only a broken worker is replaced. */
 class SolverWorkers {
-  constructor(count) { this.count = count; this.entries = Array(count).fill(null); this.next = 0; }
+  constructor(count, compiled) {
+    this.count = count; this.entries = Array(count).fill(null); this.next = 0;
+    this.compiled = compiled;
+  }
   retire(index, error) {
     const entry = this.entries[index]; if (!entry) return;
     entry.worker.terminate(); this.entries[index] = null;
@@ -73,7 +90,7 @@ class SolverWorkers {
         clearTimeout(wait.timer); entry.wait = null; wait.resolve(data);
       };
       worker.onerror = event => this.retire(index, new Error(`${FAILED}: ${event.message || 'error'}`));
-      entry.ready = this.ask(index, {prepare: true}, 10000).then(data => {
+      entry.ready = this.ask(index, {prepare: true, compiled: this.compiled}, 10000).then(data => {
         if (!data.ready) { const error = new Error(`${FAILED}: ${data.result?.reason || 'preparing'}`); this.retire(index, error); throw error; }
       });
     }
@@ -101,12 +118,14 @@ class SolverWorkers {
 async function proofWorkers(count) {
   if (!Number.isInteger(count) || count < 1 || count > 16) throw new Error('Invalid solver worker count');
   if (frontierFailure) throw frontierFailure;
-  if (frontierWorkers && frontierWorkers.count !== count) { frontierWorkers.close(); frontierWorkers = null; }
-  const pool = frontierWorkers ??= new SolverWorkers(count);
+  let pool;
   try {
+    const compiled = await (tacticalModule ??= compile(new URL('tactical.wasm', import.meta.url).href));
+    if (frontierWorkers && frontierWorkers.count !== count) { frontierWorkers.close(); frontierWorkers = null; }
+    pool = frontierWorkers ??= new SolverWorkers(count, compiled);
     await Promise.all(Array.from({length: count}, (_, i) => pool.prepare(i)));
   } catch (error) {
-    frontierFailure = error; pool.close();
+    frontierFailure = error; pool?.close();
     if (frontierWorkers === pool) frontierWorkers = null;
     throw error;
   }
@@ -269,7 +288,8 @@ async function proveRoot(id, history, player, {ms, workers, facts, stamps, batch
       nodes = Math.min(4 * nodes, 10000000);
     }
   })().catch(error => { if (!(error instanceof Cancelled)) throw error; });
-  const graph = new GameGraph(native, {seed: 1740, tactics: true, model: network.version, roundBarrier: true, history: history.map(p => [...p])});
+  // Without the tree's threat solver, whose proofs come without the certificate and line this preset is for.
+  const graph = new GameGraph(native, {seed: 1740, tactics: true, model: network.version, ...WIDE.tree, threatNodes: 0, history: history.map(p => [...p])});
   let result = null, shown = 0, frontier = 0, busy = 0, frontierNodes = 0, checked = 0;
   try {
     const owner = new NativeOwner(graph, {work: 0, ms});
@@ -322,8 +342,8 @@ async function turn(request) {
 }
 
 /** The search of `turn`: each stone searches a GameGraph with a NativeOwner (the hybrid scheduler) for `simulations`
- * completed simulations over all its views, in quanta of 64, or of the stone's work when that is smaller (4 at
- * least). `line` (a seat's or the analysis board's game, see GameGraphs) searches that game's graph; without it the
+ * completed simulations, spent as FOCUSED, BATCHED or WIDE says.
+ * `line` (a seat's or the analysis board's game, see GameGraphs) searches that game's graph; without it the
  * turn searches a graph of its own. With `solverNodes` the owner's proof frontier runs concurrently on
  * `solverWorkers` workers, at the actors' 0.1 owner-time share. Ordinary play has no preliminary root queries.
  * `known` (Proofs.list() of the game's table, or null) answers a position it proves won for the mover without solver
@@ -346,8 +366,9 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
     proofPool = await unlessCancelled(id, proofWorkers(solverWorkers).catch(error => { failure = error.message; return null; }));
   }
   let moves = [], top = [], value = null, proof = null, pv = [], threat = [], solved = true, completed = 0, solverUsed = 0, tree = null, touched = null;
-  let solverStats = null;
-  const scheduler = [], graphOptions = {seed: 1740, tactics: true, qRangeFloor, model: network.version, roundBarrier: true};
+  let solverStats = null, shown = -Infinity;
+  const scheduler = [], graphOptions = {seed: 1740, tactics: true, qRangeFloor, model: network.version};
+  const shape = device.provider !== 'webgpu' || simulations < 64 ? FOCUSED : simulations > BATCHED.most ? WIDE : BATCHED;
   if (line != null) tree = games.graph(line, history, graphOptions);
   const merged = new Map((tree?.facts() || []).map(f => [proofKey(f.history), f]));
   for (const fact of table?.facts(history) || []) {
@@ -402,6 +423,7 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
     let firstRootCredits = null;
     for (let local = native.game(current); !given && local.player === player && local.winner < 0; local = native.game(current)) {
       let action, policy, actions, stoneValue, values = null;
+      shown = -Infinity;   // the first batch of every stone shows at once
       const stone = moves.length, stoneEnd = !timed || local.remaining === 1 || stone ? end : searchStart + .6 * (end - searchStart);
       const raw = async () => {
         actions = native.legal(current);
@@ -425,8 +447,9 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
         if (line != null && edges.size) touched = tree.id;
         check();
         let searchedResult;
-        const owner = new NativeOwner(tree, {quantum: Math.max(4, Math.min(32, Math.floor(simulations / 2))), work: simulations, views: 8,
-          ms: timed ? Math.max(1, stoneEnd - performance.now()) : 0});
+        tree.configure(shape === BATCHED && simulations < 1024 ? {...shape.tree, inFlight: 16} : shape.tree);
+        const owner = new NativeOwner(tree, {quantum: shape.quantum, views: shape.views, samples: shape.samples,
+          work: simulations, ms: timed ? Math.max(1, stoneEnd - performance.now()) : 0});
         try {
           searchedResult = await owner.search({network, batchSize, choice,
             proofs: proofPool && {budget: .1, workers: solverWorkers, slice: solverSlice, table: solverTable, stamps: proofStamps,
@@ -434,6 +457,8 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
               query: (worker, request, stopped) => proofPool.query(worker, request, stopped)},
             stop: () => cancelled.has(id), onBatch: stats => {
               if (line != null) touched = tree.id;
+              if (performance.now() < shown + FRAME) return;
+              shown = performance.now();
               postMessage({type: 'progress', id, fraction: timed ? Math.min(1, (performance.now() - start) / ms)
                 : Math.min(1, (stone + stats.completed / simulations) / state.remaining),
                 ...(stone && kind !== 'move' ? {} : {live: liveRows(rootRows(owner, choice), current.length)})});
@@ -484,9 +509,7 @@ async function playTurn({id, history, model, simulations, solverNodes, batchSize
     if (proof) value = proof.winner === player ? 1 : 0;
     if (!proof && top.length && top.every(row => row[4] < 0) && nodeValue != null) value = nodeValue;
     if (proof && !pv.length) {
-      const after = table?.known([...history, ...moves]);
-      pv = moves.map(([q, r], i) => [q, r, player, i + 1]);
-      if (after?.winner === proof.winner) pv.push(...after.pv.map(([q, r, side, ply]) => [q, r, side, ply + moves.length]));
+      pv = [...moves.map(([q, r], i) => [q, r, player, i + 1]), ...continuation(native, history, moves, proof, table)];
     }
     const knownTurn = answered(native, history, table);
     if (knownTurn && (!proof || knownTurn.proof.plies <= proof.plies)) ({moves, value, top, proof, pv} = knownTurn);
@@ -541,12 +564,13 @@ async function use(model, stages) {
       await released.close();
       held.delete(old);
     }
-    network = await stages.run(() => Network.create({model, device, ort, stages}));
+    network = await stages.run(() => Network.create({model, device, native, threads, stages,
+      getRuntime: async () => ort ??= await runtime(device.provider, threads, stages)}));
     held.set(model, network);
   } finally { release(); }
 }
 
-/** Probes the device, starts ONNX Runtime and the search, loads `options.model` and warms both up, reporting each
+/** Probes the device, starts the search, loads `options.model` and warms both up, reporting each
  * stage. */
 async function load(options = {}) {
   const stages = new Stages(postMessage);
@@ -554,9 +578,9 @@ async function load(options = {}) {
     stages.enter('probe');
     device = await probe(options.prefer);
     stages.probed(device);
-    stages.enter('download');   // gumbel.mjs fetches gumbel.wasm
-    native = new Native(await createModule());
-    ort = await runtime(device.provider, options.threads, stages);
+    stages.enter('download');
+    native = await Native.load(createModule, options.compiled);
+    threads = options.threads;
     await use(options.model, stages);
     cache = new EvaluationCache(4096);
     games = new GameGraphs(native);
@@ -565,7 +589,7 @@ async function load(options = {}) {
     for (const history of [[[0, 0]], [[0, 0], [1, 0], [0, 1], [5, 0], [6, 0]]]) {
       const leaf = {history, actions: native.legal(history)};
       await stall('warmup', () => network.evaluate([leaf]));
-      await network.evaluate(new Array(16).fill(leaf));
+      if (network.precision !== 'int16') await network.evaluate(new Array(16).fill(leaf));
     }
     return {provider: device.provider, precision: network.precision, timings: network.timings, adapter: device.adapter,
       threads: network.threads, isolated: Boolean(globalThis.crossOriginIsolated), warmup_ms: Math.round(performance.now() - t),

@@ -18,6 +18,7 @@ bind('hxgp_group', C.c_int, ptr, C.c_int, ptr)
 bind('hxgp_pack', C.c_int, ptr, C.c_int, ptr, C.c_int64)
 bind('hxgp_decode', C.c_int, ptr, C.c_int, C.c_int, C.c_int, ptr, C.c_int64)
 bind('hxgp_outputs', C.c_int, ptr, ptr)
+bind('hxgp_doubts', C.c_int, ptr, ptr)
 bind('hxgp_costs_new', ptr)
 bind('hxgp_costs_free', None, ptr)
 bind('hxgp_costs_learn', C.c_int, ptr, ptr, C.c_int)
@@ -121,6 +122,14 @@ class PackedRows:
         checked(native.hxgp_outputs(self.ptr, result))
         return result
 
+    def doubts(self):
+        """The squared error the network expects of each row's value as a win probability; 0 from one that does not say."""
+        if not self.ptr:
+            raise ValueError('Packed batch closed')
+        result = np.empty(self.count)
+        checked(native.hxgp_doubts(self.ptr, result.ctypes.data))
+        return result
+
     def close(self):
         if self.ptr:
             native.hxgp_free(self.ptr)
@@ -140,8 +149,16 @@ class Forward:
     def __init__(self, evaluator, rows):
         self.evaluator, self.rows = evaluator, rows
         self.staging = take_staging(evaluator)
-        self.chunks, self.event = [], None
+        self.chunks, self.strips, self.event = [], [], None
         self.costs, self.observations = None, {}
+
+    def fence(self):
+        """Let the batch complete when the GPU has passed this point of the current stream."""
+        if self.evaluator.cuda:
+            event = torch.cuda.Event(blocking=True)
+            event.record()
+            self.event = event
+        return self
 
     def release(self):
         if self.evaluator.cuda and self.event is None:
@@ -156,6 +173,7 @@ class Forward:
                     _quarantined.append(self)
                 raise
         self.chunks.clear()
+        self.strips.clear()
         self.observations.clear()
         if self.staging is not None:
             self.evaluator.free.append(self.staging)
@@ -167,6 +185,8 @@ class Forward:
         try:
             if self.event is not None:
                 self.event.synchronize()
+            for decode in self.strips:
+                decode()
             for index, start, output in self.chunks:
                 began = time.perf_counter() if index in self.observations else 0.
                 self.rows.decode(index, start, output.numpy())
@@ -190,9 +210,17 @@ class Forward:
 
 @torch.inference_mode()
 def submit(evaluator, rows, max_cells=48*48*48):
+    if evaluator.flat is not None:
+        flight = evaluator.flat.submit(rows)
+        if flight is not None:
+            return flight
     handle = Forward(evaluator, rows)
     copy_predictions = getattr(evaluator, 'copy_predictions', None)
+    launch = getattr(getattr(evaluator, 'model', None), 'launch', None)
     try:
+        if launch is not None:    # hexnet2 takes tight strips instead of canvases
+            handle.strips = launch(rows, handle.staging)
+            return handle.fence()
         graph = evaluator.graph
         if evaluator.cuda and graph is not None and getattr(evaluator, 'packing_adaptive', True):
             costs = getattr(graph, 'packing_costs', None)
@@ -208,12 +236,19 @@ def submit(evaluator, rows, max_cells=48*48*48):
                 rows.plan(costs, limits, evaluator.max_batch, max_cells)
             handle.costs = costs
         observe = handle.costs is not None and handle.costs.sample()
+        # The planner can split a canvas into several groups to avoid graph padding.
+        # Reserve them together. Uploads and deferred decodes both need disjoint rows.
+        remaining = {}
+        for side, count in rows.groups:
+            remaining[side] = remaining.get(side, 0) + count
         for index, (side, count) in enumerate(rows.groups):
             height, width = (side, side) if isinstance(side, int) else side
-            host = hexnet.staging_buffer(handle.staging, ('planes', side), count, (8, height, width),
-                                         torch.uint8, evaluator.cuda)
-            result = hexnet.staging_buffer(handle.staging, ('out', side), count, (height*width+2,),
-                                           torch.float32, evaluator.cuda)
+            needed = remaining[side]
+            remaining[side] -= count
+            host = hexnet.staging_buffer(handle.staging, ('planes', side), needed, (8, height, width),
+                                         torch.uint8, evaluator.cuda)[-count:]
+            result = hexnet.staging_buffer(handle.staging, ('out', side), needed, (height*width+2,),
+                                           torch.float32, evaluator.cuda)[-count:]
             began = time.perf_counter() if observe else 0.
             rows.pack(index, host.numpy())
             pack_ms = (time.perf_counter()-began)*1000 if observe else 0.
@@ -245,20 +280,14 @@ def submit(evaluator, rows, max_cells=48*48*48):
                 handle.chunks.append((index, start, target))
             if index in handle.observations:
                 handle.observations[index][3].record()
-        if evaluator.cuda:
-            event = torch.cuda.Event(blocking=True)
-            event.record()
-            handle.event = event
-        return handle
+        return handle.fence()
     except BaseException as error:
         # A failure may follow an asynchronous copy. Do not recycle its host buffer early.
         if handle not in _quarantined:
             _quarantined.append(handle)
         try:
-            if evaluator.cuda and not getattr(error, 'gpu_unfenced', False):
-                event = torch.cuda.Event(blocking=True)
-                event.record()
-                handle.event = event
+            if not getattr(error, 'gpu_unfenced', False):
+                handle.fence()
             handle.close()
         except BaseException as cleanup_error:
             if hasattr(error, 'add_note'):
