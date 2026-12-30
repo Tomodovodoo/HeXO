@@ -219,14 +219,16 @@ the seats: off when both are Human, on otherwise (a seat a browser engine plays 
 
 Bubble's and Six's levels are amounts of work, not time: Bubble's nodes per stone (the hybrid owner's completed
 simulations) with its root query nodes, and Six's positions. The counts were picked so each ladder spans about the
-same wall time on its own device, under half a second at Lightning to a few seconds at Deep. A CPU server gives Bubble
+same wall time on its own device, under half a second at Lightning to a few seconds at Deep; on CUDA a served Bubble
+has since become much faster than that. A CPU server gives Bubble
 its own ladder (`CPU_PRESETS`), and so does the browser on WebAssembly (`CPU_PRESETS` in `web/engine/bubble.mjs`, the
-same counts); on WebGPU the browser plays the GPU ladder. The dial's tooltip names each level's count. The slider
+same counts). On WebGPU the browser [searches in larger batches](web-engine.md#webgpu-play-on-2026-12-30) and plays four
+times the served counts from Quick to Deep: 256, 1,024, 2,048 and 4,096 (`GPU_PRESETS` there). The dial's tooltip names each level's count. The slider
 also shows the expected time of a two-stone turn for Bubble and for every browser engine: the times measured below
 (`TURN_MS` in `python/play.py`, `turnTimes` in `web/engine/bubble.mjs`) until the server or the page has timed its own
 engine moves at that level, then those; each move moves the estimate halfway to its own time.
 
-| Preset | Bubble nodes, GPU | Bubble nodes, CPU server and WebAssembly | Bubble root query nodes, GPU / CPU | Drip and Seal ms | Six positions | Strix simulations |
+| Preset | Bubble nodes, served GPU | Bubble nodes, CPU server and WebAssembly | Bubble root query nodes, GPU / CPU | Drip and Seal ms | Six positions | Strix simulations |
 |---|---|---|---|---|---|---|
 | Lightning | 16 | 4 | 1,024 / 512 | 100 | 120 | 2 |
 | Quick | 64 | 8 | 2,048 / 1,024 | 250 | 240 | 8 |
@@ -235,8 +237,12 @@ engine moves at that level, then those; each move moves the estimate halfway to 
 | Deep | 1,024 | 64 | 16,384 / 8,192 | 10,000 | 1,920 | 512 |
 | Dangerous | 65,536 | 1,024 | 4,000,000 / 131,072 | 60,000 | 2,000,000 | 4,096 |
 
-The following timing tables are historical measurements. They predate the served search's adaptive half-budget
-slices and 32-simulation maximum quantum; they do not measure the current allocation.
+A served two-stone turn of network 587500 takes 0.12 s at Lightning, 0.15 s at Quick, 0.30 s at Standard and 0.5 s at
+Strong and Deep on an RTX 3070 Ti, the medians of five midgame positions on 2026-12-29. Its network batches run on the
+flat engine ([gpu-kernels.md](gpu-kernels.md)); a network the engine does not compute takes several times as long.
+
+The following timing tables are historical measurements. They predate the flat engine and the searches described
+[below](#how-bubble-searches).
 
 Seconds per two-stone engine move with network 205000, measured on 2026-10-08 on an RTX 3070 Ti that the training
 run shared, the browser's WebAssembly on 8 threads. The browser columns are fresh searches of three positions of 3 to
@@ -279,9 +285,8 @@ like any other. Cancelling then keeps the first stone, and the engine plays the 
 resumes. On the served page a turn on a game clock (the timed engine process) still arrives whole. The custom budget shows the engine's own fields. Bubble has Time (ms per turn) and Nodes (work per stone),
 and exactly one of them applies: editing one makes it the budget and greys the other, which keeps its value for
 later. Time starts at the expected turn time of the preset the seat had, where the page knows one, else 1,000 ms.
-There is no width field: every Play search runs the hybrid scheduler with 8 views per position (`HYBRID` in
-`python/play.py`), the width the actors and the evaluator search with, so a custom budget changes only the amount of
-work. An older custom budget's Width is dropped. The saved solver-nodes field follows the historical preset ladder but ordinary play uses it only to enable
+There is no width field: the amount of work decides how widely a search spreads ([How Bubble searches](#how-bubble-searches)).
+An older custom budget's Width is dropped. The saved solver-nodes field follows the historical preset ladder but ordinary play uses it only to enable
 concurrent frontier proofs. Under Time, the first of two stones gets 60% of the clock and Nodes is not a limit
 (65,536 per stone at most). Six has Positions
 or Time on the same rule. Strix has Search (at least 1), Drip and Seal ms (at least 10). The choice is saved with the
@@ -296,20 +301,49 @@ back from the store.
 ### How Bubble searches
 
 Every Bubble search on the served page runs on the hybrid scheduler ([search-scheduler-design.md](search-scheduler-design.md)):
-analysis, Auto, deepening, refresh, review, engine turns and matches. Each stone of a turn is one search of
-the game graph at that position. A native graph owner spends the preset's simulations there as completed
-simulations over up to eight views: the position itself and positions below it that its own evidence ranks, at most
-eight placements down. Each view searches in quanta of up to 32 simulations, capped at half the requested work
-with a minimum slice of four, so a small budget leaves work for a subsequent view. A pooled search uses its
-smallest requested budget to size the shared slice. Each root comparison samples up to 16 candidates, capped by
-its slice's work, with the round barrier. Lightning therefore compares eight root candidates instead of the prior
-16, spending its remaining work below an admitted candidate. This trades some breadth for a descendant view
-within the same cap; it does not guarantee a better move. A pooled larger root shares that smaller candidate cap
-when a smaller budget sets the pool's slice. The network batches of every view share one queue of up to
-128 rows. A position's simulations therefore mean neural work spent around it, not visits at its root alone.
+analysis, Auto, deepening, refresh, review, engine turns and matches. Except for an engine's large budgets, each stone of
+a turn is one search of the game graph at that position, in which a native graph owner completes the preset's
+simulations. Their number decides how they are spent (`FOCUSED` and `WIDE` in `python/play.py`).
 
-Ordinary Bubble play uses the actors' hybrid search core with 8 views, depth 8 and 16 root candidates.
-Playing selects the highest improved-policy move, as in the current league evaluation; actors retain Gumbel
+Up to 1,024 simulations a stone, every level but Dangerous, a search is focused. All its simulations go to the
+position itself, in slices of 128 that compare the network's eight best moves by sequential halving. One visit
+layer ends before the next begins, so at most eight simulations are in flight and each knows the results of nearly
+all before it. Nothing is drawn at random. On a CPU server, where a batch takes about as long as its rows, every search
+is focused.
+
+An engine seat with more than 1,024 simulations a stone, or any under Time, lets whole turns compete on a GPU, as the
+[clocked engines](time-controls.md#a-clocked-turn) do (`whole_turn` in `python/play.py`). The simulations of the turn's
+stones go into one search of up to 72 turns, and both stones appear on the board together. The candidate stones show
+the best turn that each belongs to, and their shares are those of the simulations. This search has no proof frontier.
+Its threat solver works in every graph.
+
+A larger analysis on a GPU has to keep the batches full as well, so it is wide. It spreads over up to eight views:
+the position itself and positions below it that its own evidence ranks, at most eight placements down. Each view
+searches in slices of 32 simulations, draws up to 16 root candidates anew for each, and has a whole halving round in
+flight at once. The simulations of a wide search are neural work spent around its position, not visits at the root
+alone.
+
+In every search PUCT selects below the root ([neural-search.md](neural-search.md)) and the
+[threat solver](threat-solver.md) studies the root and every position the search returns to. When it proves the turn,
+the page draws the line to six in a row.
+
+Matches of a small network on the CPU, focused against wide with as many simulations (95 percent):
+
+| Simulations a stone | Elo of the focused search | Pairs of games | Evaluations a stone, focused and wide |
+|---|---|---|---|
+| 16 | +38 [25, 51] | 1,200 | 13, 14 |
+| 64 | +78 [61, 95] | 800 | 43, 51 |
+| 256 | +131 [107, 157] | 400 | 151, 203 |
+| 1,024 | +96 [61, 133] | 200 | 474, 753 |
+| 4,096 | -17 [-84, 49] | 42 | 1,333, 2,345 |
+
+The wide side had PUCT only at 4,096 simulations. At 1,024 PUCT is worth 33 Elo [6, 60] to it (300 pairs).
+
+The largest budget among pooled positions decides for all of them, and the batches of every view and position share
+one queue of up to 128 rows. A wide pool sizes its slices so that the smallest budget has work left after its first
+root comparison.
+
+Ordinary Bubble play uses the actors' hybrid search core. Playing selects the highest improved-policy move, as in the current league evaluation; actors retain Gumbel
 selection for training. The saved 185000 comparison favoured POLICY over Gumbel, without establishing a
 universal advantage for later engines. It starts neural search immediately, with concurrent proof workers at a 0.1 owner-time share.
 There is no preliminary mover-win, opponent-threat or defence query. Training-only root noise, randomized budgets
@@ -321,14 +355,14 @@ use the solver build directly and start no isolated root-query processes. Explic
 on demand. Completed league reports retain their recorded
 classic-search/POLICY protocol and are not retroactively comparable to this play protocol.
 
-| Preset | Work per stone (GPU) | Owner quantum | Root candidates | Solver-enabled field | Proof frontier |
-|---|---|---|---|---|---|
-| Lightning | 16 | 8 | 8 | 1,024 | on |
-| Quick | 64 | 32 | 16 | 2,048 | on |
-| Standard | 256 | 32 | 16 | 4,096 | on |
-| Strong | 512 | 32 | 16 | 8,192 | on |
-| Deep | 1,024 | 32 | 16 | 16,384 | on |
-| Dangerous | 65,536 | 32 | 16 | 4,000,000 | on |
+| Preset | Work per stone (GPU) | Search | Slice | Root candidates | Solver-enabled field | Proof frontier |
+|---|---|---|---|---|---|---|
+| Lightning | 16 | focused | 16 | 8 | 1,024 | on |
+| Quick | 64 | focused | 64 | 8 | 2,048 | on |
+| Standard | 256 | focused | 128 | 8 | 4,096 | on |
+| Strong | 512 | focused | 128 | 8 | 8,192 | on |
+| Deep | 1,024 | focused | 128 | 8 | 16,384 | on |
+| Dangerous | 65,536 | wide | 32 | 16 | 4,000,000 | on |
 
 ### By hand
 
@@ -555,10 +589,12 @@ preset's simulations are the owner's work per stone, with its concurrent proof f
 `solver_nodes` is above 0; ordinary play makes no preliminary root queries. A refresh searches with a quarter
 of the saved evaluation's simulations, of the analysis budget's at most, and no proof work. [web-engine.md](web-engine.md) has the settings.
 
-On an isolated page ONNX Runtime runs on the cores but one WebAssembly threads, at most 8. On hosts where the
-runtime's thread workers never come up (the Claude desktop browser pane is one), the engine notices the stalled
-start 20 s after the downloads finish and replaces its worker with one running on a single thread.
-`new BubbleEngine({threads})` fixes the count instead.
+CPU play defaults to the six-block, 96-channel margin-four strip. A new seat uses Standard (16 simulations
+per stone) when at least four inference threads are available, otherwise Lightning (4). The browser keeps
+saved choices. On isolated pages Bubble uses up to eight inference threads under the device memory cap.
+The SIMD path runs one leaf in the search worker and sends independent leaves to helpers. Without isolation
+it runs in the search worker alone. The CPU uses the focused search, WebGPU a [batched one](web-engine.md#webgpu-play-on-2026-12-30)
+with four times the simulations. See [the browser measurements](web-engine.md#speed) for the times of both.
 
 Feasibility of a static page that runs Bubble with no install: HexNet on WebGPU through ONNX Runtime Web, the search
 and the solver in WebAssembly. Measured on CPU on 2026-10-01 with `main/122500`; GPU speeds are estimates.

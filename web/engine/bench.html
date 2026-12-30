@@ -16,29 +16,42 @@
 <progress id="load" max="1" value="0"></progress>
 <pre id="out"></pre>
 <script type="module">
-import {BubbleEngine, PRESETS, isolate} from './bubble.mjs';
+const start = performance.now();
+const {BubbleEngine, CPU_PRESETS, GPU_PRESETS, isolate} = await import('./bubble.mjs');
 
 const query = new URLSearchParams(location.search), out = document.getElementById('out');
 const log = value => { out.textContent += (typeof value === 'string' ? value : JSON.stringify(value)) + '\n'; };
 if (query.has('isolate') && await isolate()) await new Promise(() => {});
 const engine = new BubbleEngine({prefer: query.get('prefer'), threads: query.has('threads') ? Number(query.get('threads')) : null});
 const report = {device: await engine.load(f => { document.getElementById('load').value = f; })};
-log(report.device);
-const position = [[0, 0], [1, 0], [0, 1], [2, -1], [-1, 2], [3, -2], [1, 1], [-2, 3], [2, 0]];
-report.forward = await engine.bench({batches: [1, 16, 64], sizes: [24, 32], repeats: Number(query.get('repeats') || 20)});
+const presets = report.device.provider === 'wasm' ? CPU_PRESETS : GPU_PRESETS;
+report.load_ms = Math.round(performance.now() - start);
+await engine.prepare();
+report.ready_ms = Math.round(performance.now() - start);
+log(report);
+const history = [[0, 0], [1, 0], [0, 1], [2, -1], [-1, 2], [3, -2], [1, 1], [-2, 3], [2, 0], [2, 1], [0, 3], [-1, 3], [0, 2]];
+const positions = [3, 9, 13].map(n => history.slice(0, n));
+report.forward = await engine.bench({batches: [1, 4, 8], sizes: [24], repeats: Number(query.get('repeats') || 3)});
 log(report.forward);
 report.search = {};
 for (const name of (query.get('presets') || 'lightning,quick,standard,strong,deep').split(',')) {
   const runs = [];
-  for (let i = 0; i < Number(query.get('runs') || 3); i++) runs.push(await engine.turn(position, {simulations: PRESETS[name].simulations, solver_nodes: 0}));
-  const ms = runs.map(r => r.ms).sort((a, b) => a - b)[runs.length >> 1];
-  report.search[name] = {simulations: PRESETS[name].simulations, stones: runs[0].moves.length, completed: runs[0].actual_completed, ms,
-    placements_per_s: Math.round(runs[0].actual_completed / ms * 1000), forwards: runs[0].scheduler.reduce((n, s) => n + s.inference.forwards, 0),
-    moves: runs[0].moves};
+  for (let i = 0; i < Number(query.get('runs') || 3); i++) for (const position of positions) {
+    const t = performance.now();
+    const result = await engine.turn(position, presets[name], {kind: 'move'});
+    if (result.solver_error) throw new Error(result.solver_error);
+    runs.push({...result, ply: position.length, wall: performance.now() - t});
+  }
+  const median = runs.sort((a, b) => a.wall - b.wall)[runs.length >> 1];
+  const rows = runs.flatMap(r => r.scheduler).reduce((n, s) => n + s.inference.rows, 0);
+  report.search[name] = {simulations: presets[name].simulations, ply: median.ply, stones: median.moves.length, completed: median.actual_completed,
+    ms: Math.round(median.wall), evals_per_s: Math.round(rows * 1000 / runs.reduce((n, r) => n + r.wall, 0)),
+    placements_per_s: Math.round(median.actual_completed / median.wall * 1000),
+    forwards: median.scheduler.reduce((n, s) => n + s.inference.forwards, 0), moves: median.moves};
   log({[name]: report.search[name]});
 }
 if (query.has('turn')) {
-  report.turn = await engine.turn(position, PRESETS[query.get('turn')]);
+  report.turn = await engine.turn(positions[1], presets[query.get('turn')]);
   log(report.turn);
 }
 window.report = report;

@@ -383,6 +383,21 @@ def waiting_actors(run, workers, variant, request, now=None):
     return waiting
 
 
+def await_actors(run, workers, variant, request, publish):
+    """Call publish(waiting workers) until every actor worker has left the GPU for the phase `request`."""
+    deadline = time.monotonic()+ACTOR_WAIT_SECONDS
+    while True:
+        waiting = waiting_actors(run, workers, variant, request)
+        publish(waiting)
+        if not waiting:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'Actor workers {waiting} did not acknowledge the training phase within '
+                               f'{ACTOR_WAIT_SECONDS:g} seconds. Start all {workers} workers '
+                               'with updated code and --phase-follow, or disable the handoff with --phase-actors 0.')
+        time.sleep(.25)
+
+
 class PhaseHeartbeat:
     """Keep a token-held phase fresh during long exports; serialize renewal with ordinary status writes."""
 
@@ -1103,22 +1118,13 @@ def main():
                       value_bce=(learner.metrics or {}).get('value_bce'), vram=learner.vram(),
                       optimizer_state_mb=learner.optimizer_state_mb()))
 
-    def await_actors():
+    def take_gpu():
         nonlocal phase_request
         if not s.phase_actors or phase_request is not None:
             return
         phase_request = f'{os.getpid()}:{time.time_ns()}'
-        deadline = time.monotonic()+ACTOR_WAIT_SECONDS
-        while True:
-            waiting = waiting_actors(args.run, s.phase_actors, s.variant, phase_request)
-            write_status(stage='waiting-for-actors', samples_per_second=0., phase_waiting=waiting)
-            if not waiting:
-                break
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f'Actor workers {waiting} did not acknowledge the training phase within '
-                                   f'{ACTOR_WAIT_SECONDS:g} seconds. Start all {s.phase_actors} workers '
-                                   'with updated code and --phase-follow, or disable the handoff with --phase-actors 0.')
-            time.sleep(.25)
+        await_actors(args.run, s.phase_actors, s.variant, phase_request,
+                     lambda waiting: write_status(stage='waiting-for-actors', samples_per_second=0., phase_waiting=waiting))
         write_status(stage='training', samples_per_second=0., phase_waiting=[])
 
     def speed():
@@ -1126,7 +1132,7 @@ def main():
         return sum(r[1] for r in rate[1:])/elapsed if elapsed > 0 else 0.
 
     def export():
-        await_actors()
+        take_gpu()
         write_status(stage='exporting')
         fields = validation_fields(learner.export(window, sets)['metrics'])
         window.refresh_regret()
@@ -1172,7 +1178,7 @@ def main():
                 write_status(stage='waiting-for-data', samples_per_second=0., phase_waiting=[])
                 rate = []; time.sleep(5.); window.refresh(); last_refresh = time.time()
                 continue
-            await_actors()
+            take_gpu()
             started = time.perf_counter()
             batch = next(stream)
             ready = time.perf_counter()

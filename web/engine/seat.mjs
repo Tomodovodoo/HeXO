@@ -17,7 +17,7 @@
  * evaluation record the analysis panel shows for that turn. A seat or the analysis shows the stage of its job next to
  * its bar, and an engine's fallback notice (engine-worker.mjs `notices`) is a toast; a fallback to the CPU moves the
  * engine's choices to lightning. */
-import {BubbleEngine, CPU_PRESETS, NETWORKS, PRESETS, isolate, networkManifest, turnTimes} from './bubble.mjs';
+import {BubbleEngine, CPU_PRESETS, FAST_CPU, NETWORKS, PRESETS, isolate, networkManifest, turnTimes} from './bubble.mjs';
 import {drip} from './drip.mjs';
 import {shrimp} from './shrimp.mjs';
 import {mountPlay, deviceLabel} from './browser-play.mjs';
@@ -32,7 +32,7 @@ import {stageText} from './stages.mjs';
 import {savedIds} from './storage.mjs';
 
 const BUBBLE = 'browser:bubble', bubbleLabel = 'Bubble (browser)';
-const bubble = {entry: {id: BUBBLE, kind: 'bubble', name: bubbleLabel, label: bubbleLabel, checkpoints: NETWORKS.map(n => n.name), presets: PRESETS, pace: turnTimes(PRESETS), preset: NEURAL_PRESET, analysis: true, clocks: true},
+const bubble = {entry: {id: BUBBLE, kind: 'bubble', name: bubbleLabel, label: bubbleLabel, checkpoints: NETWORKS.map(n => n.name), presets: PRESETS, pace: turnTimes(PRESETS), preset: FAST_CPU ? 'standard' : NEURAL_PRESET, analysis: true, clocks: true},
   engine: new BubbleEngine(),
   fresh: () => new BubbleEngine(),
   record: (result, history, preset, budget) => ({...result, simulations: budget.simulations,
@@ -554,7 +554,8 @@ async function serverless() {
   if (document.querySelector('meta[name="hexo-play"][content="server"]')) return false;
   if (await isolate()) return true;
   Object.assign(page, original, {openMenu, pickItems});
-  const [manifest, build] = await Promise.all([json(networkManifest()).then(found => found.data, () => ({})), json('build.json').then(found => found.data)]);
+  const [manifest, build] = await Promise.all([NETWORKS.length ? null : json(networkManifest()).then(found => found.data, () => ({})),
+    json('build.json').then(found => found.data)]);
   // 'hybrid' keeps evaluations of the hybrid scheduler apart from those an older page saved with its per-leaf search.
   bubble.entry.version = ['hybrid', build.artefacts['gumbel.wasm'], build.artefacts['tactical.wasm']].join(':');
   bubble.entry.models = NETWORKS.length ? Object.fromEntries(NETWORKS.map(n => [n.name, n.model_version])) : {'': manifest.model_version};

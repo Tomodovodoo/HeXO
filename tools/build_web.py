@@ -9,17 +9,16 @@ strix-network  the Strix networks pinned in tools/engines.json (this repository'
        with their author's permission) into strix/ with strix/networks.json, the default first (ignored). Without
        them the page downloads the public site's.
 ort    onnxruntime-web from the npm registry, checked against its published integrity, into ort/ (ignored).
-model  every bubble-<step> GitHub release (--release all, the default), one release (--release TAG or 'latest'), or a
-       local --checkpoint ema.pt (named by its step folder, else by its digest), exported by export_web into
-       model/<name>/ with model/networks.json listing every exported network, newest step first (ignored). A network
-       already exported from the same file is kept.
+model  the latest bubble-<step> GitHub release, another one (--release TAG) or a local --checkpoint ema.pt (named by
+       its step folder, else by its digest), exported by export_web into model/<name>/ with model/networks.json
+       listing every network in that folder, newest step first (ignored). A network already exported from the same
+       file is kept.
 shrimp Shrimp's main_7 weights, --shrimp-weights or downloaded from hexo-bot at their pinned SHA-256, exported by
        tools/shrimp_web/export.py into shrimp/model/ (ignored).
 seal   Seal's headers at the revision pinned in tools/engines.json, each checked against its SHA-256, with
        tools/seal_adapter.cpp -> seal/engine.mjs + engine.wasm and seal/manifest.json (ignored).
-six    Six's networks (CixMango/Six, MIT): the pinned release's from its archive (or --six-archive, that file saved
-       locally), older generations from its 'networks' release, each checked against its pinned SHA-256 and rewritten
-       for WebGPU, into six/networks/ (ignored).
+six    Six's network (CixMango/Six, MIT) from the pinned release's archive (or --six-archive, that file saved
+       locally), checked against its pinned SHA-256 and rewritten for WebGPU, into six/networks/ (ignored).
 Every run then writes available.json (ignored): which optional parts this folder holds ({"seal": bool,
 "strix_network": bool}), so a page skips the manifests a site does not publish.
 """
@@ -52,20 +51,21 @@ ORT_FILES = ('ort.webgpu.min.mjs', 'ort-wasm-simd-threaded.asyncify.mjs', 'ort-w
              'ort.wasm.min.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm')
 GUMBEL_EXPORTS = ('malloc', 'free', 'hxg_new', 'hxg_free', 'hxg_error', 'hxg_begin', 'hxg_next', 'hxg_history',
                   'hxg_legal', 'hxg_fulfill', 'hxg_cancel', 'hxg_advance', 'hxg_stats', 'hxg_policy', 'hxg_policy_credits', 'hxg_completed',
-                  'hxg_done', 'hxg_tactics', 'hxg_graph', 'hxg_q_range_floor', 'hxg_root_noise', 'hxg_round_barrier', 'hxg_exact',
+                  'hxg_done', 'hxg_tactics', 'hxg_graph', 'hxg_q_range_floor', 'hxg_gumbel_scale', 'hxg_puct', 'hxg_urgency', 'hxg_threat_nodes', 'hxg_forced_line', 'hxg_root_noise', 'hxg_round_barrier', 'hxg_in_flight', 'hxg_exact',
                   'hxg_distance', 'hxg_census', 'hxg_mark_exact', 'hxg_prove', 'hxg_share', 'hxg_archive', 'hxg_archive_forward', 'hxg_archive_stats', 'hxg_root_at', 'hxg_store', 'hxg_q', 'hxg_eligible',
                   'hxg_facts', 'hxg_prove_loss', 'hxg_value', 'hxg_mean_value', 'hxg_view', 'hxg_view_counters', 'hxg_root_credits',
                   'hxgo_new', 'hxgo_free', 'hxgo_step', 'hxgo_step_ready', 'hxgo_cancel', 'hxgo_done', 'hxgo_feed', 'hxgo_admit',
                   'hxgo_root', 'hxgo_install', 'hxgo_choice', 'hxgo_policy', 'hxgo_root_credits', 'hxgo_stats', 'hxgo_records', 'hxgo_record_history',
                   'hxgm_new', 'hxgm_free', 'hxgm_step', 'hxgm_step_neural', 'hxgm_cancel', 'hxgm_done', 'hxgm_feed', 'hxgm_admit',
-                  'hxgm_clock', 'hxgm_ready_limit', 'hxgm_owner', 'hxgm_install', 'hxgm_retarget',
+                  'hxgm_clock', 'hxgm_ready_limit', 'hxgm_owner', 'hxgm_install', 'hxgm_install_rows', 'hxgm_retarget',
                   'hxpe_new', 'hxpe_take', 'hxpe_request', 'hxpe_complete', 'hxpe_cancelled', 'hxpe_neural',
                   'hxp_neural', 'hxp_neural_stats', 'hxp_endpoint_queue_stats', 'hxp_neural_record',
                   'hxp_budget', 'hxp_step', 'hxp_cancel', 'hxp_drain', 'hxp_free', 'hxp_stats', 'hxp_record', 'hxp_offer',
                   'hxgf_layout', 'hxgf_take', 'hxgf_stats', 'hxgf_queued', 'hxgf_abandon_all',
-                  'hxgp_new', 'hxgp_new_rect', 'hxgp_shape', 'hxgp_free', 'hxgp_groups', 'hxgp_group', 'hxgp_features', 'hxgp_decode_split', 'hxgp_outputs',
+                  'hxgp_new', 'hxgp_new_rect', 'hxgp_shape', 'hxgp_free', 'hxgp_groups', 'hxgp_group', 'hxgp_features', 'hxgp_decode_split',
+                  'hxgp_crop', 'hxgp_board_decode', 'hxnet_new', 'hxnet_free', 'hxnet_forward',
                   'hx_new', 'hx_free', 'hx_play', 'hx_winner', 'hx_player', 'hx_remaining', 'hx_moves')
-GUMBEL_SOURCES = ('gumbel_proof.cpp', 'gumbel_feed.cpp', 'gumbel_batch.cpp')
+GUMBEL_SOURCES = ('gumbel_proof.cpp', 'gumbel_feed.cpp', 'gumbel_batch.cpp', 'gumbel_simd.cpp')
 NATIVE_EXPORTS = ('malloc', 'free', 'hx_new', 'hx_free', 'hx_play', 'hx_winner', 'hx_player', 'hx_remaining', 'hx_search')
 WASM_FLAGS = ['-std=c++20', '-O3', '-fwasm-exceptions', '-msimd128', '-sMODULARIZE', '-sEXPORT_ES6',
                 '-sENVIRONMENT=web,worker,node', '-sALLOW_MEMORY_GROWTH', '-sMAXIMUM_MEMORY=4GB', '-sFILESYSTEM=0',
@@ -74,11 +74,7 @@ ARTEFACTS = ('gumbel.mjs', 'gumbel.wasm', 'tactical.wasm', 'native/native.mjs', 
              'six/six.mjs', 'six/six.wasm', 'strix/strix.wasm')
 SIX_RELEASE = 'v1.3.3'
 SIX_ARCHIVE = ('Six-1.3.3-macos-arm64.zip', '167b4ce038844377bb704c24b9470abe4c4016389e0d15290b975574114d4f69')
-SIX_NETWORKS = {'gen-0455': 'a934a8b171cd9a715fcd54ffc3e192c24901f0a7d40caa4216ea9fbc0b074687',
-                'gen-0400': '812110537328f638b916640599360f1055eab98db564d35ce4655cd3acb3615d',
-                'gen-0300': 'd9cc22c415059742f1b499eda2f53e9691e783de24f410da55d8bafe95f4788e',
-                'gen-0200': '17328c43677eb40c3ad72c7d0984c9cfa3c962f905b20d2c2967f48ba4b25256',
-                'gen-0100': 'a666b400170354d98e507cf3471d655531cf6b20a87c50e475e8b07e5982903a'}
+SIX_NETWORK = ('gen-0455', 'a934a8b171cd9a715fcd54ffc3e192c24901f0a7d40caa4216ea9fbc0b074687')
 SIX_CROP_CELLS = 25*25
 SIX_SOURCES = ('board.cpp', 'tactics.cpp', 'search.cpp', 'threats.cpp', 'planes.cpp', 'mcts.cpp')
 SIX_EXPORTS = ('six_turn', 'six_stop', 'six_score', 'six_nodes', 'six_new_game', 'six_set_option', 'six_crop_cells', 'six_plane_count',
@@ -99,7 +95,7 @@ def digest(path):
 
 def sources():
     """{relative path: sha256} of every source the wasm artefacts are built from."""
-    paths = [ROOT/'src'/name for name in ('gumbel.cpp', 'gumbel_owner.cpp', *GUMBEL_SOURCES, 'gumbel_parallel.hpp', 'gumbel_broker.hpp', 'fastmath.hpp', 'hexo.cpp', 'hexo.hpp', 'nnue.hpp')]
+    paths = [ROOT/'src'/name for name in ('gumbel.cpp', 'threat_solver.cpp', 'threat_solver.hpp', 'threat_guesses.inc', 'gumbel_board.hpp', 'gumbel_scouts.hpp', 'gumbel_owner.cpp', 'sync.hpp', *GUMBEL_SOURCES, 'gumbel_feed.hpp', 'gumbel_parallel.hpp', 'gumbel_broker.hpp', 'fastmath.hpp', 'hexo.cpp', 'hexo.hpp', 'nnue.hpp')]
     paths += sorted(p for p in TACTICAL.rglob('*') if p.suffix in ('.rs', '.toml', '.lock') and 'target' not in p.parts)
     paths.append(TACTICAL/'stamps.json')
     paths += sorted(p for p in SHRIMP.rglob('*') if (p.suffix in ('.rs', '.lock') or p.name == 'Cargo.toml')
@@ -284,43 +280,31 @@ def same_outputs(original, rewritten):
 
 
 def build_six(archive=None):
-    """Six's networks as six/networks/<name>.onnx and manifest.json, newest first, each from its pinned source."""
+    """The network of Six's pinned release as six/networks/<name>.onnx and manifest.json."""
     import onnx
-    base = 'https://github.com/CixMango/Six/releases/download/'
     name, sha256 = SIX_ARCHIVE
-    data = pinned(Path(archive).read_bytes() if archive else fetch(f'{base}{SIX_RELEASE}/{name}'), sha256, name)
+    data = pinned(Path(archive).read_bytes() if archive else
+                  fetch(f'https://github.com/CixMango/Six/releases/download/{SIX_RELEASE}/{name}'), sha256, name)
+    network, sha256 = SIX_NETWORK
     with zipfile.ZipFile(io.BytesIO(data)) as bundle:
-        released = {n: bundle.read(f'Six/runs/rl/{n}/net.onnx') for n in SIX_NETWORKS
-                    if f'Six/runs/rl/{n}/net.onnx' in bundle.namelist()}
+        source = pinned(bundle.read(f'Six/runs/rl/{network}/net.onnx'), sha256, network)
+    graph = webgpu_graph(onnx.load_from_string(source)).SerializeToString()
+    same_outputs(source, graph)
     out = ENGINE/'six'/'networks'
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    networks = []
-    for network, sha256 in sorted(SIX_NETWORKS.items(), reverse=True):
-        source = pinned(released[network] if network in released else fetch(f'{base}networks/{network}.onnx'), sha256, network)
-        graph = webgpu_graph(onnx.load_from_string(source)).SerializeToString()
-        same_outputs(source, graph)
-        (out/f'{network}.onnx').write_bytes(graph)
-        networks.append(dict(name=network, file=f'{network}.onnx', sha256=hashlib.sha256(graph).hexdigest(),
-                             source_sha256=sha256, bytes=len(graph)))
-    manifest = dict(schema='six-web-v1', release=SIX_RELEASE, networks=networks)
+    (out/f'{network}.onnx').write_bytes(graph)
+    manifest = dict(schema='six-web-v1', release=SIX_RELEASE, networks=[
+        dict(name=network, file=f'{network}.onnx', sha256=hashlib.sha256(graph).hexdigest(), source_sha256=sha256, bytes=len(graph))])
     (out/'manifest.json').write_text(json.dumps(manifest, indent=1)+'\n', encoding='utf-8')
 
 
 RELEASES = 'https://github.com/Tomodovodoo/HeXO/releases/'
 
 
-def bubble_releases(release):
-    """Tags of the Bubble releases to export: every bubble-<step> release with an ema.pt for 'all', else `release`
-    ('latest' resolved)."""
-    if release == 'latest':
-        return [urlopen(Request(RELEASES+'latest', headers={'User-Agent': 'hexo-build-web'})).geturl().rsplit('/', 1)[1]]
-    if release != 'all':
-        return [release]
-    headers = {'User-Agent': 'hexo-build-web', **({'Authorization': f"Bearer {os.environ['GH_TOKEN']}"} if os.environ.get('GH_TOKEN') else {})}
-    with urlopen(Request('https://api.github.com/repos/Tomodovodoo/HeXO/releases?per_page=100', headers=headers)) as response:
-        found = json.load(response)
-    return [r['tag_name'] for r in found if r['tag_name'].startswith('bubble-') and any(a['name'] == 'ema.pt' for a in r['assets'])]
+def latest_release():
+    """The tag of the latest release, the newest Bubble."""
+    return urlopen(Request(RELEASES+'latest', headers={'User-Agent': 'hexo-build-web'})).geturl().rsplit('/', 1)[1]
 
 
 def network_name(checkpoint, data):
@@ -337,6 +321,8 @@ def list_networks(folder):
         data = json.loads(manifest.read_text(encoding='utf-8'))
         networks.append(dict(name=manifest.parent.name, manifest=f'{manifest.parent.name}/manifest.json',
                              model_version=data['model_version'], source_sha256=data['source_sha256']))
+        if 'strip' in data:
+            networks[-1]['strip'] = data['strip']
     networks.sort(key=lambda n: (not n['name'].isdigit(), -int(n['name']) if n['name'].isdigit() else 0, n['name']))
     listing = json.dumps(dict(schema='bubble-web-networks-v1', networks=networks), indent=1)
     (folder/'networks.json').write_text(listing+'\n', encoding='utf-8')
@@ -346,17 +332,22 @@ def list_networks(folder):
 def build_model(checkpoint, release):
     sys.path.insert(0, str(ROOT/'python'))
     import export_web
-    out = ENGINE/'model'
-    sources = [(network_name(checkpoint, Path(checkpoint).read_bytes()), Path(checkpoint).read_bytes())] if checkpoint else         [(tag.removeprefix('bubble-'), fetch(f'{RELEASES}download/{tag}/ema.pt')) for tag in bubble_releases(release)]
-    with tempfile.TemporaryDirectory() as folder:
-        for name, data in sources:
-            target = out/name
-            if (target/'manifest.json').exists() and json.loads((target/'manifest.json').read_text(encoding='utf-8'))['source_sha256'] == hashlib.sha256(data).hexdigest():
-                continue
+    if checkpoint:
+        data = Path(checkpoint).read_bytes()
+        name = network_name(checkpoint, data)
+    else:
+        tag = release or latest_release()
+        data, name = fetch(f'{RELEASES}download/{tag}/ema.pt'), tag.removeprefix('bubble-')
+    target = ENGINE/'model'/name
+    manifest = json.loads((target/'manifest.json').read_text(encoding='utf-8')) if (target/'manifest.json').exists() else {}
+    if not (manifest.get('export_version') == export_web.EXPORT_VERSION and
+            manifest['source_sha256'] == hashlib.sha256(data).hexdigest() and
+            all((target/file).is_file() for file in manifest['files'])):
+        with tempfile.TemporaryDirectory() as folder:
             source = Path(folder)/f'{name}.pt'
             source.write_bytes(data)
             export_web.export(source, target)
-    list_networks(out)
+    list_networks(ENGINE/'model')
 
 
 def build_shrimp(weights):
@@ -377,7 +368,7 @@ def main():
     parser.add_argument('--emxx', default=shutil.which('em++') or 'em++')
     parser.add_argument('--cargo', default='cargo')
     parser.add_argument('--checkpoint', type=Path)
-    parser.add_argument('--release', default='all')
+    parser.add_argument('--release')
     parser.add_argument('--shrimp-weights', type=Path)
     parser.add_argument('--six-archive', type=Path)
     args = parser.parse_args()
