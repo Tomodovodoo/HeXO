@@ -36,7 +36,7 @@ def resolve_device(device):
     return 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
-def commands(run, actors=4, dashboard_port=8766, seal=False, kernels=None, proof=True):
+def commands(run, actors=1, dashboard_port=8766, seal=False, kernels=None, proof=True):
     """The command line of every service for `run`, as argument lists starting with the interpreter; the proof pass
     only when `proof`, since it needs the tactical solver build. `kernels` overrides the run's configured network
     kernels only when given. A run with a strip network (strip_live.py) gets its learner, which shares the GPU with the
@@ -557,7 +557,8 @@ def main():
                        help='the run directory; play defaults to runs/play, where released weights are installed')
     train = sub.choices['train']
     train.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
-    train.add_argument('--actors', type=positive, default=4, help='self-play processes')
+    train.add_argument('--actors', type=positive, default=1,
+                       help='self-play processes, each with a search thread for every second logical processor (default: 1)')
     train.add_argument('--dashboard-port', type=int, default=8766)
     train.add_argument('--seal', action='store_true', help='rate champions against Seal (needs the Seal build)')
     train.add_argument('--net-kernels', choices=['reference', 'fused'], help="override the run's configured kernels")
