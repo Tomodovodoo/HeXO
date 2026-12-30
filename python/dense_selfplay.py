@@ -1665,6 +1665,23 @@ def worker(args):
             log_event(run, 'actor', 'shard', message, **fields)
             print(json.dumps(fields), flush=True)
 
+    def collect(ended):
+        """Take games that have ended, each a slot with its episode and rows, into the next shard."""
+        for slot, (episode, items) in ended:
+            if episode['reason'] == 'span':
+                log_event(run, 'actor', 'error', f'worker {args.worker}: game ended at ply {len(episode["moves"])}, '
+                          f'a searched position spans more than the largest crop', process=args.worker)
+            episodes.append(episode)
+            rows.extend(dict(r, game=len(episodes)-1) for r in items)
+            if beside is not None:
+                beside.extend((len(episodes)-1, *position) for position in slot.beside)
+            if forks:
+                forks.offer(episode, model)
+            state['positions'] += unsearched(items)
+            state['games_completed'] += 1; state['terminal'] += episode['winner'] >= 0; state['plies'] += len(episode['moves'])
+            if len(episodes) >= settings.shard_games:
+                publish()
+
     def fill_slots():
         nonlocal started
         if branches:
@@ -1755,24 +1772,13 @@ def worker(args):
                 for slot, record in ended:
                     branches.ended(slot, record)
                 ended, branches.ready = branches.ready, []
-            for slot, (episode, items) in ended:
-                if episode['reason'] == 'span':
-                    log_event(run, 'actor', 'error', f'worker {args.worker}: game ended at ply {len(episode["moves"])}, '
-                              f'a searched position spans more than the largest crop', process=args.worker)
-                episodes.append(episode)
-                rows.extend(dict(r, game=len(episodes)-1) for r in items)
-                if beside is not None:
-                    beside.extend((len(episodes)-1, *position) for position in slot.beside)
-                if forks:
-                    forks.offer(episode, model)
-                state['positions'] += unsearched(items)
-                state['games_completed'] += 1; state['terminal'] += episode['winner'] >= 0; state['plies'] += len(episode['moves'])
-                if len(episodes) >= settings.shard_games:
-                    publish()
+            collect(ended)
             state['positions'] += placed()-before
             written()
             if time.perf_counter()-last >= 2:
                 status('playing'); last = time.perf_counter()
+        if branches:    # games whose last open positions were proven when no slot was left to search
+            collect(branches.ready)
         if episodes:
             publish()
         written(wait=len(writes))
