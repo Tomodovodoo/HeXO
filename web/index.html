@@ -482,7 +482,7 @@ const $=id=>document.getElementById(id),SQ3=Math.sqrt(3),COLORS=['#fbbf24','#38b
 const LABEL={win:['◆','--best'],found:['!','--best'],kept:['=','--best'],best:['★','--best'],good:['✓','--good'],
   inaccuracy:['?!','--inaccuracy'],mistake:['?','--mistake'],blunder:['??','--blunder'],missed:['✗','--proof'],allowed:['⚑','--proof'],lost:['·','--dim']};
 const STOPS=['lightning','quick','standard','strong','deep','dangerous'],configured=new Set();
-const FIELDS={simulations:'Search',solver_nodes:'Solver',nodes:'Positions',ms:'ms'};
+const FIELDS={simulations:'Search',solver_nodes:'Solver',nodes:'Positions',ms:'ms',visits:'Visits'};
 /* custom budgets whose work and Time exclude each other (python/play.py EXCLUSIVE), and their field names */
 const EXCLUSIVE={bubble:['simulations','ms'],six:['nodes','ms']},formKind=e=>e?.kind==='bubble'||e?.kind==='six'&&(e.badge??'six')==='six'?e.kind:null,LABELS={bubble:{simulations:'Nodes',ms:'Time ms'},six:{nodes:'Positions',ms:'Time ms'}};
 const PAGE=new URLSearchParams(location.search),STUDY=PAGE.has('study');
@@ -943,7 +943,8 @@ function budgetFields(entry,seat,change,id){
   const field=(key,label,value,off,send)=>{const i=el('input',{type:'number',inputmode:'numeric',value,min:0,'aria-label':label,...(id?{id:`${id}-${key}`}:{})});
     i.onchange=()=>send(Number(i.value));return el('label',{class:'field'+(off?' off':'')},el('span',{},label),i)};
   const kind=formKind(entry);
-  if(!kind)return Object.entries(seat.budget).filter(([k,v])=>typeof v==='number').map(([k,v])=>field(k,FIELDS[k]||k,v,false,x=>change({...seat.budget,[k]:x})));
+  /* Shrimp's simulations only repeat its visits */
+  if(!kind)return Object.entries(seat.budget).filter(([k,v])=>typeof v==='number'&&!(k==='simulations'&&seat.budget.visits!=null)).map(([k,v])=>field(k,FIELDS[k]||k,v,false,x=>change({...seat.budget,[k]:x})));
   const form=seat.custom||formOf(entry,seat);
   return EXCLUSIVE[kind].map(k=>field(k,LABELS[kind][k],form[k],k!==form.active,x=>change({...form,[k]:x,active:k})));
 }
@@ -1002,7 +1003,7 @@ function renderEngineHead(){
   const solving=a.preset==='solver',solver=entryOf(a.engine)?.kind!=='bubble'?null:el('div',{class:'switch'+(solving?' on':''),role:'switch','aria-checked':solving,tabindex:0,title:'Spend the analysis on proof search until a verified proof or two minutes'},'Deep Solve',el('i'));
   if(solver)solver.onclick=()=>sendAnalysis({preset:solving?'standard':'solver',custom:undefined});
   const again=el('button',{class:'ib',id:'again','aria-label':'Analyse again'});setIcon(again,S.jobs.some(j=>j.kind==='analyse')?'close':'again');
-  const ev=S.evaluations[view],landed=ev?STOPS.findIndex(p=>entryOf(a.engine)?.presets?.[p]?.simulations===ev.simulations):-1;
+  const ev=S.evaluations[view],landed=ev?STOPS.findIndex(p=>entryOf(a.engine)?.presets?.[p]?.simulations===(ev.budget?.visits??ev.simulations)):-1;
   head.replaceChildren(el('div',{class:'head'},pick,auto,...(solver?[solver]:[]),again),...seatControls(a,sendAnalysis,'analysis',configButton('analysis',a),landed));
   head.style.setProperty('--c',COLORS[playerAt(view)]);
 }

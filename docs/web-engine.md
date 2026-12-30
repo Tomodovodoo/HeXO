@@ -484,6 +484,9 @@ What runs where:
   moved to the origin, one search per stone with seed 5003 + ply, the second stone reusing the first one's tree, and a
   new game key per turn. The server sends `newgame` before every turn and runs one driver process per preset, so the
   worker keeps one game counter per preset; a cancelled turn resets it, as the server restarts the driver.
+- A custom budget has one amount, Visits per stone. Older saves can hold a different number as `simulations`; the page
+  goes by `budget.visits`, which is what the search was given, and leaves the saved evaluation as it is.
+  A saved evaluation without a budget keeps its own `simulations`.
 - The network is `shrimp-fp32.onnx` (29 MB) under ONNX Runtime Web, WebGPU when the device has it, else WebAssembly.
   `tools/shrimp_web/export.py` writes it from the pinned weights: the evaluator's CPU forward with the moves-left
   head and the value decode. The page builds the inputs (`shrimp/network.mjs`): node features, the hex
