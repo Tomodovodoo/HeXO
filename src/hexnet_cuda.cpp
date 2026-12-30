@@ -263,7 +263,11 @@ public:
   cuda.check(status);return true;
  }
 
- void wait(int id){void* event=claim(id).event;Current current(cuda,context);cuda.check(cuda.synchronize_event(event));}
+ void wait(int id){
+  void* event=claim(id).event;const auto began=Clock::now();
+  {Current current(cuda,context);cuda.check(cuda.synchronize_event(event));}
+  std::lock_guard<std::mutex> lock(mutex);wait_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-began).count();
+ }
 
  // Waits for the flight, then decodes it into its batch unless it is abandoned, and frees it.
  void collect(int id,bool decode){
