@@ -167,6 +167,7 @@ The code is still in `python/legacy/`. `tests/benchmark_policy.py`, `benchmark_r
 | `test_dashboard.ExternalRatings` | 2 | External Elo follows the reference rating and checks saved report hashes | 0.1 | 0.0 | - | test_dense external rating | keep |
 | `test_dashboard.EvaluationBinding` | 1 | An evaluation binds to the latest model.nnue on the legacy run page | 0.0 | 0.0 | - | - | keep |
 | `test_dashboard.OpeningBookPages` | 12 | Book API: stats, prefix matching, paging, sort and filters, cache invalidation, DAG, validation | 6.6 | 0.0 | HTTP server per test | - | keep |
+| `test_elo_history.EloHistory` | 2 | The fit behind the Elo curve finds known strengths; the committed chart, banner and table are those of the committed data | 0.1 | 0.0 | - | - | keep |
 | `test_engine_setup.Recipes` | 18 | One-click Six, Strix, Shrimp and Seal setups from recorded downloads: hashes, layout, registry, fallbacks, locking | 1.0 | 0.0 | a subprocess | play Registry | keep |
 | `test_engine_setup.Pieces` | 4 | Six member, unsafe archive paths, source trees, wheel tags, job progress | 0.0 | 0.0 | - | - | keep |
 | `test_engine_setup.Http` | 1 | /setup lists and starts setups and rejects unknown engines | 0.5 | 0.0 | HTTP server | - | keep |
