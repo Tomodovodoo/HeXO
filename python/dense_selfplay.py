@@ -1028,13 +1028,15 @@ class SelfPlayGame:
 
 class BranchSearch:
     """A slot of the actor that searches positions beside the games, one after another in one graph, for as long as `branches`
-    has any and the actor plays the model that the slot began with. It is to hybrid_selfplay what a game is."""
+    has any and the actor plays the model that the slot began with. It is to hybrid_selfplay what a game is. After TURNS
+    positions another takes its place, because a graph remembers what it has proven until it closes."""
+    TURNS = 16
     hybrid, is_full, solver_free, deep_side, opponent, temperature, rows = True, True, False, None, None, 1., ()
 
     def __init__(self, branches, position, seed):
         s = branches.settings
         self.branches, self.settings, self.model, self.seed, self.reason = branches, s, branches.model, seed, None
-        self.rng, self.values = np.random.default_rng(seed), {}
+        self.rng, self.values, self.left = np.random.default_rng(seed), {}, self.TURNS
         self.aim(position)
         tree = self.model.tree([tuple(m) for m in self.moves], seed, s.tactics, s.search_graph, s.graph_nodes,
                                **dense_config.search_options(s))
@@ -1070,7 +1072,8 @@ class BranchSearch:
         game.beside.append((ply, way, self.budget, value, result['proven'], cells, policy))
         self.branches.searches += 1
         self.branches.settle(game)
-        self.position = self.branches.take() if self.branches.model is self.model else None
+        self.left -= 1
+        self.position = self.branches.take() if self.left and self.branches.model is self.model else None
         if self.position is not None:
             self.aim(self.position)
         return self.position is not None

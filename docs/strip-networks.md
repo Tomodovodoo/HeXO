@@ -74,6 +74,23 @@ A search asks the network about positions inside its tree, and no game ever reac
 
 The long search proved 13% of the leaves won or lost. They hold three quarters of the squared error. The loop's own games make a network better at open positions and worse at decided ones, because self-play ends a game at its first proof. The older games went on to six in a row, so 634,000 judges decided positions better again. Their searches were weaker, and it judges open positions worse for it. The losses on held-out searches show none of this.
 
+A search does not see all of that error. It asks the threat solver about every position it comes back to, and the solver decides 43% of the won or lost leaves with 64 nodes and 65% with 1,024. A network should be chosen by what is left behind it. Here are the mean squared errors, and they agree with the matches above:
+
+| Network | All leaves | Left behind 64 nodes | Behind 1,024 |
+|---|---:|---:|---:|
+| 600,000 | 0.078 | 0.058 | 0.048 |
+| 616,000 | 0.083 | 0.054 | 0.040 |
+| 628,000 | 0.078 | 0.052 | 0.038 |
+| 634,000 | 0.074 | 0.054 | 0.044 |
+
+Validation logs it for every part as `left_error`, on the scale of a win probability and so a quarter of these.
+
+### Positions from inside the trees
+
+Since 30 December 2026 self-play searches some of these positions itself. Every full search of a game names two of the positions that it asked the network about, each as likely as any other. A third of an actor's slots (`branch_fraction`) search them, with 192 simulations on average, and one that has been proven by then needs no search. That makes about 30 positions a game. `strip_live.py` draws 35% of its batches from them. They have no game and no result, so they teach the value of their own search and its policy.
+
+The values of positions that the solver decides count a quarter (`settled`), in every part. Value heads that were fitted to the leaves above on the frozen blocks of three networks, and judged on other openings, left 0.002 to 0.003 less behind 64 nodes that way than with equal weights, though their whole error was larger. Twice the weight for the decided positions that the solver misses left more.
+
 ## The network
 
 `hexnet2.Config` holds the size. The defaults are the winning ones: 96 channels, 6 blocks of which 2 and 5 are pooled, the cells within 4 steps of a stone.

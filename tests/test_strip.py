@@ -23,7 +23,7 @@ import hexnet
 import hexnet2
 import hexstrip
 import native_dense
-from neural_search import GameGraph, checked, native
+from neural_search import GameGraph, checked, native, threats
 import replay
 import strip_learn
 import strip_lessons
@@ -334,6 +334,30 @@ class Data(unittest.TestCase):
             result = {int(b.index[j]): float(t['value'][0]) for b in store.render(np.arange(3, 8), np.zeros(5, int)) for j, t in enumerate(b.targets)}
             self.assertEqual([result[i] for i in range(5)], [0, 0, 1, 1, 0])    # O wins, and is to move before stones 5 and 6
             del store
+
+    def test_values_that_the_threat_solver_settles_weigh_less(self):
+        # X has four in a row, O answers elsewhere, and X wins with its next turn.
+        moves = [[0, 0], [0, 6], [3, 5], [1, 0], [2, 0], [0, 7], [4, 6], [3, 0], [8, 3], [9, 3], [9, 5], [4, 0], [5, 0]]
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder)/'games.jsonl'
+            file.write_text(json.dumps(dict(radius=8, moves=moves, winner='X', opening=1, rows=[]))+'\n')
+            writer = replay.Writer(Path(folder)/'store')
+            replay.import_six(writer, 'six', [file])
+            writer.close()
+            store, plies = replay.Store(Path(folder)/'store'), np.array([1, 4, 9, 11, 12])
+            self.assertEqual(store.settled(plies).tolist(), [0, 0, 0, 1, 1])
+            for share, want in ((1., [1, 1, 1, 1, 1]), (.25, [1, 1, 1, .25, .25])):
+                weights = strip_learn.lighten(store, plies, np.ones((5, 3), np.float32), strip_learn.Settings('', settled=share))
+                self.assertEqual(weights[:, 1].tolist(), want)
+                self.assertTrue((weights[:, [0, 2]] == 1).all())
+            del store
+        rows = self.store.rows()[::5]
+        for ply, verdict in zip(rows, self.store.settled(rows)):
+            history = self.store.moves[self.store.start[self.store.games(np.array([ply]))[0]]:ply]
+            winner = threats(history, 128, 64, 64).winner
+            if verdict and winner < 0:    # earlier questions help the solver along: a longer look has to confirm it
+                winner = threats(history, *[1 << 14]*3).winner
+            self.assertEqual(verdict, 0 if winner < 0 else 1 if winner == player_at(len(history)) else -1)
 
     def test_tight_symmetries_include_the_evaluators(self):
         rows = self.store.rows()[::5]

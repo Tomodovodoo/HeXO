@@ -107,6 +107,8 @@ class Settings:
     max_cells: int = 200000       # of one strip: bounds the memory of its activations
     min_cells: int = 80000        # boards of one width with fewer share a wider strip: a step launches fewer kernels
     surprise: float = .5          # share of a game's weight that follows how far its searches moved the policy (emphasis)
+    settled: float = .25          # weight of the values where the threat solver decides the position anyway (lighten)
+    settled_nodes: int = 64       # its budget there: the threat_nodes of the searches that will use the network
     held_out: float = .02         # share of games kept for validation
     validation: int = 4096        # held-out positions per part
     check: int = 2000             # steps between validations within a cycle; the averages of each stay in RUN/averages
@@ -138,6 +140,14 @@ def emphasis(store, rows, share):
     mean = (np.bincount(game, surprise[known], len(size))/size)[game]
     weight[known] = np.where(mean > 0, 1-share+share*surprise[known]/np.where(mean > 0, mean, 1), 1)
     return weight
+
+
+def lighten(store, rows, weights, s):
+    """Scale the value weights, column 1, of the `rows` that the threat solver decides. A search proves those itself as soon as it
+    comes back to them, so a network that spends its few parameters on them judges the others worse, and only the others count
+    (docs/strip-networks.md)."""
+    weights[:, 1] *= np.where(store.settled(rows, s.settled_nodes) != 0, s.settled, 1)
+    return weights
 
 
 class Epochs:
@@ -208,10 +218,11 @@ class Feed:
         rng, sizes = np.random.default_rng((self.s.seed, 1 << 20, step)), (self.config, self.s.max_cells, self.s.min_cells)
         own, weights = rows[~self.beside], self.weights[~self.beside]
         weights[:, 0] *= self.store.trust[own]
+        lighten(self.store, own, weights, self.s)
         item = render(self.store, own, symmetries(self.store, own, rng), weights, *sizes, self.lessons, self.pin)
         if self.beside.any():
             store, others = self.branches.positions(rows[self.beside])
-            weights = self.weights[self.beside]
+            weights = lighten(store, others, self.weights[self.beside], self.s)
             item.boards += render(store, others, symmetries(store, others, rng), weights, *sizes, pin=self.pin).boards
         return item
 
@@ -616,20 +627,23 @@ class Learner:
                 if part.beside:
                     table, part_rows = branches.Branches(store).positions(part_rows)
                 weights = np.repeat(np.array([[1, 1, part.teacher > 0]], np.float32), len(part_rows), 0)
+                settled = table.settled(part_rows, s.settled_nodes) != 0
                 for boards in render(table, part_rows, symmetries(table, part_rows, rng), weights, model.config, s.max_cells,
                                      s.min_cells, None if part.beside else lessons).boards:
                     b = Batch(boards, weights, self.device)
                     heads = model.heads(b.strip)
-                    for name, (total, weight) in {**objective(heads, b, s)[1], **quality(heads, b)}.items():
+                    for name, (total, weight) in {**objective(heads, b, s)[1], **quality(heads, b, settled[boards.index])}.items():
                         a = sums.setdefault(name, [0., 0.])
                         a[0], a[1] = a[0]+float(total), a[1]+float(weight)
             out[f'{i}:{part.source}'] = dict(rows=len(rows), **{k: round(a/b, 4) for k, (a, b) in sums.items() if b})
         return out
 
 
-def quality(out, b):
+def quality(out, b, settled):
     """Validation only: the entropy of the search policies, which their cross entropy cannot go below, the teacher's cross
-    entropy with them, agreement on the best move, squared value errors."""
+    entropy with them, agreement on the best move, squared value errors. left_error is the one to choose networks by, above
+    all on branches: search_error of the positions with a search of their own, with 0 where the threat solver has `settled`
+    [samples] the matter. open_error leaves out every position with a proven value as well."""
     heads = len(replay.HEADS)
     entropy = torch.zeros(b.samples*heads, device=b.far.device).index_add(0, b.entry_head, torch.special.entr(b.entry_prob))
     entropy = entropy.view(-1, heads)[:, 0]+torch.special.entr(b.far[:, 0])
@@ -643,6 +657,9 @@ def quality(out, b):
     hit = first & (prob == most[owner]) & (prob > 0) & (logits[b.entry_cell] >= best[owner])
     agree = torch.zeros(b.samples, device=logits.device).index_add(0, owner, hit.float()).clamp_max(1)
     p = out['value'].float().sigmoid()
+    own = (b.value_weight[:, 1] > .99).float()
+    left, still = (p[:, 0]-b.value[:, 1])**2*own, own*((b.value[:, 1] > 0) & (b.value[:, 1] < 1))
+    left = left*torch.from_numpy(~settled).to(left)
     lesson = {}
     if b.lesson is not None:
         inside, rest = (v.clamp_min(1e-9).log() for v in b.lesson[:2])
@@ -650,6 +667,7 @@ def quality(out, b):
         lesson = dict(teacher_policy=((cross*has).sum(), has.sum()))
     return lesson | dict(target_entropy=((entropy*has).sum(), has.sum()), best_move=((agree*has).sum(), has.sum()),
                 value_error=(((p[:, 0]-b.value[:, 0])**2*b.value_weight[:, 0]).sum(), b.value_weight[:, 0].sum()),
+                left_error=(left.sum(), own.sum()), open_error=((left*still).sum(), still.sum()),
                 search_error=(((p[:, 0]-b.value[:, 1])**2*b.value_weight[:, 1]).sum(), b.value_weight[:, 1].sum()),
                 middle_error=(((p[:, 2]-b.value[:, 2])**2*b.value_weight[:, 2]).sum(), b.value_weight[:, 2].sum()))
 

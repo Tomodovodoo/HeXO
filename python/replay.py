@@ -53,6 +53,7 @@ def native():
     lib.hxr_tighten.restype, lib.hxr_tighten.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p]
     lib.hxr_measure.restype, lib.hxr_measure.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_void_p]
     lib.hxr_render.restype, lib.hxr_render.argtypes = None, [C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_int, C.c_int]+[C.c_void_p]*9
+    lib.hxr_settled.restype, lib.hxr_settled.argtypes = None, [C.c_void_p, C.c_void_p, C.c_void_p, C.c_int, C.c_void_p, C.c_void_p]
     if lib.hxr_request_bytes() != REQUEST.itemsize or lib.hxr_target_bytes() != TARGET.itemsize:
         raise RuntimeError('hexo_replay was built from another version of src/replay.cpp')
     return lib
@@ -313,6 +314,14 @@ class Store:
         requests = np.empty(len(ply), REQUEST)
         requests['ply'], requests['game'], requests['symmetry'] = ply, self.games(ply), symmetry
         return requests
+
+    def settled(self, ply, nodes=64):
+        """[plies] 1 where the threat solver sees at once that the side to move wins by force before that ply, -1 where it loses,
+        else 0. `nodes` is the budget of a search that has as many `threat_nodes` (Tree::allowance in gumbel.cpp)."""
+        ply, out = np.ascontiguousarray(ply, np.int64), np.empty(len(ply), np.int8)
+        game, budget = self.games(ply), np.array([2*nodes, nodes, nodes], np.uint32)
+        native().hxr_settled(C.addressof(self.pointers), ply.ctypes.data, game.ctypes.data, len(ply), budget.ctypes.data, out.ctypes.data)
+        return out
 
     def tighten(self, ply, symmetry):
         """For the position before every ply one of the symmetries evaluators may draw it with, those that make the longer side
