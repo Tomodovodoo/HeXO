@@ -44,16 +44,22 @@ def canonical(moves):
     """(key, representative) of a position's class under the 12 hex symmetries about the origin. Per symmetry the
     image's turns as sorted stone tuples; key is the least of them as text 'q,r q,r|...' (turns joined by '|') and
     the representative is the image of `moves` under the first symmetry attaining it, in the play order of `moves`
-    (a legal order stays legal)."""
+    (a legal order stays legal). The latest results are kept, which suits the short lines of a book."""
     return _canonical(tuple(tuple(int(v) for v in m) for m in moves))
 
 
 @lru_cache(maxsize=1 << 16)
 def _canonical(moves):
-    images = [np.asarray(moves, np.int64).reshape(-1, 2) @ m for m in hexcrop.SYMMETRIES]
-    forms = [tuple(tuple(sorted(map(tuple, turn.tolist()))) for turn in turns(image)) for image in images]
-    k = min(range(len(forms)), key=forms.__getitem__)
-    return '|'.join(' '.join(f'{q},{r}' for q, r in turn) for turn in forms[k]), images[k].tolist()
+    return least_image(moves)
+
+
+def least_image(moves):
+    """`canonical` without keeping the result."""
+    images, end = np.asarray(moves, np.int64).reshape(-1, 2) @ hexcrop.SYMMETRIES, len(moves)-(len(moves) % 2 == 0)
+    stones = images[..., 0]*2**32+images[..., 1]    # numbers in the order of (q, r)
+    stones[:, 1:end] = np.sort(stones[:, 1:end].reshape(len(images), -1, 2)).reshape(len(images), -1)
+    image = images[min(range(len(images)), key=stones.tolist().__getitem__)].tolist()
+    return '|'.join(' '.join(f'{q},{r}' for q, r in sorted(turn)) for turn in turns(image)), image
 
 
 def parents(moves):

@@ -1245,8 +1245,9 @@ class BookStarts:
         self.load()
 
     def load_pool(self):
-        """Validate changed position data once, without model evaluation or importing outcome targets."""
-        from dense_openings import canonical
+        """Validate changed position data once, without model evaluation or importing outcome targets. A pool may hold tens
+        of thousands of positions, so their moves are kept as arrays."""
+        from dense_openings import least_image
         raw = self.pool.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
         if digest == self.pool_digest:
@@ -1269,9 +1270,9 @@ class BookStarts:
                     raise ValueError('Training starts must be nonterminal')
             finally:
                 game.close()
-            if canonical(moves)[0] != start['key']:
+            if least_image(moves)[0] != start['key']:
                 raise ValueError('Training start key does not match its canonical position')
-            nodes.setdefault(start['key'], dict(key=start['key'], moves=moves, depth=len(moves), status='training',
+            nodes.setdefault(start['key'], dict(key=start['key'], moves=np.array(moves, np.int16), depth=len(moves), status='training',
                                                 training_start=dict(source=start['source'], pool_sha256=digest)))
         self.pool_nodes, self.pool_digest = list(nodes.values()), digest
 
