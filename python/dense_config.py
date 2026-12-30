@@ -89,7 +89,7 @@ class ActorSettings:
     q_range_floor: float = .3    # least Q range of the completed-Q rescale, 0 to 2 (neural_search); 0 keeps mctx's
     puct: float = 1.8            # > 0: PUCT with this constant selects below the root (neural_search)
     urgency: float = .7          # PUCT's first-play reduction (neural_search)
-    threat_nodes: int = 64       # with tactics, what the threat solver may spend on a position (neural_search); 0 = no solver
+    threat_nodes: int = 64       # with tactics, the threat solver's nodes for each visit of a position (neural_search); 0 = no solver
     root_noise: float = 0.       # full searches' noise share of root sampling, [0, 1) (neural_search); 0 = prior
     root_noise_concentration: float = 0.  # 0: uniform noise; > 0: shaped Dirichlet noise of this total concentration
     # Full searches' root sampling temperature (dense_selfplay.root_temperature): root_temperature_early at ply 0,
@@ -379,7 +379,7 @@ class EvaluationSettings:
     gumbel_scale: float = 1.
     puct: float = 1.8             # > 0: PUCT with this constant selects below the root (neural_search)
     urgency: float = .7           # PUCT's first-play reduction (neural_search)
-    threat_nodes: int = 64        # with tactics, what the threat solver may spend on a position (neural_search); 0 = no solver
+    threat_nodes: int = 64        # with tactics, the threat solver's nodes for each visit of a position (neural_search); 0 = no solver
     anchor_every: int = 5         # the champion owes anchor_games more vs Seal per N checkpoints rated during its reign
     anchor_games: int = 100       # champion vs Seal, played before optional work; 0 = never
     anchor_session_games: int = 20  # most Seal anchor games before a pending trial gets its turn

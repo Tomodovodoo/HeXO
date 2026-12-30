@@ -512,7 +512,7 @@ struct Settings {
  bool round_barrier=false;     // halving rounds with fixed members that may have several simulations in flight (select_round)
  int round_overlap=0;          // a new halving round may start while at most this many root requests are pending (0: none)
  int in_flight=0;              // a search asks for no further evaluation while this many are pending (0: no limit)
- int threat_nodes=0;           // above 0, with tactics: the threat solver's budget for a position the search comes back to (study)
+ int threat_nodes=0;           // above 0, with tactics: the threat solver's budget for each visit of a position (due)
  bool solves()const {return tactics && threat_nodes;}
 };
 struct Tree : Settings {
@@ -1350,10 +1350,13 @@ struct Tree : Settings {
  hexo::threat::Solver& solver(){
   auto& kept=state->solver;if(!kept)kept=std::make_unique<hexo::threat::Solver>(Study::bits);return *kept;
  }
+ // How many times threat_nodes the solver may spend on a position now: as often as it was visited, once that is four times what
+ // it last had. 0 while the last answer will do.
+ int due(const Node& node)const {return node.n>=4*node.studied?std::clamp(node.n,1,1<<11):0;}
  // Asks the threat solver about the position `path` leads to, which nobody can win within this turn: who wins by fours, and
  // which actions stop the opponent from it.
  void study(Path& path,int times){
-  std::unique_ptr<hexo::threat::Solver> large;if(times>1)large=std::make_unique<hexo::threat::Solver>(12);
+  std::unique_ptr<hexo::threat::Solver> large;if(times>1)large=std::make_unique<hexo::threat::Solver>(times<128?12:15);
   auto& asked=large?*large:solver();
   asked.sync(path.history);path.report=asked.analyse(path.player,path.remaining,allowance(path,times));note(path,times);
  }
@@ -1407,18 +1410,21 @@ struct Tree : Settings {
   settle(node);
  }
  // A position goes to the solver when the search comes back to it, before it chooses a move there. Most are visited only once,
- // and what the solver finds narrows those moves or refutes the way there.
- void study_again(Path& path,Node& node){
+ // and what the solver finds narrows those moves or refutes the way there. It goes there again as its visits grow, so that the
+ // lines a choice rests on are searched for long wins: few of them turn up within the first budget.
+ void study_again(Path& path,Node& node,int times){
   path.legal=node.moves;path.player=node.player;path.remaining=node.remaining;
-  study(path,1);heed(path,node);path.report={};
-  if(graph && node.exact_winner>=0){learn(node);revise(node);}
+  study(path,times);
+  const bool news=path.report.verdict!=Found::unknown || path.report.threatened;
+  heed(path,node);path.report={};
+  if(graph && news && (times>1 || node.exact_winner>=0)){learn(node);revise(node);}   // moves with visits may have gone
  }
  // The root of a search deserves more: the budget of any other position for every fourth simulation, up to 64 times.
  int attention()const {return std::clamp(budget/4,1,64);}
  // An expanded root of an earlier search. Views below the game's position treat theirs like any other position.
  void study_root(){
-  const int times=shared && state->primary!=this?1:attention();
-  if(!root->expanded || root->studied>=times || root->exact_winner>=0 || board.winner>=0)return;
+  const int least=shared && state->primary!=this?1:attention(),times=std::max(due(*root),root->studied<least?least:0);
+  if(!root->expanded || !times || root->exact_winner>=0 || board.winner>=0)return;
   Path path;path.leaf=root.get();path.history=board.cells;
   capture(path);study(path,times);heed(path,*root);if(graph){learn(*root);revise(*root);}
  }
@@ -1487,8 +1493,8 @@ struct Tree : Settings {
   while(node->expanded && !(node==root.get() && node->blind)){
    if(graph && !shared)inherit_half_losses(*node);
    if(shared){current(*node);node->used=clock;}
-   if(solves() && !node->studied && node!=root.get() && node->exact_winner<0){
-    study_again(path,*node);
+   if(const int times=solves() && node!=root.get() && node->exact_winner<0?due(*node):0;times){
+    study_again(path,*node,times);
     if(node->exact_winner>=0)return finish(path,node->exact_winner==node->player?1:-1);
    }
    int chosen=-1;
@@ -1857,7 +1863,7 @@ HX_API int hxg_gumbel_scale(void* p,double scale){if(!(scale>=0 && std::isfinite
 // Selects below the root by PUCT with this constant (Tree::select_puct) from the next selection on; at 0, the default,
 // by the improved policy. `urgency` is PUCT's reduction for an action without a value.
 HX_API int hxg_puct(void* p,double constant){if(!(constant>=0 && std::isfinite(constant))){gumbel::error="Invalid PUCT constant";return 0;}static_cast<gumbel::Tree*>(p)->puct=constant;return 1;}
-// The threat solver's budget for a new leaf of a tree with tactics, in nodes (Tree::study); 0 for no solver.
+// The threat solver's budget for a position of a tree with tactics, in nodes a visit (Tree::due); 0 for no solver.
 HX_API int hxg_threat_nodes(void* p,double nodes){if(!(nodes>=0 && nodes<=1<<16)){gumbel::error="Invalid threat solver budget";return 0;}static_cast<gumbel::Tree*>(p)->threat_nodes=int(nodes);return 1;}
 // Writes the placements (q, r) that finish an open game of `count` stones which `winner` wins by fours within `plies` more
 // (Solver::line) to `out`, which holds as many, and returns how many there are: 0 when the threat solver finds no such line,
