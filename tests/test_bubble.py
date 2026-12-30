@@ -1,10 +1,12 @@
 import json
 import os
+import re
 import sys
 import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
 import bubble
@@ -31,6 +33,13 @@ class FakeProcesses:
         self.killed.append(pid)
         if pid not in self.stubborn or force:
             self.live.discard(pid)
+
+
+class PackageTests(unittest.TestCase):
+    def test_the_package_lists_every_module(self):
+        root = Path(__file__).resolve().parents[1]
+        modules = (root / 'pyproject.toml').read_text(encoding='utf-8').split('py-modules = [')[1].split(']')[0]
+        self.assertEqual(sorted(re.findall(r'"(\w+)"', modules)), sorted(p.stem for p in (root / 'python').glob('*.py')))
 
 
 class CommandTests(unittest.TestCase):
@@ -110,6 +119,51 @@ class ModelTests(unittest.TestCase):
         self.assertEqual((target / 'ema.pt').read_bytes(), b'weights')
         self.assertTrue((target / 'manifest.json').exists())
         self.assertEqual([p.name for p in (self.run / 'checkpoints').iterdir()], ['play'])
+
+    def download_beside_another(self, errors, raises=None):
+        """Download a synthetic release whose named assets raise `errors`, next to another process's staging folder.
+        `raises` is the expected error type and message. Only the other folder and any install may remain."""
+        other = self.run / 'checkpoints' / 'download.other'
+        other.mkdir(parents=True)
+        (other / 'ema.pt').write_bytes(b'other')
+
+        def fetch(url):
+            name = url.rsplit('/', 1)[-1]
+            if name in errors:
+                raise errors[name]
+            return name.encode(), 'https://github.com/Tomodovodoo/HeXO/releases/tag/bubble-125000'
+        target = None
+        if raises is None:
+            target = bubble.download(self.run, fetch)
+        else:
+            with self.assertRaisesRegex(*raises):
+                bubble.download(self.run, fetch)
+        self.assertEqual(sorted(p.name for p in (self.run / 'checkpoints').iterdir()),
+                         ['download.other'] if target is None else ['download.other', 'play'])
+        self.assertEqual([p.name for p in other.iterdir()], ['ema.pt'])
+        self.assertEqual((other / 'ema.pt').read_bytes(), b'other')
+        self.assertEqual((self.run / 'champion.json').exists(), target is not None)
+        return target
+
+    def test_download_removes_only_its_staging_after_success(self):
+        target = self.download_beside_another({})
+        self.assertEqual((target / 'ema.pt').read_bytes(), b'ema.pt')
+        self.assertEqual((target / 'manifest.json').read_bytes(), b'manifest.json')
+
+    def test_download_installs_without_an_optional_manifest(self):
+        target = self.download_beside_another({'manifest.json': HTTPError('manifest.json', 404, 'Not Found', None, None)})
+        self.assertEqual([p.name for p in target.iterdir()], ['ema.pt'])
+        self.assertEqual((target / 'ema.pt').read_bytes(), b'ema.pt')
+
+    def test_download_removes_staging_when_the_weights_fail(self):
+        self.download_beside_another({'ema.pt': URLError('weights offline')}, (URLError, 'weights offline'))
+
+    def test_download_removes_staging_when_the_manifest_connection_fails(self):
+        self.download_beside_another({'manifest.json': URLError('manifest offline')}, (URLError, 'manifest offline'))
+
+    def test_download_removes_staging_when_the_run_is_locked(self):
+        with bubble.Launcher(self.run).locked():
+            self.download_beside_another({}, (RuntimeError, 'another start or stop is in progress'))
 
 
 class MembersTests(unittest.TestCase):

@@ -393,6 +393,18 @@ export class Proofs {
   }
 }
 
+/** How the game that `proof` decides goes on after the turn `moves` of `history` (python/play.py TurnSearch.rest): the line
+ * saved for that position when it reaches six in a row, else the threat solver's. */
+export function continuation(native, history, moves, proof, known) {
+  const after = [...history, ...moves], saved = known?.known(after);
+  let pv = saved?.winner === proof.winner ? saved.pv : [];
+  if (native.game(after).winner < 0 && !Number.isFinite(lineLength(after, proof.winner, pv))) {
+    const found = native.forcedLine(after, proof.winner, proof.plies - moves.length);
+    if (found.length) pv = found.map(([q, r], i) => [q, r, sideAt(after.length + i), i + 1]);
+  }
+  return shifted(pv, moves.length);
+}
+
 /** The turn the table `known` gives at `history` without a search (python/play.py answered): when it proves a win for
  * the side to move whose line holds the rest of the turn, its stones, value 1, the winning stone as the only top row,
  * the proof and the line; else null. */

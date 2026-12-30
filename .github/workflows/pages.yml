@@ -31,8 +31,6 @@ jobs:
           "$RUNNER_TEMP/emsdk/emsdk" install 6.0.10
           "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.10
       - run: python tools/build_web.py ort model shrimp six --emxx "$RUNNER_TEMP/emsdk/upstream/emscripten/em++"
-        env:
-          GH_TOKEN: ${{ github.token }}
       # Seal has no licence of its own, and the Strix network is hosted with its author's permission. The site serves
       # them only while the repository variables say so; a local build (`python tools/build_web.py seal strix-network`)
       # always makes them.

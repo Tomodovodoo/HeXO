@@ -36,6 +36,8 @@ The native tests outside Python:
 ```sh
 c++ -std=c++20 -O2 tests/tt_injection.cpp -o build/tt_injection && build/tt_injection
 c++ -std=c++20 -O2 tests/gumbel.cpp -o build/gumbel_test && build/gumbel_test
+c++ -std=c++20 -O2 tests/threat_solver.cpp -o build/threat_solver && build/threat_solver 1 60
+c++ -std=c++20 -O2 tests/threat_search.cpp -o build/threat_search && build/threat_search 1 24
 cargo test --release --manifest-path tools/tactical/Cargo.toml
 ```
 
@@ -43,7 +45,7 @@ cargo test --release --manifest-path tools/tactical/Cargo.toml
 
 | Workflow | Job | Pull requests | Manual dispatch |
 | --- | --- | --- | --- |
-| Native rules (`native.yml`) | `rules` | `tt_injection.cpp`, `gumbel.cpp`, the Rust solver tests, and `NativeRules` plus `test_leaf_tactics` against the profile-guided build | same |
+| Native rules (`native.yml`) | `rules` | `tt_injection.cpp`, `gumbel.cpp`, `threat_solver.cpp`, `threat_search.cpp`, the Rust solver tests, and `NativeRules` plus `test_leaf_tactics` against the profile-guided build | same |
 | Contracts (`contracts.yml`) | `contracts` | fast tier of every Python module except `test_web_*` | every test of those modules |
 | Browser engine (`web.yml`) | `parity` | fast tier of `test_web_*`, with Seal built | every test of those modules |
 
@@ -96,12 +98,15 @@ The code is still in `python/legacy/`. `tests/benchmark_policy.py`, `benchmark_r
 | `test_dense_solver.Scheduler` | 16 (1 slow) | Nonblocking fixed budgets, allocation from measured leads, late verdicts, pool abort | 2.2 | 8.9 | match batches at 2048 nodes | tactical_proof Gate | keep; seeded match equality between modes slow |
 | `test_dense_solver.Determinism` | 1 (slow) | Seeded self-play shards repeat across runs and solver backends | 0.0 | 6.1 | three self-play runs | actor_determinism | slow |
 | `test_dense_solver.ProvenTargets` | 5 | Proven rows get the right labels and learner targets | 0.1 | 0.0 | - | - | keep |
+| `test_dense_solver.ThreatNodes` | 4 | The solver in the tree wins and labels self-play games, ends them, stays out of solver-free ones and decides a match | 0.9 | 0.0 | tiny-model games | threat_search.cpp (the proofs themselves) | keep |
 | `test_dense_solver.Protocol` | 3 | Solver settings validation | 0.0 | 0.0 | - | - | keep |
 | `test_engine.NativeRules` | 11 | Native rules match the Python reference: radius, turn phase, axes, first-stone wins, overlines, make/unmake, TT hints, root admission | 1.6 | 0.0 | 6 axes of short searches | tt_injection.cpp (line storage, hints) | keep |
 | `test_forcing_material.ForcingMaterial` | 4 | Live-window counts and the gate level the solver budget follows | 0.0 | 0.0 | - | - | keep |
 | `test_isolated_tactics.Isolation` | 19 | Solver child process: reuse, hard kill at the deadline, abort, cancel, memory cap, size limits | 6.0 | 0.0 | a Python child per test, 0.1 to 0.3 s sleeps, 512 MB allocations | tactical_proof isolated cancel | keep |
 | `test_leaf_tactics.LeafTactics` | 5 | Depth-1 search finds forced wins and avoids forced losses on development positions, checked by the reference | 3.0 | 0.0 | 1 s searches | tt_injection.cpp development positions | keep |
 | `test_neural_search.NeuralTree` | 40 | Native Gumbel tree: uniform and shaped noise, root temperature, Q floor, choice, exact wins and losses, proof install, reuse, cache keys, batching, deadlines, input checks | 3.7 | 0.0 | 8 to 128 uniform-evaluator simulations | gumbel.cpp (shared turn node, shortest win, round barrier) | keep; legal-count pins rewritten (#458) |
+| `test_turn_search.TurnSearchTests` | 10 | The search of whole turns: its rungs, clock and cap, wins at once and by force, the threat solver's answers, blocks, lost positions, the only move | 2.5 | 0.0 | 500 to 3000 simulations of a made-up network, 0.6 s clocks | test_play.GameGraphs (the page's use of it) | keep |
+| `test_neural_search.ThreatSolver` | 9 | Proven positions are played out, a question about one position finds the win or what stops it, a won root needs no evaluation, a threat narrows the search, a turn that stops two wins with a stone for each is not passed over, a forced line plays a win out, the budget is checked | 8 | 0.0 | 8 to 256 uniform-evaluator simulations | threat_search.cpp | keep |
 | `test_neural_search.SharedGraph` | 25 | Shared game graph across views: archive, reconvergence, credits, eviction, proofs reaching earlier roots, PV recheck | 6.7 | 0.0 | one 2048-simulation search | gumbel.cpp archive and eviction blocks | keep |
 | `test_neural_search.HybridScheduler` | 43 | SearchPool and InferenceService: batching, coalescing, retargeting, cancellation, watermarks, fenced teardown, GPU launcher overlap, supply clocks | 6.1 | 0.0 | service threads with condition waits | - | keep |
 | `test_neural_search.NativeProofs` | 38 (1 slow) | Proof loop over the real solver: admission, scope closing, facts, shared workers, parked workers, owner budget, cancellation, verified certificates | 7.1 | 3.1 | real solver, condition waits | Rust token tests | keep; the 1.5 s owner-budget load comparison is slow; slice pin rewritten (#458) |
@@ -121,7 +126,7 @@ The code is still in `python/legacy/`. `tests/benchmark_policy.py`, `benchmark_r
 | `test_dense.HexcropTests` | 13 | Crop encoding: planes, actions and cells match the engine's legal moves; native, Python and packed paths agree | 3.4 | 0.0 | about 100 replayed positions, 12 symmetries | - | keep |
 | `test_dense.HexNetTests` | 20 | HexNet forward, losses, norms, line convolutions and save/load match reference maths; old checkpoints load | 1.7 | 0.0 | pure-Python line reference | - | keep |
 | `test_dense.FusedCudaTests` | 8 | Fused CUDA kernels and the actor graph runner match the reference within bf16 tolerance | 0.0 | 0.0 | GPU only (HEXO_TEST_CUDA=1) | - | keep, explicit GPU run |
-| `test_dense.DenseConfigTests` | 21 | Settings parse, override, validate and reach actor workers; hybrid actors without the solver build drop proof workers; old configs resume with the same defaults; a run is created from the command line | 1.0 | 0.0 | one subprocess, one HTTP server | - | keep; the learner speed tile is checked in page source |
+| `test_dense.DenseConfigTests` | 21 | Settings parse, override, validate and reach actor workers; old configs resume with the same defaults, renamed settings and without retired ones; a run is created from the command line | 1.0 | 0.0 | one subprocess, one HTTP server | - | keep; the learner speed tile is checked in page source |
 | `test_dense.DenseDataTests` | 34 (1 slow) | Shards write, read and reject tampering; value, outcome, calibration and policy targets; replay window, regret priority and surprise weighting; render workers | 11.5 | 4.4 | spawned render workers | - | keep; spawned-children check slow |
 | `test_dense.WindowMemoryTests` | 8 | Replay window index and policy memory-map cache are correct, shared between processes and pruned | 1.2 | 0.0 | synthetic runs | - | keep |
 | `test_dense.CheapRowTests` | 10 | cheap_row_fraction drops only ordinary cheap rows, consistently in learner, render workers and bench tool | 5.0 | 0.0 | two exports | - | keep |
@@ -129,12 +134,11 @@ The code is still in `python/legacy/`. `tests/benchmark_policy.py`, `benchmark_r
 | `test_dense.MaskedFutureLearnerTests` | 2 | Switching future_target on resume keeps step, optimizer and model state | 2.0 | 0.0 | three exports per test | LearnerPipelineTests | keep |
 | `test_dense.ValidationSourceTests` | 28 (1 slow) | Per-source validation subsets, which drop a shard that disappears; export reports per-source metrics, curves and regret; EMA recalibration; VRAM cap | 6.2 | 6.5 | Learner.export | - | keep; full-count EMA recalibration slow |
 | `test_dense.EvaluatorSearchTests` | 12 | Match games finish legally and propagate failures; evaluator logits equal a model forward | 0.5 | 0.0 | tiny-model searches | - | keep |
-| `test_dense.EngineTests` | 70 | Actor engines produce legal, labelled rows; pause, fence, retire and failure without leaks; solver proofs label rows; game forks pick and record their move | 14.1 | 0.0 | hybrid self-play with a tiny model | - | keep |
+| `test_dense.EngineTests` | 73 | Actor engines produce legal, labelled rows; pause, fence, retire and failure without leaks; solver proofs label rows; game forks pick and record their move | 14.1 | 0.0 | hybrid self-play with a tiny model | - | keep |
 | `test_dense.YieldTests` | 17 | The actor pause gate follows learner heartbeats on a fake clock; phase tokens are acknowledged after a drain | 0.1 | 0.0 | - | - | keep |
 | `test_dense.LearnerPipelineTests` | 6 (1 slow) | Muon/AdamW split covers every parameter; both train on CPU and reset on a kind change; a seed checkpoint starts its raw weights at its EMA; a resumed learner keeps its weights, optimizer, EMA and learning rate when another checkpoint leads the league | 4.8 | 39.3 | exports; the slow test runs dense_learn.py | MaskedFutureLearnerTests | keep |
 | `test_dense.PhaseTests` | 13 | Backlog and pacing base; phased training; the learner waits for every actor's acknowledgement | 2.0 | 0.0 | exports, dense_learn.main in process | CheapRowTests rebase | keep |
 | `test_dense.ActorModelTests` | 7 | The model pointer resolves; workers switch checkpoints between games and play forks next; hybrid workers publish rows the learner reads | 4.7 | 0.0 | hybrid workers, 6 games | EngineTests | keep |
-| `test_dense.ProofSizerTests` | 9 | The actor's proof pool shrinks while inference starves whatever the machine reads, grows only when inference is fed with queued rows, within floor, pool and thresholds; quick reversals double the hold | 0.0 | 0.0 | - | - | keep |
 | `test_dense.PacerTests` | 3 | Evaluator busy and share pacing on fake clocks | 0.0 | 0.0 | - | - | keep |
 | `test_dense.PosteriorTests` | 9 | Rating posterior: direct and pooled evidence, sweeps, value of information | 0.0 | 0.0 | 128-sample posteriors | - | keep |
 | `test_dense.OpponentSchedulerTests` | 8 | Report reload, payoff matrix, panel and veto, PFSP weights, opponent plies masked from training | 0.6 | 0.0 | one 4-game engine run | - | keep |
@@ -163,6 +167,7 @@ The code is still in `python/legacy/`. `tests/benchmark_policy.py`, `benchmark_r
 | `test_dashboard.ExternalRatings` | 2 | External Elo follows the reference rating and checks saved report hashes | 0.1 | 0.0 | - | test_dense external rating | keep |
 | `test_dashboard.EvaluationBinding` | 1 | An evaluation binds to the latest model.nnue on the legacy run page | 0.0 | 0.0 | - | - | keep |
 | `test_dashboard.OpeningBookPages` | 12 | Book API: stats, prefix matching, paging, sort and filters, cache invalidation, DAG, validation | 6.6 | 0.0 | HTTP server per test | - | keep |
+| `test_elo_history.EloHistory` | 2 | The fit behind the Elo curve finds known strengths; the committed chart, banner and table are those of the committed data | 0.1 | 0.0 | - | - | keep |
 | `test_engine_setup.Recipes` | 18 | One-click Six, Strix, Shrimp and Seal setups from recorded downloads: hashes, layout, registry, fallbacks, locking | 1.0 | 0.0 | a subprocess | play Registry | keep |
 | `test_engine_setup.Pieces` | 4 | Six member, unsafe archive paths, source trees, wheel tags, job progress | 0.0 | 0.0 | - | - | keep |
 | `test_engine_setup.Http` | 1 | /setup lists and starts setups and rejects unknown engines | 0.5 | 0.0 | HTTP server | - | keep |
@@ -226,7 +231,7 @@ The code is still in `python/legacy/`. `tests/benchmark_policy.py`, `benchmark_r
 | `test_web_engine.Overlay` | 2 | Candidate ranking and the proven-line display | 0.1 | 0.0 | - | - | keep |
 | `test_web_engine.BrowserProofs` | 16 | The browser proof table, storage and replay match play.Proofs and verified certificates | 4.1 | 0.0 | native solves | web_tactical parity | keep |
 | `test_web_engine.Loading` | 16 | Load stages, watchdogs and the GPU, WASM and one-thread fallbacks | 0.0 | 0.0 | fake workers | - | keep |
-| `test_web_engine.Bundle` | 66 | The browser bundle: hybrid scheduler turns, native owner, proof frontier, sessions, matches, clocks and per-leaf search parity with the native library | 27.3 | 15.0 | node per test, wasm searches | play TurnTrees, web_tactical | keep; parity uses a small network, one position of each kind in the fast tier (#457) |
+| `test_web_engine.Bundle` | 74 | The browser bundle: hybrid scheduler turns, native owner, proof frontier, sessions, matches, clocks, per-leaf search parity with the native library, the weights and cells that the WebGPU shaders read | 27.3 | 15.0 | node per test, wasm searches | play TurnTrees, web_tactical | keep; parity uses a small network, one position of each kind in the fast tier (#457) |
 | `test_web_seal.WebSealParity` | 3 | Both Seal backends play legal turns, take the immediate win and enforce the range | 0.0 | 0.0 | needs Seal; 11 positions at 1 s | - | keep (CI builds Seal) |
 | `test_web_shrimp.Export` | 2 (slow) | The Shrimp ONNX graph matches the evaluator forward; profile constants | 0.0 | 2.9 | ONNX export | - | slow |
 | `test_web_shrimp.Presets` | 1 | Browser Shrimp presets equal engines.json | 0.1 | 0.0 | - | - | keep |

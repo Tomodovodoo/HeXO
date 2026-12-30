@@ -794,8 +794,9 @@ class RestartActorTests(unittest.TestCase):
         self.assertIsNone(dense_selfplay.Restarts(self.run, 1., 10).draw(np.random.default_rng(0)))
 
     def test_restart_game_replays_the_prefix_without_rows(self):
+        # Without the threat solver, which proves nearly every position of this game: proven ones have no policy to train on.
         settings = replace(dense_config.ActorSettings(), full_sims=4, cheap_sims=2, root_samples=2, max_plies=12,
-                           full_fraction=.5, opening_random_plies=3., leaf_batch=64)
+                           full_fraction=.5, opening_random_plies=3., leaf_batch=64, threat_nodes=0)
         model = tiny_model()
         games = [dense_selfplay.SelfPlayGame([model, model], settings, 7, restart=(self.buffer[0], PREFIX)),
                  dense_selfplay.SelfPlayGame([model, model], settings, 8)]

@@ -10,7 +10,7 @@ const playerAt = ply => ply === 0 ? 0 : ((ply - 1 >> 1) + 1) % 2;
 
 export class OfflineSession {
   static async create(analysis) {
-    return new OfflineSession(new Native(await createModule()), analysis);
+    return new OfflineSession(await Native.load(createModule), analysis);
   }
 
   /** `analysis` is the analysis entry the page shows ({engine, preset, budget}). */

@@ -218,7 +218,8 @@ def precision_stage(report, model, histories, args):
 def search_stage(report, model, histories, args):
     evaluator = hexnet.DenseEvaluator(model, device='cuda')
     actor = dense_config.ActorSettings()
-    searches = [NeuralSearch(evaluator, evaluator.model_version, history=h, seed=i, tactics=actor.tactics)
+    searches = [NeuralSearch(evaluator, evaluator.model_version, history=h, seed=i, tactics=actor.tactics,
+                             **dense_config.search_options(actor))
                 for i, h in enumerate(histories[:args.trees])]
     coordinator = SearchCoordinator(evaluator, evaluator.model_version, EvaluationCache(actor.cache_positions))
     batches = unique = largest = placements = 0

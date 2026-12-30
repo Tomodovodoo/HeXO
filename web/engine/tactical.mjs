@@ -112,9 +112,10 @@ function checkBudgets(ms, nodes, idtt_nodes, depth, attacker, table_mb) {
   }
 }
 
-/** Load the solver from a URL string, Response, ArrayBuffer (or view) or WebAssembly.Module. */
+/** Load the solver from any compile() input or its [module, digest] result.
+ * The latter keeps the same build hash when sharing a module across workers. */
 export async function loadTactical(source) {
-  const [module, buildHash] = await compile(source);
+  const [module, buildHash] = Array.isArray(source) ? source : await compile(source);
   const state = {};
   const shim = wasi(state);
   const imports = { wasi_snapshot_preview1: {} };

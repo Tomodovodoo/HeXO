@@ -1114,12 +1114,16 @@ class GameGraphs(unittest.TestCase):
     def graph(self, line):
         return self.engines.graphs[('seat', line)][1]
 
-    def test_small_work_budgets_admit_descendant_views_without_extra_sims(self):
+    def test_a_search_compares_moves_at_its_root_until_it_is_wide(self):
+        """Each root gets exactly its simulations: all at the root itself while no root asks for more than
+        its device's FOCUSED['most'], beyond that partly at the positions below it."""
         import play
         from hybrid_scheduler import SearchPool
         from neural_search import GameGraph
         bubble = self.engines.bubble(None)
-        for budgets, candidates in (((16,), (8,)), ((64,), (16,)), ((16, 64), (8, 8))):
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=32)))
+        for budgets, candidates, wide in (((16,), (8,), False), ((32, 4), (8, 4), False), ((64,), (16,), True),
+                                          ((16, 64), (8, 8), True)):
             with self.subTest(budgets=budgets):
                 graphs = [GameGraph(bubble.evaluator, bubble.sha256, [(0, 0), (1, 1), (3, 0)], seed=i)
                           for i in range(len(budgets))]
@@ -1137,12 +1141,67 @@ class GameGraphs(unittest.TestCase):
                     self.assertEqual(sampled, list(candidates))
                     for budget, measured in zip(budgets, stats):
                         self.assertEqual(measured['completed'], budget)
-                        self.assertGreater(measured['created'], 1)
-                        self.assertGreater(measured['depth'], 0)
-                        self.assertLess(measured['root_completed'], budget)
+                        self.assertEqual(measured['created'] > 1, wide)
+                        self.assertEqual(measured['depth'] > 0, wide)
+                        self.assertEqual(measured['root_completed'] < budget, wide)
                 finally:
                     for graph in graphs:
                         graph.close()
+
+    def wide(self, history, watch=lambda n: None, live=None, **options):
+        """An evaluation of `history` with more simulations a stone than FOCUSED['most']."""
+        return self.engines.evaluate(dict(kind='bubble', path=Path(RUN.name)), '', dict(simulations=1200, solver_nodes=0),
+                                     history, watch, live=live, **options)
+
+    def test_a_seat_lets_whole_turns_compete_for_a_wide_budget(self):
+        import play
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=1024)))
+        glimpses = []
+        found, _, _ = self.wide([(0, 0)], live=glimpses.append, line='seat')
+        self.assertEqual(self.seen, [])    # no search a stone
+        first, second = found['moves']
+        self.assertEqual(found['top'][0][:2], first)
+        [later] = found['later']
+        self.assertEqual((later['history'], later['moves'], later['top'][0][:2]), ([(0, 0), tuple(first)], [second], second))
+        self.assertAlmostEqual(found['top'][0][3], found['value'], places=3)
+        self.assertGreaterEqual(found['actual_completed'], 2400)
+        self.assertTrue(glimpses and all(0 <= g['value'] <= 1 and g['top'] for g in glimpses))
+        self.wide([(0, 0)], game='board')    # the analysis board searches its game graph a stone at a time
+        self.assertEqual(len(self.seen), 2)
+
+    def test_a_search_of_whole_turns_can_be_held_and_cancelled(self):
+        import play
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=1024)))
+        rows = []
+
+        def hold(count):
+            rows.append(count)
+            return 4 < len(rows) <= 12
+
+        found, _, _ = self.wide([(0, 0)], watch=hold, line='seat')
+        self.assertEqual(len(found['moves']), 2)
+        self.assertGreater(len(rows), 12)
+
+        def cancel(count):
+            raise Cancelled()
+
+        with self.assertRaises(Cancelled):
+            self.wide([(0, 0)], watch=cancel, line='seat')
+        found, _, _ = self.wide([(0, 0), (1, 1), (3, 0)], line='seat')    # the graphs go on, in any game
+        self.assertEqual((len(found['moves']), self.seen), (2, []))
+
+    def test_a_search_of_whole_turns_shows_the_win_it_finds(self):
+        import play
+        self.enterContext(unittest.mock.patch.dict(play.FOCUSED, most=dict(cpu=1024)))
+        # X makes two open fours out of two threes; O can block one of them.
+        history = [(0, 0), (-5, 3), (6, -2), (1, 0), (2, 0), (-5, 8), (6, 4), (0, 5), (1, 5), (8, 1), (-3, -4), (2, 5), (-8, 1),
+                   (4, -6), (7, -7)]
+        found, _, _ = self.wide(history, line='seat')
+        self.assertEqual((found['value'], found['proof']['winner'], found['proof']['plies'], self.seen), (1., 0, 6, []))
+        self.assertEqual({r for _, r in found['moves']}, {0, 5})
+        game = Game([*history, *(tuple(p[:2]) for p in found['pv'])])
+        self.addCleanup(game.close)
+        self.assertEqual((game.winner, len(found['pv'])), (0, 6))
 
     def test_defender_proof_uses_refuted_graph_edges_propagates_and_reloads(self):
         from play import evaluate, solve, Proofs
@@ -1853,6 +1912,116 @@ class Matches(unittest.TestCase):
         self.assertEqual([(p['engine'], p['name'], p['source']['kind']) for p in self.session.match['players']],
                          [('drip:Drip', 'Drip', 'drip'), ('drip:Other', 'Other', 'drip')])
         self.assertEqual(self.session.entries['drip:Drip']['badge'], 'drip')
+
+    def failing_engines(self):
+        """Fake engines whose every turn fails, which leaves the batch's first game unfinished."""
+        engines = FakeEngines()
+        engines.evaluate = engines.turn = unittest.mock.Mock(side_effect=ValueError('stopped here'))
+        return engines
+
+    def stop_batch(self, session):
+        wait(lambda: session.match['completed'] or session.match['error'])
+        session.stop_match()
+        wait(lambda: not session.match_worker.is_alive())
+
+    def stopped_batch(self, registry, players, output):
+        """Start a batch and stop it during game 1; returns the entry its first turn was asked of."""
+        engines = self.failing_engines()
+        session = Session(dict(registry), engines, Evaluations())
+        self.addCleanup(session.close)
+        session.start_match(players, output=output, max_placements=5)
+        self.stop_batch(session)
+        return engines.turn.call_args_list[0].args[0]
+
+    def resumed_batch(self, registry, engines, output):
+        """The batch resumed in a new player through POST /match, as `bubble.py match --resume` does, then stopped."""
+        session = Session(dict(registry), engines, Evaluations())
+        self.addCleanup(session.close)
+        server = ThreadingHTTPServer(('127.0.0.1', 0), type('H', (Handler,), dict(session=session)))
+        threading.Thread(target=server.serve_forever, args=(.01,), daemon=True).start()
+        try:
+            request = Request(f'http://127.0.0.1:{server.server_port}/match',
+                              json.dumps(dict(action='resume', batch=str(output))).encode(),
+                              {'Content-Type': 'application/json'})
+            with urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.stop_batch(session)
+        return session
+
+    def test_a_resumed_batch_keeps_the_saved_q_range_floor(self):
+        flat = entries()['bubble:fake'] | dict(id='bubble:flat', name='flat')
+        for number, saved in enumerate((.5, .1 + .2, 2., 0, 0., None)):
+            with self.subTest(saved=saved):
+                output = self.output / str(number)
+                floor = {} if saved is None else dict(q_range_floor=saved)
+                before = self.stopped_batch(entries() | {'bubble:flat': flat | floor}, ['Drip', 'bubble:flat'], output)
+                summary = json.loads((output / 'summary.json').read_text(encoding='utf-8'))
+                self.assertEqual(summary['players'][1]['source'].get('q_range_floor'), saved)
+                # The catalogue now offers another floor under the same id; the batch keeps its own.
+                engines = self.failing_engines()
+                session = self.resumed_batch(entries() | {'bubble:flat': flat | dict(q_range_floor=1.)}, engines, output)
+                after = engines.turn.call_args_list[0].args[0]
+                self.assertEqual(after.get('q_range_floor', 0.), saved or 0.)
+                self.assertEqual(search_key('ab', after), search_key('ab', before))
+                config = session.timed_config(session.match['players'][1])
+                self.assertEqual(config['search']['q_range_floor'], saved or 0.)
+
+    def test_a_resumed_batch_keeps_floored_and_plain_seats_apart(self):
+        plain = entries()['bubble:fake']
+        registry = entries() | {'bubble:flat': plain | dict(id='bubble:flat', name='flat', q_range_floor=.5)}
+        self.stopped_batch(registry, ['bubble:fake', 'bubble:flat'], self.output)
+        session = self.resumed_batch(registry, self.failing_engines(), self.output)
+        floors = [session.timed_config(p)['search']['q_range_floor'] for p in session.match['players']]
+        self.assertEqual(floors, [0., .5])
+
+    def test_a_resumed_batch_keeps_two_bubble_checkpoints(self):
+        self.stopped_batch(entries(), ['bubble:fake@1', 'bubble:fake@2'], self.output)
+        session = self.resumed_batch(entries(), FakeEngines(), self.output)
+        models = [Path(session.timed_config(p)['model']).parent.name for p in session.match['players']]
+        self.assertEqual(models, ['000001', '000002'])
+
+    def test_resume_answers_when_analysis_uses_another_checkpoint(self):
+        self.stopped_batch(entries(), ['Drip', 'bubble:fake@1'], self.output)
+        session = self.resumed_batch(entries(), self.failing_engines(), self.output)   # today: HTTPError 400
+        self.assertEqual(session.state()['analysis']['checkpoint'], 'main/000002')
+
+    def test_a_resumed_batch_keeps_each_seats_network(self):
+        folder = Path(self.directory.name)
+        binary = folder / 'sixengine.exe'
+        networks = {name: folder / f'{name}.onnx' for name in ('gen-0002', 'gen-0001')}
+        for path in (binary, *networks.values()):
+            path.write_bytes(path.name.encode())
+        shared = dict(checkpoints=list(networks), networks=networks)
+        registry = {'drip:Drip': entries()['drip:Drip'],
+                    'six:Six': dict(shared, id='six:Six', name='Six', kind='six', presets=PRESETS['six'], cwd=folder,
+                                    mirrored=True, libraries=[], command=[str(binary), '--cpu']),
+                    'strix:Strix': dict(shared, id='strix:Strix', name='Strix', kind='strix', presets=PRESETS['strix'])}
+        first, second = 'gen-0001', 'gen-0002'   # after game 1's opening stone the second player moves
+        with self.subTest(kind='six'), unittest.mock.patch('six_engine.SixEngine') as engine:
+            self.stopped_batch(registry, [f'six@{first}', f'six@{second}'], self.output / 'six')
+            engine.return_value.info = {}
+            engine.return_value.side_effect = lambda game, *a, **kw: legal_turn([c[:2] for c in game.cells])
+            saved = json.loads((self.output / 'six/summary.json').read_text(encoding='utf-8'))['players']
+            moved = registry | {'six:Six': registry['six:Six'] | dict(networks={n: folder / 'other.onnx' for n in networks})}
+            session = self.resumed_batch(moved, Engines('cpu'), self.output / 'six')
+            self.assertIsNone(session.match['error'])
+            commands = [[str(binary), '--net', str(networks[name]), '--cpu'] for name in (first, second)]
+            self.assertEqual([call.args[0] for call in engine.call_args_list], commands[::-1])
+            self.assertEqual([session.timed_config(p)['command'] for p in session.match['players']], commands)
+            after = json.loads((self.output / 'six/summary.json').read_text(encoding='utf-8'))['players']
+            self.assertEqual(after, saved)
+        with self.subTest(kind='strix'), unittest.mock.patch('play.SearchChild') as child:
+            self.stopped_batch(registry, [f'strix@{first}', f'strix@{second}'], self.output / 'strix')
+            process, lines = child.return_value.process, child.return_value.lines
+            process.poll.return_value = None
+            requests = lambda: [json.loads(call.args[0]) for call in process.stdin.write.call_args_list]
+            lines.get.side_effect = lambda **kw: json.dumps(dict(moves=legal_turn(list(map(tuple, requests()[-1]['history'])))))
+            session = self.resumed_batch(registry, Engines('cpu'), self.output / 'strix')
+            self.assertIsNone(session.match['error'])
+            self.assertEqual([r['model'] for r in requests()[:2]], [str(networks[second]), str(networks[first])])
 
     def test_resume_rejects_a_changed_tactical_solver(self):
         self.session.start_match(['bubble:2@quick', 'Other'], output=self.output, max_placements=3)
@@ -2575,6 +2744,34 @@ class TurnTrees(unittest.TestCase):
         self.assertEqual(found['pv'], [[*m, 1, i + 1] for i, m in enumerate(found['moves'])])
         self.assertGreater(found['proof']['plies'], 0)
 
+    def test_a_win_by_fours_shows_how_the_game_ends(self):
+        import play
+        from neural_search import GameGraph
+        from tests.test_leaf_tactics import REFUTED
+        bubble = self.bubble()
+        for before, blunder in REFUTED:
+            history = [*before, *blunder]
+            winner = play.player_at(len(history))
+            graph = GameGraph(bubble.evaluator, bubble.sha256, history, tactics=True, **play.FOCUSED['tree'])
+            self.addCleanup(graph.close)
+            turn = play.TurnSearch(bubble, bubble.evaluator, history, 256, play.solve(None, history, 0),
+                                   trees=lambda cells, simulations, network: (graph.at(cells) or graph, simulations))
+            try:
+                while request := turn.request():
+                    [result] = play.search(bubble, [request])
+                    turn.take(result)
+                found = turn.record()
+            finally:
+                turn.close()
+            with self.subTest(stones=len(history)):
+                self.assertEqual((found['proof']['winner'], [p[:2] for p in found['pv'][:2]]), (winner, found['moves']))
+                self.assertEqual([p[2:] for p in found['pv']],
+                                 [[play.player_at(len(history)+i), i+1] for i in range(len(found['pv']))])
+                self.assertLessEqual(len(found['pv']), found['proof']['plies'])
+                game = Game([*history, *(tuple(p[:2]) for p in found['pv'])])
+                self.assertEqual(game.winner, winner)
+                game.close()
+
     def test_a_proof_found_at_the_second_stone_counts_the_first(self):
         import numpy as np
         from play import TurnSearch, solve
@@ -2657,7 +2854,7 @@ class TurnTrees(unittest.TestCase):
     def test_the_supplied_losing_half_turn_is_proven_and_the_frontier_adds_proofs(self):
         import tactical_proof
         from types import SimpleNamespace
-        from play import evaluate, solve
+        from play import evaluate, FOCUSED, solve
         try:
             prover = tactical_proof.NativeTactics(package=tactical_proof.PACKAGE)
         except FileNotFoundError:
@@ -2665,7 +2862,8 @@ class TurnTrees(unittest.TestCase):
         history = [(0, 0), (4, 0), (7, 0), (-2, 0), (-1, 0), (1, 0), (6, 0), (5, 0), (-1, -1),
                    (-3, 1), (-1, 1), (-2, -1), (-4, 0), (-3, 0), (0, -1), (-2, -3), (-2, -2),
                    (-2, 1), (-2, -5), (-3, -1), (-1, -3), (-5, 1), (0, -4), (-4, 1), (-4, -1), (-5, -1)]
-        frontier = evaluate(self.bubble(), prover, history, 2048, 1, solved=solve(None, history, 0))
+        with unittest.mock.patch.dict('play.FOCUSED', tree=FOCUSED['tree'] | dict(threat_nodes=0)):   # it would prove the root first
+            frontier = evaluate(self.bubble(), prover, history, 2048, 1, solved=solve(None, history, 0))
         self.assertTrue(frontier['proofs'])
         self.assertTrue(all(f['history'][:len(history)] == [list(p) for p in history] for f in frontier['proofs']))
         self.assertGreater(frontier['actual_solver_nodes'], 0)
@@ -2674,7 +2872,6 @@ class TurnTrees(unittest.TestCase):
         self.assertGreater(found['proof']['plies'], 0)
         self.assertEqual(found['top'][0][:2], found['moves'][0])
         self.assertTrue(all(row[3:] == [0., -1] for row in found['top']))
-        self.assertGreater(found['actual_solver_nodes'], 0)
 
     def test_an_opponent_threat_does_not_prove_a_defensible_root_lost(self):
         import tactical_proof
@@ -2760,7 +2957,7 @@ class TurnTrees(unittest.TestCase):
 
     def test_regular_single_and_pooled_review_skip_preliminary_queries(self):
         from dense_solver import VERDICTS
-        from play import evaluate, evaluate_many
+        from play import evaluate, evaluate_many, FOCUSED
         asked = []
 
         class Prover:
@@ -2784,7 +2981,8 @@ class TurnTrees(unittest.TestCase):
         self.addCleanup(engines.close)
         budget = dict(simulations=512, solver_nodes=64)
         with unittest.mock.patch.object(tactical_proof, 'IsolatedTactics',
-                                        side_effect=AssertionError('ordinary play has no root-query process')):
+                                        side_effect=AssertionError('ordinary play has no root-query process')), \
+             unittest.mock.patch.dict('play.FOCUSED', tree=FOCUSED['tree'] | dict(threat_nodes=0)):   # or the tree proves it
             ordinary = engines.evaluate(dict(path=self.path), '', budget, OPEN_THREE, lambda n: None)[0]
             pooled = engines.evaluate_many(dict(path=self.path), '', budget, [OPEN_THREE], lambda n: None)[0][0]
             raw = engines.evaluate(dict(path=self.path), '', budget | dict(simulations=0), histories[0], lambda n: None)[0]
@@ -3153,7 +3351,7 @@ class Registry(unittest.TestCase):
         self.assertEqual(list(found), ['bubble:alpha', 'bubble:flat', 'drip:Drip'])
         self.assertNotIn('q_range_floor', found['bubble:alpha'])
         self.assertEqual(found['bubble:flat']['q_range_floor'], .5)
-        self.assertEqual([play.search_key('ab', e) for e in (found['bubble:alpha'], found['bubble:flat'])], ['ab~hybrid-frontier-v1', 'ab~q0.5~hybrid-frontier-v1'])
+        self.assertEqual([play.search_key('ab', e) for e in (found['bubble:alpha'], found['bubble:flat'])], ['ab~hybrid-frontier-v2', 'ab~q0.5~hybrid-frontier-v2'])
         self.assertNotEqual(*(play.search_key('ab', dict(q_range_floor=x)) for x in (.5000001, .5000002)))
         bubble = unittest.mock.Mock(sha256='ab'*32)
         with unittest.mock.patch('neural_search.GameGraph') as tree:
