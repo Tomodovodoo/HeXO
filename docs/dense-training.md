@@ -103,7 +103,7 @@ before ply 20, plies 20 through 59, and ply 60 onward. Unproven outcome error ha
 sample counts. Learner logs include the gradient norm before clipping, its clip scale, and weight decay.
 These use existing training and validation passes. A changing replay or newest-source panel is not a fixed
 comparison; snapshots identify its checkpoint. Lower policy error alone does not demonstrate stronger play.
-The run's internal Elo does not establish its strength against an external engine.
+The run's internal Elo does not establish its strength against an external engine. It also adds up lucky promotions: [elo-history.md](elo-history.md) has the networks of one run replayed against each other.
 
 ## Book, restart and fork starts
 
