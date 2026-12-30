@@ -111,12 +111,12 @@ struct Costs {
 // cancelled subscriber need not keep a tree alive.
 struct Batch {
  struct Snapshot {};
- // A position, drawn once and shared by every batch that holds it: `cells` is the crop a byte per cell (gumbel::draw)
- // and `index` each legal move's cell in it, -1 outside, in one allocation. The canvas is that of an engine that needs
- // common shapes, with the crop in its middle. Without one (height 0) the position is too wide to encode.
+ // A position, drawn once and shared by every batch that holds it: `cells` is the crop a byte per cell (gumbel::draw).
+ // The canvas is that of an engine that needs common shapes, with the crop in its middle. Without one (height 0) the
+ // position is too wide to encode.
  struct Row {
-  Crop crop;int height=0,width=0,remaining=0,moves=0,outside=0;
-  std::shared_ptr<int32_t[]> index;const uint8_t* cells=nullptr;std::shared_ptr<const gumbel::Moves> legal;
+  Crop crop;int height=0,width=0,remaining=0;
+  std::shared_ptr<uint8_t[]> cells;std::shared_ptr<const gumbel::Moves> legal;
   int top()const {return (height-crop.height)/2;}
   int left()const {return (width-crop.width)/2;}
  };
@@ -124,6 +124,7 @@ struct Batch {
  std::vector<feeding::PredictionPtr> predictions;                                 // by row, null until it is decoded
  std::vector<int64_t> offsets,actions;std::vector<double> logits,values;          // outputs() in contiguous arrays
  std::vector<Group> groups;std::vector<Strip> strips;bool sealed=false,mixed=false;
+ std::vector<float> decoding;                                                      // of decode_board
  Batch(void* const* trees,const int* requests,int count,int merge_cells,bool rectangular=false){
   if(count<1 || merge_cells<0)throw std::runtime_error("Invalid packed batch size");
   rows.reserve(count);
@@ -131,11 +132,8 @@ struct Batch {
    if(!trees[i])throw std::runtime_error("Missing leaf batch tree");
    auto leaf=gumbel::leaf(trees[i],requests[i]);auto& row=rows.emplace_back();if(!leaf.crop)continue;
    row.crop=*leaf.crop;std::tie(row.height,row.width)=canvas(row.crop,rectangular);
-   row.remaining=leaf.remaining;row.moves=int(leaf.moves->size());row.legal=std::move(leaf.moves);
-   const size_t cells=size_t(row.crop.height)*row.crop.width;
-   row.index.reset(new int32_t[row.moves+(cells+3)/4]);
-   auto* crop=reinterpret_cast<uint8_t*>(row.index.get()+row.moves);std::memset(crop,0,cells);row.cells=crop;
-   row.outside=gumbel::draw(trees[i],requests[i],row.crop,crop,row.index.get());
+   row.remaining=leaf.remaining;row.legal=std::move(leaf.moves);
+   row.cells.reset(new uint8_t[size_t(row.crop.height)*row.crop.width]());gumbel::draw(trees[i],requests[i],row.crop,row.cells.get());
   }
   lay_out(merge_cells);
  }
@@ -242,7 +240,7 @@ struct Batch {
   sealed=true;
   // A row on a smaller canvas than its group's keeps it, in the first corner.
   for(int i=0;i<count;++i){const auto& row=rows[g.rows[start+i]];
-   render(row.cells,row.crop,row.remaining,row.height,row.width,output+8*int64_t(area)*i,size_t(area),g.width);}
+   render(row.cells.get(),row.crop,row.remaining,row.height,row.width,output+8*int64_t(area)*i,size_t(area),g.width);}
  }
  void pack(int index,uint8_t* output,int64_t capacity){pack_range(index,0,int(group(index).rows.size()),output,capacity);}
  // The browser ONNX model consumes LineFeatures rather than the eight raw
@@ -275,11 +273,6 @@ struct Batch {
    }
   }
  }
- void complete(int id,std::shared_ptr<feeding::Prediction> p,float win_logit,float doubt_logit){
-  p->value=std::tanh(double(win_logit)/2);
-  p->doubt=std::max(double(doubt_logit),0.)+std::log1p(std::exp(-std::abs(double(doubt_logit))));   // softplus
-  p->complete();predictions[id]=std::move(p);
- }
  // Which cells of its rectangle a board shows.
  std::vector<uint8_t> shown(const Board& b)const {
   std::vector<uint8_t> out(size_t(b.height)*b.width,uint8_t(!b.near));if(!b.near)return out;
@@ -293,12 +286,7 @@ struct Batch {
  // Finite predictions of a row that has none: policy[0] is that of the crop's first cell, and its rows are `stride`
  // apart.
  void decode_row(int id,const float* policy,int stride,float far_logit,float win_logit,float doubt_logit=NO_DOUBT){
-  const auto& row=rows[id];const float far=far_logit-(row.outside?std::log(float(row.outside)):0.f);
-  auto prediction=std::make_shared<feeding::Prediction>();prediction->logits.resize(size_t(row.moves));
-  float* out=prediction->logits.data();const int32_t* index=row.index.get();const int width=row.crop.width;
-  if(stride==width)for(int j=0;j<row.moves;++j){const int cell=index[j];out[j]=cell<0?far:policy[cell];}
-  else for(int j=0;j<row.moves;++j){const int cell=index[j];out[j]=cell<0?far:policy[int64_t(cell/width)*stride+cell%width];}
-  complete(id,std::move(prediction),win_logit,doubt_logit);
+  const auto& crop=rows[id].crop;decode_board({id,0,0,crop.width,crop.height,false},policy,stride,far_logit,win_logit,doubt_logit);
  }
  void decode(int index,int start,int count,const float* output,int64_t capacity){auto& g=group(index);int stride=g.side*g.width+2;
   if(start<0 || count<1 || start>int(g.rows.size())-count || !output || capacity<int64_t(count)*stride)
@@ -328,16 +316,15 @@ struct Batch {
  // The prediction of a row that has none from the policy on its board, whose rows are `stride` apart. The legal cells
  // outside and those that hold UNSEEN share the far logit equally.
  void decode_board(const Board& b,const float* policy,int stride,float far_logit,float win_logit,float doubt_logit){
-  const auto& row=rows[b.row];auto prediction=std::make_shared<feeding::Prediction>();prediction->logits.resize(size_t(row.moves));
-  float* out=prediction->logits.data();const uint32_t width=uint32_t(row.crop.width);std::vector<int> outside;
-  for(int j=0;j<row.moves;++j){
-   const int cell=row.index[j];const uint32_t c=uint32_t(std::max(cell,0)),y=c/width,x=c-y*width;
-   const bool inside=cell>=0 && x-uint32_t(b.left)<uint32_t(b.width) && y-uint32_t(b.top)<uint32_t(b.height);
-   const float logit=inside?policy[int64_t(y-b.top)*stride+(x-b.left)]:UNSEEN;
-   if(logit!=UNSEEN)out[j]=logit;else outside.push_back(j);
-  }
-  if(!outside.empty()){const float rest=far_logit-std::log(float(outside.size()));for(int j:outside)out[j]=rest;}
-  complete(b.row,std::move(prediction),win_logit,doubt_logit);
+  const auto& row=rows[b.row];auto& all=decoding;all.assign(size_t(row.legal->size()),UNSEEN);
+  trace(*row.legal,row.crop,b.left,b.top,b.width,b.height,stride,[&](int first,int size,int64_t at,int64_t step){
+   for(int k=0;k<size;++k)all[size_t(first+k)]=policy[at+k*step];});
+  auto p=std::make_shared<feeding::Prediction>();p->value=std::tanh(double(win_logit)/2);
+  p->doubt=std::max(double(doubt_logit),0.)+std::log1p(std::exp(-std::abs(double(doubt_logit))));   // softplus
+  if(const auto unseen=std::count(all.begin(),all.end(),UNSEEN)){
+   const float far=far_logit-std::log(float(unseen));std::replace(all.begin(),all.end(),UNSEEN,far);p->complete(all,far);
+  }else p->complete(all);
+  predictions[b.row]=std::move(p);
  }
  // A crop is the box of all legal cells; the board lies `inset` cells inside it.
  Board board(int id,int inset,bool near)const {
@@ -382,7 +369,7 @@ struct Batch {
    const auto& b=s.boards[k];const auto& row=rows[b.row];const uint8_t base=uint8_t(8|(row.remaining==2?64:0));
    const auto seen=shown(b);int cells=0;
    for(int y=0;y<b.height;++y){
-    const uint8_t* cell=row.cells+size_t(b.top+y)*row.crop.width+b.left;uint8_t* code=codes+size_t(at+y)*W,*in=mask+size_t(at+y)*W;
+    const uint8_t* cell=row.cells.get()+size_t(b.top+y)*row.crop.width+b.left;uint8_t* code=codes+size_t(at+y)*W,*in=mask+size_t(at+y)*W;
     for(int x=0;x<b.width;++x)if(seen[size_t(y)*b.width+x]){code[x]=uint8_t(base|(cell[x]&7)|(cell[x]&24)<<1);in[x]=1;++cells;}
    }
    first[k]=at*W;count[k]=float(std::max(1,cells));
@@ -414,10 +401,10 @@ struct Batch {
   completed();
   if(offsets.empty()){
    offsets.push_back(0);
-   for(size_t i=0;i<rows.size();++i){const auto& row=rows[i];const auto& p=*predictions[i];
-    if(!p.logits.empty())for(auto move:*row.legal){actions.push_back(move.q);actions.push_back(move.r);}
-    logits.insert(logits.end(),p.logits.begin(),p.logits.end());values.insert(values.end(),p.logits.size(),p.value);
-    offsets.push_back(int64_t(logits.size()));}
+   for(size_t i=0;i<rows.size();++i){const auto& p=*predictions[i];
+    if(p.moves)rows[i].legal->each([&](gumbel::Move m,int first,int size){
+     for(int k=0;k<size;++k){actions.push_back(m.q);actions.push_back(m.r+k);logits.push_back(p.logit(first+k));}});
+    values.insert(values.end(),size_t(p.moves),p.value);offsets.push_back(int64_t(logits.size()));}
   }
   out[0]=offsets.data();out[1]=actions.data();out[2]=logits.data();out[3]=values.data();
  }
@@ -467,7 +454,7 @@ HX_API int hxgp_decode(void* p,int index,int start,int count,const float* out,in
 HX_API int hxgp_rows(void* p){return int(static_cast<packing::Batch*>(p)->rows.size());}
 HX_API const uint8_t* hxgp_crop(void* p,int row,int* out){const auto& r=static_cast<const packing::Batch*>(p)->rows[row];
  if(!r.height)return nullptr;
- out[0]=r.crop.height;out[1]=r.crop.width;out[2]=r.remaining;return r.cells;}
+ out[0]=r.crop.height;out[1]=r.crop.width;out[2]=r.remaining;return r.cells.get();}
 HX_API int hxgp_board_decode(void* p,int row,int inset,const float* policy,float far,float value){try{packing::decode(p,row,inset,policy,far,value);return 1;}catch(const std::exception& e){gumbel::error=e.what();return 0;}}
 HX_API int hxgp_crop_decode(void* p,int row,const float* policy,float far,float value){return hxgp_board_decode(p,row,0,policy,far,value);}
 // Strips of the batch, whose boards leave out `inset` cells of a crop on every side and show, with `near`, only the cells within

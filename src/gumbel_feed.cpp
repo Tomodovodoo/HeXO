@@ -40,36 +40,43 @@ struct Subscriber { void* tree;int request; };
 struct Task { Key key;std::vector<Subscriber> subscribers;bool submitted=false; };
 struct Cached { PredictionPtr prediction;std::list<Key>::iterator recency; };
 struct Root { Key key;double value=0;bool known=false; };
-void Prediction::complete() {
+void Prediction::complete(std::span<const float> all,std::optional<float> far) {
  auto valid=[](double value){return fastmath::finite(value) && std::abs(value)<=1;};
- bool sound=!logits.empty() && valid(value);const int count=int(logits.size());
- for(float logit:logits)sound&=fastmath::finite(logit);
+ bool sound=!all.empty() && valid(value);const int count=moves=int(all.size());
+ for(float logit:all)sound&=fastmath::finite(logit);
  for(double v:values)sound&=valid(v);
  if(!sound)throw std::runtime_error("Invalid evaluation");
- blocks.resize(size_t((count+block-1)/block));top=logits[0];
+ blocks.resize(size_t((count+block-1)/block));top=all[0];
  for(int first=0;auto& b:blocks){
-  const int last=std::min(first+block,count);b.best=int(std::max_element(logits.begin()+first,logits.begin()+last)-logits.begin());
-  b.mass=float(fastmath::exp_sum(logits.data()+first,last-first,logits[size_t(b.best)]));top=std::max(top,logits[size_t(b.best)]);first=last;
+  const int last=std::min(first+block,count);b.best=int(std::max_element(all.begin()+first,all.begin()+last)-all.begin());
+  b.mass=float(fastmath::exp_sum(all.data()+first,last-first,all[size_t(b.best)]));top=std::max(top,all[size_t(b.best)]);first=last;
  }
- mass=0;for(const auto& b:blocks)mass+=b.mass*fastmath::exp(double(logits[size_t(b.best)])-top);
+ mass=0;for(const auto& b:blocks)mass+=b.mass*fastmath::exp(double(all[size_t(b.best)])-top);
  // The best move is a block's best. The block's next one, after it in this order, takes its place.
- std::vector<float> heads;std::vector<int> moves;heads.reserve(blocks.size());moves.reserve(blocks.size());
- for(const auto& b:blocks){heads.push_back(logits[size_t(b.best)]);moves.push_back(b.best);}
+ std::vector<float> heads;std::vector<int> best;heads.reserve(blocks.size());best.reserve(blocks.size());
+ for(const auto& b:blocks){heads.push_back(all[size_t(b.best)]);best.push_back(b.best);}
  leaders=std::min(count,int(leading.size()));
  for(int k=0;k<leaders;++k){
-  const size_t b=size_t(std::max_element(heads.begin(),heads.end())-heads.begin());const int taken=moves[b];const float head=heads[b];
+  const size_t b=size_t(std::max_element(heads.begin(),heads.end())-heads.begin());const int taken=best[b];const float head=heads[b];
   leading[size_t(k)]=uint16_t(taken);
   const int first=int(b)*block,last=std::min(first+block,count);float next=-std::numeric_limits<float>::infinity();int move=-1;
-  for(int i=first;i<last;++i)if(const float x=logits[size_t(i)];(x<head || (x==head && i>taken)) && x>next){next=x;move=i;}
-  heads[b]=next;moves[b]=move;
+  for(int i=first;i<last;++i)if(const float x=all[size_t(i)];(x<head || (x==head && i>taken)) && x>next){next=x;move=i;}
+  heads[b]=next;best[b]=move;
  }
  mean=value;
- if(!values.empty()){double weighted=0,total=0;for(int i=0;i<count;++i){const double weight=fastmath::exp(double(logits[i])-top);total+=weight;weighted+=weight*values[i];}mean=weighted/total;}
+ if(!values.empty()){double weighted=0,total=0;for(int i=0;i<count;++i){const double weight=fastmath::exp(double(all[size_t(i)])-top);total+=weight;weighted+=weight*values[size_t(i)];}mean=weighted/total;}
+ const auto alike=far?std::count(all.begin(),all.end(),*far):0;
+ if(16*alike<=count){logits.assign(all.begin(),all.end());return;}   // the words take as much as one logit in sixteen
+ common=*far;logits.resize(size_t(count-alike));apart.resize(size_t(count+63)/64);
+ for(int i=0,n=0;auto& word:apart){
+  word.before=n;
+  for(const int end=std::min(i+64,count),first=i;i<end;++i)if(all[size_t(i)]!=common){word.moves|=uint64_t(1)<<(i-first);logits[size_t(n++)]=all[size_t(i)];}
+ }
 }
 PredictionPtr listed(const int64_t* actions,const double* logits,const double* values,int64_t count) {
  if(count<1 || !actions || !logits || !values)throw std::runtime_error("Missing feed predictions");
- auto p=std::make_shared<Prediction>(Prediction{{logits,logits+count},values[0],{actions,actions+2*count},{values,values+count}});
- p->complete();return p;
+ auto p=std::make_shared<Prediction>();p->value=values[0];p->actions.assign(actions,actions+2*count);p->values.assign(values,values+count);
+ p->complete(std::vector<float>(logits,logits+count));return p;
 }
 struct Feed {
  std::mutex mutex;
@@ -99,8 +106,7 @@ struct Feed {
   using Clock=std::chrono::steady_clock;
   auto ns=[](auto start){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count());};
   uint64_t elements=0,bytes=0;auto cached=cache.size();int count=workers?workers->size():0;
-  for(auto& [key,row]:cache){auto& p=*row.prediction;elements+=p.logits.size();
-   bytes+=p.actions.capacity()*sizeof(int64_t)+p.logits.capacity()*sizeof(float)+p.values.capacity()*sizeof(double)+p.blocks.capacity()*sizeof(Prediction::Block);}
+  for(auto& [key,row]:cache){elements+=uint64_t(row.prediction->moves);bytes+=row.prediction->bytes();}
   auto start=Clock::now();roots.clear();recency.clear();cache.clear();auto cache_ns=ns(start);
   start=Clock::now();ready.clear();pending.clear();tasks.clear();auto tasks_ns=ns(start);
   start=Clock::now();workers.reset();auto workers_ns=ns(start);
@@ -216,13 +222,13 @@ struct Feed {
   for(int i=0;i<count;++i){
    auto found=tasks.find(ids[i]);
    if(found==tasks.end() || !found->second.submitted || !seen.insert(ids[i]).second || !predictions[i])throw std::runtime_error("Invalid feed completion");
-   if(predictions[i]->logits.empty())for(auto s:found->second.subscribers)failures.insert(s.tree);
+   if(!predictions[i]->moves)for(auto s:found->second.subscribers)failures.insert(s.tree);
   }
   for(auto tree:failures)detach(tree);
   struct Completion {Subscriber subscriber;const Key* key;const PredictionPtr* prediction;};
   std::vector<std::vector<Completion>> groups;std::map<void*,size_t> by_game;
   for(int i=0;i<count;++i){
-   auto& task=tasks.find(ids[i])->second;if(predictions[i]->logits.empty())continue;
+   auto& task=tasks.find(ids[i])->second;if(!predictions[i]->moves)continue;
    for(auto subscriber:task.subscribers){
     if(workers->size()==1){fulfill(subscriber,task.key,predictions[i]);continue;}
     void* identity=group?group(subscriber.tree):subscriber.tree;
@@ -238,7 +244,7 @@ struct Feed {
   },&work);
   for(int i=0;i<count;++i){
    auto found=tasks.find(ids[i]);auto& task=found->second;
-   if(!predictions[i]->logits.empty())put(task.key,predictions[i]);
+   if(predictions[i]->moves)put(task.key,predictions[i]);
    forget(task.key,ids[i]);tasks.erase(found);
   }
   return {failures.begin(),failures.end()};
