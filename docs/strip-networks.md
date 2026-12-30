@@ -95,7 +95,7 @@ The values of positions that the solver decides count a quarter (`settled`), in 
 
 For the rest of 30 December the loop went on from step 634,000, with 65,000 more games, 3.4 million searched positions in them and a million positions from inside their trees. The learning rate stayed at its peak for two thirds of these steps and then fell along half a cosine. Step 663,000 is the end of that cycle and the [released](https://github.com/Tomodovodoo/HeXO/releases/tag/bubble-663000) network. The training stopped there.
 
-It met 628,000 with 264 simulations a stone on both sides, on openings that no network had played. The network, the openings and the number of pairs were fixed before the first game.
+It met 628,000 with 264 simulations a stone on both sides, on openings that no match had used before. The network, the openings and the number of pairs were fixed before the first game.
 
 | Openings | Elo | 95% interval | Pairs |
 |---|---:|---|---:|
