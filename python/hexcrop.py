@@ -306,51 +306,58 @@ def group_by_shape(samples):
     return groups
 
 
-def move_geometry(history, action, sample=None):
-    """Measure a played stone before placement. Never changes the crop or legal list.
+def game_geometry(moves):
+    """Every placement of a game measured before it is made, as int64 arrays [T]: `nearest`, the steps to the nearest stone
+    (-1 for the first placement), `extension`, how far it lies outside the stones' hexagon, `side`, that of the
+    deterministic square inference frame reconstructed from the full radius-8 legal bounds (0 when no bucket holds them),
+    and `tensor_edge` and `crop_edge`, the cells between it and the border of that frame and of its legal part. The frame is
+    a reconstruction, rather than a receipt of the canvas submitted by a particular search."""
+    moves = np.asarray(moves, np.int64).reshape(-1, 2)
+    points, rows = np.concatenate((moves, moves.sum(1, keepdims=True)), 1), np.arange(len(moves))
+    away, far = np.abs(points[:, None]-points).max(2), np.iinfo(np.int64).max
+    nearest = np.where(rows < rows[:, None], away, far).min(1, initial=far)
+    low, high = np.zeros_like(points), np.zeros_like(points)
+    np.minimum.accumulate(points[:-1], out=low[1:]); np.maximum.accumulate(points[:-1], out=high[1:])
+    extension = np.maximum(low-points, points-high).max(1, initial=0)
+    nearest[:1], extension[:1] = -1, 0
+    low[1:] -= RADIUS; high[1:] += RADIUS
+    sides = (high-low)[:, _AXIS_OF].max(2)+1
+    k = sides.argmin(1)
+    side = np.append(BUCKETS, 0)[np.searchsorted(BUCKETS, sides[rows, k])]
+    axis = _AXIS_OF[k]
+    start = np.where(_POSITIVE[k], np.take_along_axis(low, axis, 1), -np.take_along_axis(high, axis, 1))
+    extent = np.take_along_axis(high-low, axis, 1)+1
+    offset = (side[:, None]-extent)//2
+    xy = np.einsum('ti,tij->tj', moves, SYMMETRIES[k])+offset-start
+    return dict(nearest=nearest, extension=extension, side=side, tensor_edge=np.minimum(xy, side[:, None]-1-xy).min(1),
+                crop_edge=np.minimum(xy-offset, offset+extent-1-xy).min(1))
 
-    Without a Sample, reconstruct the deterministic square inference frame from
-    the full radius-8 legal bounds. Tensor-edge distance is then reconstructed,
-    rather than a receipt of the canvas actually submitted by a particular search.
-    """
+
+def placement(geometry, ply):
+    """Placement `ply` of a game_geometry in the form of `move_geometry`."""
+    nearest, extension, side, tensor_edge, crop_edge = (int(geometry[k][ply]) for k in
+                                                        ('nearest', 'extension', 'side', 'tensor_edge', 'crop_edge'))
+    return dict(nearest=None if nearest < 0 else nearest, extension=extension, tensor_edge=tensor_edge if side else None,
+                crop_edge=crop_edge if side else None, tensor_shape=[side, side] if side else None,
+                frame='reconstructed-square' if side else 'full-legal-span')
+
+
+def move_geometry(history, action, sample=None):
+    """Measure a played stone before placement, in the frame of `sample` or as game_geometry does. Never changes the crop or
+    legal list."""
     moves = np.asarray(history, np.int64).reshape(-1, 2)
     action = np.asarray(action, np.int64)
-    if not len(moves):
-        nearest, extension = None, 0
-        bounds = (np.zeros(3, np.int64), np.zeros(3, np.int64))
-    else:
-        delta = np.abs(moves-action)
-        nearest = int(np.maximum(delta.max(1), np.abs((moves-action).sum(1))).min())
-        low, high = _bounds(moves)
-        point = np.array([*action, action.sum()])
-        extension = int(np.maximum(low-point, point-high).max(initial=0))
-        bounds = (low-RADIUS, high+RADIUS)
+    measured = placement(game_geometry(np.concatenate((moves, action[None]))), -1)
     if sample is None:
-        sides = _sides(None, bounds=bounds)
-        k = int(np.argmin(sides))
-        side = _bucket(sides[k])
-        if side is None:
-            return dict(nearest=nearest, extension=extension, tensor_edge=None, crop_edge=None,
-                        tensor_shape=None, frame='full-legal-span')
-        axis, positive = _AXIS_OF[k], _POSITIVE[k]
-        low = np.where(positive, bounds[0][axis], -bounds[1][axis])
-        extent = (bounds[1]-bounds[0])[axis]+1
-        offset = (side-extent)//2
-        xy = action @ SYMMETRIES[k]+offset-low
-        height = width = side
-        frame = 'reconstructed-square'
-    else:
-        k = sample.symmetry
-        qmin, rmin, ox, oy = sample.offset
-        height, width = sample.shape
-        xy = action @ SYMMETRIES[k]+np.array([ox-qmin, oy-rmin])
-        y, x = np.nonzero(sample.planes[3])
-        offset, extent = np.array([x.min(), y.min()]), np.array([x.max()-x.min()+1, y.max()-y.min()+1])
-        frame = 'sample'
-    edge = int(min(xy[0], width-1-xy[0], xy[1], height-1-xy[1]))
-    crop_edge = int(np.minimum(xy-offset, offset+extent-1-xy).min())
-    return dict(nearest=nearest, extension=extension, tensor_edge=edge, crop_edge=crop_edge,
-                tensor_shape=[height, width], frame=frame)
+        return measured
+    k = sample.symmetry
+    qmin, rmin, ox, oy = sample.offset
+    height, width = sample.shape
+    xy = action @ SYMMETRIES[k]+np.array([ox-qmin, oy-rmin])
+    y, x = np.nonzero(sample.planes[3])
+    offset, extent = np.array([x.min(), y.min()]), np.array([x.max()-x.min()+1, y.max()-y.min()+1])
+    return dict(measured, tensor_edge=int(min(xy[0], width-1-xy[0], xy[1], height-1-xy[1])),
+                crop_edge=int(np.minimum(xy-offset, offset+extent-1-xy).min()), tensor_shape=[height, width], frame='sample')
 
 
 def batch(samples):

@@ -1,5 +1,6 @@
 """Hybrid-scheduler self-play: played roots through persistent native graph owners and one GPU queue."""
 from collections import deque
+import time
 import numpy as np
 from dense_config import search_options
 from hybrid_scheduler import SearchPool, InferenceService
@@ -8,6 +9,7 @@ from dense_selfplay import record_network_values
 PENDING = 8, 4    # evaluations that a full and a cheap search may have pending within a halving round
 PACKETS = 12      # packets of positions that a search thread may have under way
 FLIGHTS = 3       # batches under way
+COUNT_SECONDS = 1.    # between two readings of the service's counters
 
 
 def label_prefixes(game, prefixes):
@@ -251,6 +253,13 @@ class HybridGames:
                 return
             self.detached.pop(0)
 
+    @property
+    def unsettled(self):
+        """Whether anything waits for `maintain`: a game for its models, a finished one for its publisher, or an old model."""
+        return bool(self.waiting or self.detached or len(self.unbound)<len(self.finished)
+                    or any(g['retiring'] for g in self.groups.values())
+                    or any(m is not None and m.sha not in self.groups for m in self.models))
+
     def maintain(self):
         """Retire unused weights only after graph retirement and device work finish."""
         self.unbind()
@@ -435,7 +444,7 @@ class HybridGames:
                 self.next_root(index)
             else:
                 self.retire(index)
-        if self.dynamic:
+        if self.dynamic and (finished or self.unsettled):
             self.maintain()
         return finished
 
@@ -461,7 +470,7 @@ class ActorEngine:
         self.evals = self.calls = self.full_calls = self.searches = 0
         self.solver = None
         self.paused, self.captures = False,[]
-        self.accounted = (0,0,0)
+        self.accounted, self.counted = (0,0,0), 0.
 
     @property
     def closing(self):
@@ -481,7 +490,7 @@ class ActorEngine:
         current = (service.stats()['launched_rows'],*service.batches())
         a,b,c = (x-y for x,y in zip(current,self.accounted))
         self.evals += a;self.calls += b;self.full_calls += c
-        self.accounted = current
+        self.accounted, self.counted = current, time.perf_counter()
 
     def summary(self):
         running = self.engine is not None and bool(self.engine.service._ptr)
@@ -500,7 +509,8 @@ class ActorEngine:
                 quantum=s.hybrid_quantum,views=s.hybrid_views,depth=s.hybrid_depth,
                 cache=s.cache_positions,batch_size=s.leaf_batch,progress=self.progress,model_producers=share)
         finished = self.engine.step()
-        self.account()
+        if finished or time.perf_counter()-self.counted>=COUNT_SECONDS:
+            self.account()
         for index,game in finished:
             self.slots.remove(game)
             self.free.append(index)
